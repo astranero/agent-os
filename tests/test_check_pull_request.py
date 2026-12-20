@@ -166,6 +166,36 @@ class PullRequestGateTests(unittest.TestCase):
         self.assertReports(errors, "no linked card")
         self.assertReports(errors, "contains placeholder")
 
+    def test_oversized_ready_pull_request_fails_small_batch_gate(self):
+        errors = gate.check_pull_request(
+            FILLED_PULL_REQUEST, pilot_card("Passed"), draft=False, changed_lines=650
+        )
+        self.assertReports(errors, "batch size 650 changed lines exceeds small-batch ceiling of 400")
+
+    def test_small_or_waived_or_draft_pull_request_passes_batch_gate(self):
+        self.assertEqual(
+            gate.check_pull_request(
+                FILLED_PULL_REQUEST, pilot_card("Passed"), draft=False, changed_lines=250
+            ),
+            [],
+        )
+        self.assertEqual(
+            gate.check_pull_request(
+                FILLED_PULL_REQUEST,
+                pilot_card("Passed"),
+                draft=False,
+                changed_lines=650,
+                allow_large_pr=True,
+            ),
+            [],
+        )
+        self.assertEqual(
+            gate.check_pull_request(
+                FILLED_PULL_REQUEST, pilot_card("Pending"), draft=True, changed_lines=650
+            ),
+            [],
+        )
+
 
 class CommandLineTests(unittest.TestCase):
     def run_gate(self, *arguments):

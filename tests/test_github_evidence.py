@@ -89,6 +89,22 @@ class GitHubEvidenceTests(unittest.TestCase):
         self.assertIn("## Live checks", packet)
         self.assertIn("| Quality gates | completed | success |", packet)
 
+    def test_compute_pr_flow_metrics_extracts_dora_signals(self):
+        metrics = github_evidence.compute_pr_flow_metrics({
+            "title": "Revert: rollback broken migration",
+            "additions": 320,
+            "deletions": 140,
+            "changed_files": 7,
+            "created_at": "2026-12-19T10:00:00Z",
+            "merged_at": "2026-12-19T16:30:00Z",
+            "labels": [{"name": "hotfix"}],
+        })
+        self.assertEqual(metrics["changed_lines"], 460)
+        self.assertEqual(metrics["changed_files"], 7)
+        self.assertTrue(metrics["exceeds_small_batch"])
+        self.assertEqual(metrics["lead_time_hours"], 6.5)
+        self.assertTrue(metrics["is_rework_or_revert"])
+
 
 if __name__ == "__main__":
     unittest.main()

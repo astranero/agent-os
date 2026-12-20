@@ -38,10 +38,36 @@ def linked_issue_numbers(pull_request_body):
     return numbers
 
 
-def check_pull_request(pull_request_body, card_text, draft):
+DEFAULT_MAX_CHANGED_LINES = 400
+
+
+def check_batch_size(changed_lines, max_changed_lines=DEFAULT_MAX_CHANGED_LINES, allow_large_pr=False):
+    """Enforce DORA 2025 small-batch ceiling matching .ai/principles/engineering.md."""
+    if changed_lines is None or allow_large_pr:
+        return []
+    if changed_lines > max_changed_lines:
+        return [
+            f"pull request: batch size {changed_lines} changed lines exceeds "
+            f"small-batch ceiling of {max_changed_lines} (split into smaller PRs "
+            f"or pass --allow-large-pr with an approved waiver)"
+        ]
+    return []
+
+
+def check_pull_request(
+    pull_request_body,
+    card_text,
+    draft,
+    *,
+    changed_lines=None,
+    max_changed_lines=DEFAULT_MAX_CHANGED_LINES,
+    allow_large_pr=False,
+):
     """Return a list of errors; an empty list means the gate passes."""
     errors = check_linked_card(pull_request_body)
     errors.extend(check_description(pull_request_body, draft))
+    if not draft:
+        errors.extend(check_batch_size(changed_lines, max_changed_lines, allow_large_pr))
     card_stage = "ready" if draft else "review"
     errors.extend(
         f"card: {error}"
@@ -101,6 +127,9 @@ def build_argument_parser():
     check.add_argument("--pr-body", type=Path, required=True)
     check.add_argument("--card", type=Path, required=True)
     check.add_argument("--draft", type=parse_boolean, required=True)
+    check.add_argument("--changed-lines", type=int, default=None)
+    check.add_argument("--max-changed-lines", type=int, default=DEFAULT_MAX_CHANGED_LINES)
+    check.add_argument("--allow-large-pr", action="store_true", default=False)
     return parser
 
 
@@ -120,6 +149,9 @@ def main(arguments):
         options.pr_body.read_text(encoding="utf-8"),
         options.card.read_text(encoding="utf-8"),
         draft=options.draft,
+        changed_lines=options.changed_lines,
+        max_changed_lines=options.max_changed_lines,
+        allow_large_pr=options.allow_large_pr,
     )
     for error in errors:
         print(f"ERROR: {error}")

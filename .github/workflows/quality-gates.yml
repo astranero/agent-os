@@ -83,14 +83,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_ADDITIONS: ${{ github.event.pull_request.additions }}
+          PR_DELETIONS: ${{ github.event.pull_request.deletions }}
         run: |
           printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
           issue_number="$(python tools/check_pull_request.py linked-issue "$RUNNER_TEMP/pr-body.md")"
           gh issue view "$issue_number" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/card.md"
+          changed_lines=$(( ${PR_ADDITIONS:-0} + ${PR_DELETIONS:-0} ))
           python tools/check_pull_request.py check \
             --pr-body "$RUNNER_TEMP/pr-body.md" \
             --card "$RUNNER_TEMP/card.md" \
-            --draft "$PR_DRAFT"
+            --draft "$PR_DRAFT" \
+            --changed-lines "$changed_lines"
 
   dependency-review:
     name: Dependency review
