@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Unified Agent OS command-line interface.
+
+Commands:
+    init      Initialize a fresh Agent OS project directory (thin default, --vendor-tools opt-in)
+    adopt     Non-destructively adopt Agent OS in an existing repository
+    setup     Install global or repo rules, skills, and hooks across harnesses
+    doctor    Verify self-containment, fail-closed hooks, duplicates, and security
+    profile   Apply or export a declarative non-secret machine profile
+    compile   Compile `.ai/` into AGENTS.md, .agents/, .github/, and .cursor/
+    verify    Run paved-road tests, JUnit XML, governance, diff audit, and receipt
+    audit     Audit agent instruction surfaces and SKILL.md compliance
+    card      Validate implementation cards (`card validate <file>` or `card <file>`)
+    pr        Run pull-request and linked-card quality gate
+    packet    Generate a review packet with DORA flow and verification receipt
+    hook      Run lifecycle hook runtime (`pre-tool`, `post-tool`, `pre-invocation`, `stop`)
+    claim     Claim a Ready card under role-permissions and optional git worktree
+    worktree  Create, list, or safely clean isolated git worktrees
+    watchdog  Evaluate run liveness and emit Kill-and-Recover escalation packets
+    status    Inspect active and historical coordinator runs
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from agent_os import (
+    __version__,
+    audit_agent_surface,
+    bootstrap_project,
+    compile_providers,
+    doctor,
+    hook_runtime,
+    profile,
+    setup_cli,
+    verify_harness,
+    workflow_dispatch,
+)
+
+CLI_VERSION = __version__
+
+SUBCOMMAND_HELP: dict[str, str] = {
+    "init": "Initialize a fresh Agent OS project directory (thin default, --vendor-tools opt-in)",
+    "adopt": "Non-destructively adopt Agent OS in an existing repository",
+    "setup": "Configure global or repo Agent OS rules, skills, and hooks across harnesses",
+    "doctor": "Diagnose wheel self-containment, active fail-closed hooks, and duplicates",
+    "profile": "Apply or export a declarative non-secret machine profile manifest",
+    "compile": "Compile `.ai/` governance into provider artifacts",
+    "verify": "Run paved-road verification harness and emit Verification Receipt",
+    "audit": "Run offline OWASP ASI01-ASI10 agent-surface and SKILL.md audit",
+    "card": "Validate implementation card readiness or review state",
+    "pr": "Run pull-request linked-card, description, and small-batch gate",
+    "packet": "Generate deterministic review packet with flow metrics and receipt",
+    "hook": "Execute lifecycle hook event (pre-tool/post-tool/pre-invocation/stop)",
+    "claim": "Claim a Ready card for a permitted role with optional worktree",
+    "worktree": "Create, list, or cleanly remove isolated git worktrees",
+    "watchdog": "Classify active run health and emit escalation packets",
+    "status": "Show tracked coordinator run ledgers",
+}
+
+
+def _run_bootstrap(mode: str, rest: list[str]) -> int:
+    """Parse `init`/`adopt` positional directory syntax and invoke `bootstrap_project`."""
+    parser = argparse.ArgumentParser(prog=f"agent-os {mode}", description=SUBCOMMAND_HELP[mode])
+    parser.add_argument("target", type=Path, help="target project directory")
+    parser.add_argument("--owner", default=None, help="GitHub @handle for CODEOWNERS")
+    parser.add_argument("--name", default=None, help="project display name")
+    parser.add_argument("--repository", default=None, help="GitHub owner/repo identifier")
+    parser.add_argument("--source-root", type=Path, default=None)
+    parser.add_argument("--force", action="store_true", help="overwrite existing files")
+    parser.add_argument("--vendor-tools", action="store_true", help="vendor Python tools/*.py and requirements*.txt")
+    opts = parser.parse_args(rest)
+
+    forwarded = ["--target", str(opts.target)]
+    if opts.source_root is not None:
+        forwarded.extend(["--source-root", str(opts.source_root)])
+    if opts.owner:
+        forwarded.extend(["--owner", opts.owner])
+    if opts.name:
+        forwarded.extend(["--name", opts.name])
+    if opts.repository:
+        forwarded.extend(["--repository", opts.repository])
+    if mode == "adopt":
+        forwarded.append("--adopt")
+    if opts.force:
+        forwarded.append("--force")
+    if opts.vendor_tools:
+        forwarded.append("--vendor-tools")
+    return bootstrap_project.main(forwarded)
+
+
+DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
+    "setup": setup_cli.main,
+    "doctor": doctor.main,
+    "profile": profile.main,
+    "compile": compile_providers.main,
+    "verify": verify_harness.main,
+    "audit": audit_agent_surface.main,
+    "hook": hook_runtime.main,
+    **workflow_dispatch.WORKFLOW_HANDLERS,
+}
+
+
+def format_top_help() -> str:
+    """Render concise top-level CLI usage listing all subcommands."""
+    lines = [
+        "usage: agent-os [--version] <command> [args...]",
+        "",
+        "Agent OS governance, provider compilation, security audit, and verification CLI.",
+        "",
+        "commands:",
+    ]
+    for name, desc in SUBCOMMAND_HELP.items():
+        lines.append(f"  {name:<10} {desc}")
+    lines.append("")
+    lines.append("Run `agent-os <command> --help` for command-specific options.")
+    return "\n".join(lines)
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """Dispatch unified `agent-os` CLI invocations to the appropriate package module."""
+    args = list(sys.argv[1:] if arguments is None else arguments)
+    if not args or args[0] in ("-h", "--help"):
+        print(format_top_help())
+        return 0
+    if args[0] in ("-V", "--version"):
+        print(f"agent-os {CLI_VERSION}")
+        return 0
+
+    command, rest = args[0], args[1:]
+    if command in ("init", "adopt"):
+        return _run_bootstrap(command, rest)
+    handler = DIRECT_HANDLERS.get(command)
+    if handler is None:
+        print(f"ERROR: unknown command '{command}'\n\n{format_top_help()}", file=sys.stderr)
+        return 2
+    return int(handler(rest))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -196,6 +196,73 @@ class PullRequestGateTests(unittest.TestCase):
             [],
         )
 
+    def test_lockfiles_and_generated_files_are_excluded_from_batch_ceiling(self):
+        file_changes = [
+            {"filename": "uv.lock", "additions": 900, "deletions": 200},
+            {"filename": "package-lock.json", "additions": 600, "deletions": 100},
+            {"filename": "Cargo.lock", "additions": 500, "deletions": 0},
+            {"filename": ".github/ISSUE_TEMPLATE/implementation-card.md", "additions": 120, "deletions": 80},
+            {"filename": ".github/agents/architect.md", "additions": 180, "deletions": 0},
+            {"filename": ".agents/skills/tdd/SKILL.md", "additions": 200, "deletions": 0},
+            {"filename": ".cursor/rules/00-constitution.mdc", "additions": 150, "deletions": 0},
+            {"filename": "tools/check_pull_request.py", "additions": 120, "deletions": 30},
+        ]
+        self.assertEqual(gate.count_batch_changed_lines(file_changes), 150)
+        self.assertEqual(
+            gate.check_pull_request(
+                FILLED_PULL_REQUEST,
+                pilot_card("Passed"),
+                draft=False,
+                file_changes=file_changes,
+            ),
+            [],
+        )
+
+    def test_non_excluded_files_exceeding_ceiling_still_fail(self):
+        file_changes = [
+            {"filename": "uv.lock", "additions": 900, "deletions": 0},
+            {"filename": "tools/validate_card.py", "additions": 300, "deletions": 150},
+        ]
+        errors = gate.check_pull_request(
+            FILLED_PULL_REQUEST,
+            pilot_card("Passed"),
+            draft=False,
+            file_changes=file_changes,
+        )
+        self.assertReports(errors, "batch size 450 changed lines exceeds small-batch ceiling of 400")
+
+    def test_size_waived_label_requires_rationale_and_passes_with_one(self):
+        missing_rationale = gate.check_pull_request(
+            FILLED_PULL_REQUEST,
+            pilot_card("Passed"),
+            draft=False,
+            changed_lines=650,
+            labels=["size/waived"],
+        )
+        self.assertReports(missing_rationale, "requires a recorded rationale")
+
+        with_explicit_reason = gate.check_pull_request(
+            FILLED_PULL_REQUEST,
+            pilot_card("Passed"),
+            draft=False,
+            changed_lines=650,
+            labels=["size/waived"],
+            waiver_reason="Mechanical schema migration across fixtures",
+        )
+        self.assertEqual(with_explicit_reason, [])
+
+        body_with_rationale = (
+            FILLED_PULL_REQUEST + "\nSize waiver: Atomic mechanical rename across modules.\n"
+        )
+        with_body_reason = gate.check_pull_request(
+            body_with_rationale,
+            pilot_card("Passed"),
+            draft=False,
+            changed_lines=650,
+            labels=["size/waived"],
+        )
+        self.assertEqual(with_body_reason, [])
+
 
 class CommandLineTests(unittest.TestCase):
     def run_gate(self, *arguments):
@@ -238,6 +305,66 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(passing.returncode, 0, passing.stdout)
         self.assertEqual(failing.returncode, 1)
         self.assertIn("ERROR: card:", failing.stdout)
+
+    def test_check_command_supports_files_json_and_size_waiver(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            body = self.write(directory, "body.md", FILLED_PULL_REQUEST)
+            passed_card = self.write(directory, "passed.md", pilot_card("Passed"))
+            files_json = self.write(
+                directory,
+                "files.json",
+                json.dumps(
+                    [
+                        {"filename": "uv.lock", "additions": 1000, "deletions": 0},
+                        {"filename": "tools/a.py", "additions": 200, "deletions": 50},
+                    ]
+                ),
+            )
+            filtered_pass = self.run_gate(
+                "check",
+                "--pr-body",
+                body,
+                "--card",
+                passed_card,
+                "--draft",
+                "false",
+                "--files-json",
+                files_json,
+            )
+            waived_fail = self.run_gate(
+                "check",
+                "--pr-body",
+                body,
+                "--card",
+                passed_card,
+                "--draft",
+                "false",
+                "--changed-lines",
+                "550",
+                "--label",
+                "size/waived",
+            )
+            waived_pass = self.run_gate(
+                "check",
+                "--pr-body",
+                body,
+                "--card",
+                passed_card,
+                "--draft",
+                "false",
+                "--changed-lines",
+                "550",
+                "--label",
+                "size/waived",
+                "--waiver-reason",
+                "Approved mechanical migration",
+            )
+        self.assertEqual(filtered_pass.returncode, 0, filtered_pass.stdout)
+        self.assertEqual(waived_fail.returncode, 1)
+        self.assertIn("requires a recorded rationale", waived_fail.stdout)
+        self.assertEqual(waived_pass.returncode, 0, waived_pass.stdout)
 
 
 class WorkflowPolicyTests(unittest.TestCase):

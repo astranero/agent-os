@@ -1,0 +1,159 @@
+"""Behavioral tests for `tools/coordinator.py` and `tools/watchdog.py`."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "tools"))
+
+import coordinator  # noqa: E402
+import watchdog  # noqa: E402
+
+READY_CARD = PROJECT_ROOT / ".ai" / "templates" / "examples" / "pilot-create-account.md"
+
+
+def _setup_git_repo(target: Path) -> None:
+    """Create a temp git repo populated with canonical `.ai/` governance."""
+    shutil.copytree(PROJECT_ROOT / ".ai", target / ".ai")
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(target), capture_output=True, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=str(target), check=True)
+    subprocess.run(["git", "config", "user.name", "Test Dev"], cwd=str(target), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(target), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(target), capture_output=True, check=True)
+
+
+class CoordinatorAndWatchdogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.wt_base = Path(self.tmp.name) / "worktrees"
+        _setup_git_repo(self.root)
+        self.card_path = self.root / ".ai" / "templates" / "examples" / "pilot-create-account.md"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_claim_validates_role_and_enforces_single_active_owner(self) -> None:
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "claim_ready_card"):
+            coordinator.claim_card(self.root, str(self.card_path), "reviewer")
+
+        run = coordinator.claim_card(self.root, str(self.card_path), "backend-developer")
+        self.assertEqual(run["status"], "in_progress")
+        self.assertEqual(run["role"], "backend-developer")
+        self.assertTrue((self.root / ".agent-os" / "active-run.json").is_file())
+
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "already claimed"):
+            coordinator.claim_card(self.root, str(self.card_path), "frontend-developer")
+
+    def test_claim_rejects_unready_card(self) -> None:
+        bad_card = self.root / "bad-card.md"
+        bad_card.write_text("# BAD-01\n\n## User story\nTBD\n", encoding="utf-8")
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "Ready validation"):
+            coordinator.claim_card(self.root, str(bad_card), "backend-developer")
+
+    def test_worktree_lifecycle_protects_dirty_changes_until_forced(self) -> None:
+        opts = coordinator.ClaimOptions(use_worktree=True, branch="feat/pilot", worktree_base=self.wt_base)
+        run = coordinator.claim_card(self.root, str(self.card_path), "backend-developer", opts)
+        wt_path = Path(run["worktree_path"])
+        self.assertTrue(wt_path.is_dir())
+
+        listed = coordinator.list_worktrees(self.root)
+        self.assertGreaterEqual(len(listed), 2)
+
+        (wt_path / "dirty.txt").write_text("uncommitted work\n", encoding="utf-8")
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "uncommitted changes"):
+            coordinator.clean_worktree(self.root, "feat/pilot")
+
+        coordinator.clean_worktree(self.root, "feat/pilot", force=True)
+        self.assertFalse(wt_path.exists())
+
+    def test_three_strike_retry_cap_and_complete_abort_transitions(self) -> None:
+        run = coordinator.claim_card(self.root, str(self.card_path), "backend-developer")
+        card_id = run["card_id"]
+        coordinator.record_heartbeat(self.root, card_id, "running tests")
+        coordinator.record_attempt(self.root, card_id, "hyp 1", "fail", "AssertionError: A")
+        coordinator.record_attempt(self.root, card_id, "hyp 2", "fail", "AssertionError: B")
+        with self.assertRaises(coordinator.RetryCapError):
+            coordinator.record_attempt(self.root, card_id, "hyp 3", "fail", "AssertionError: C")
+
+        escalated = coordinator.get_status(self.root, card_id)[0]
+        self.assertEqual(escalated["status"], "escalated")
+        self.assertFalse((self.root / ".agent-os" / "active-run.json").exists())
+
+        # Aborting escalated run allows fresh re-claim and clean completion with receipt
+        coordinator.abort_run(self.root, card_id, "escalated and replanned")
+        reclaimed = coordinator.claim_card(self.root, str(self.card_path), "backend-developer")
+        receipt = self.root / "receipt.md"
+        receipt.write_text("### Verification Receipt — PASS\n", encoding="utf-8")
+        completed = coordinator.complete_run(self.root, reclaimed["card_id"], receipt)
+        self.assertEqual(completed["status"], "completed")
+
+    def test_watchdog_classifies_all_five_verdicts_and_builds_escalation_packet(self) -> None:
+        t0 = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        base_run = {
+            "card_id": "pilot-create-account",
+            "role": "backend-developer",
+            "status": "in_progress",
+            "branch": "card/pilot-create-account",
+            "worktree_path": None,
+            "started_at": t0.isoformat(),
+            "last_heartbeat_at": t0.isoformat(),
+            "max_attempts": 3,
+            "attempts": [],
+        }
+
+        healthy = watchdog.evaluate_run(base_run, now=t0 + timedelta(seconds=60), root=self.root)
+        self.assertEqual(healthy["verdict"], "HEALTHY")
+        self.assertIsNone(healthy["escalation_packet"])
+
+        stalled = watchdog.evaluate_run(base_run, now=t0 + timedelta(seconds=300), root=self.root)
+        self.assertEqual(stalled["verdict"], "STALLED_SILENT")
+        self.assertIn("STALLED_SILENT", watchdog.render_escalation_packet(stalled))
+
+        budget = watchdog.evaluate_run(
+            {**base_run, "last_heartbeat_at": (t0 + timedelta(seconds=650)).isoformat()},
+            now=t0 + timedelta(seconds=660),
+            root=self.root,
+        )
+        self.assertEqual(budget["verdict"], "BUDGET_EXCEEDED")
+
+        loop_run = {
+            **base_run,
+            "max_attempts": 5,
+            "attempts": [
+                {"number": 1, "timestamp": t0.isoformat(), "hypothesis": "h1", "outcome": "fail", "error": "ImportError: foo"},
+                {"number": 2, "timestamp": t0.isoformat(), "hypothesis": "h2", "outcome": "fail", "error": "ImportError: foo"},
+                {"number": 3, "timestamp": t0.isoformat(), "hypothesis": "h3", "outcome": "fail", "error": "ImportError: foo"},
+            ],
+        }
+        error_loop = watchdog.evaluate_run(
+            loop_run, now=t0 + timedelta(seconds=30), thresholds=watchdog.WatchdogThresholds(max_attempts=5), root=self.root
+        )
+        self.assertEqual(error_loop["verdict"], "ERROR_LOOP")
+        self.assertEqual(error_loop["escalation_packet"]["last_error"], "ImportError: foo")
+
+        cap_run = {
+            **base_run,
+            "status": "escalated",
+            "attempts": [
+                {"number": 1, "timestamp": t0.isoformat(), "hypothesis": "h1", "outcome": "fail", "error": "E1"},
+                {"number": 2, "timestamp": t0.isoformat(), "hypothesis": "h2", "outcome": "fail", "error": "E2"},
+                {"number": 3, "timestamp": t0.isoformat(), "hypothesis": "h3", "outcome": "fail", "error": "E3"},
+            ],
+        }
+        retry_cap = watchdog.evaluate_run(cap_run, now=t0 + timedelta(seconds=30), root=self.root)
+        self.assertEqual(retry_cap["verdict"], "RETRY_CAP_EXCEEDED")
+        packet_md = watchdog.render_escalation_packet(retry_cap)
+        self.assertIn("git diff --stat", packet_md)
+        self.assertIn("h3", packet_md)
+
+
+if __name__ == "__main__":
+    unittest.main()

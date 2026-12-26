@@ -1,0 +1,20 @@
+---
+description: "OWASP ASI01-ASI10 agentic security, secure defaults, ADR governance, and module boundaries."
+alwaysApply: true
+---
+
+<!-- Generated from .ai/principles/security.md + architecture.md by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->
+
+# Security & Architecture Boundaries
+
+- No single scanner and no language model is the only security control. Every pull request runs independent tools: secret scanning, dependency scanning, static analysis (CodeQL and Semgrep), agent-surface security auditing, and container or infrastructure scanning where relevant.
+- Tools are expected to miss things. High-risk changes, such as authentication, authorization, cryptography, payment, personal data, and file handling, always get a human security review in addition to scans.
+- A finding is never suppressed, dismissed, or downgraded without a recorded authorization that names the approver, the reason, and an expiry date.
+- No agent may disable, skip, or weaken a security workflow.
+- Deny by default. Every endpoint and action has an explicit authorization rule and a test for the unauthorized case.
+- Validate and encode all external input and output at trust boundaries.
+- Any change to system boundaries, a published contract, the data model, a runtime dependency, or a cross-cutting pattern requires an architecture decision record in `.ai/architecture/adr/` authored from `.ai/templates/adr.md`.
+- An ADR states context, decision, alternatives considered, reuse and cost, consequences (including explicit tradeoffs), and how the decision can be reversed. Status is `proposed`, `accepted`, `superseded`, or `rejected`.
+- Accepted ADRs are immutable: to change direction, author a new ADR that supersedes the previous one and update the old ADR's status link only.
+- An ADR that introduces a component, library, or service lists the existing and open-source alternatives considered and the total cost of each, and follows the order of preference in `engineering.md` (existing, open source, build, paid).
+- HTTP APIs are described in OpenAPI under `.ai/contracts/openapi/`; data shapes in JSON Schema under `.ai/contracts/schemas/`; cross-module or CLI contracts follow `.ai/templates/contract.md`.

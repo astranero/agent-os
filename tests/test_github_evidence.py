@@ -84,8 +84,18 @@ class GitHubEvidenceTests(unittest.TestCase):
                 "check_runs": [
                     {"name": "Quality gates", "status": "completed", "conclusion": "success"}
                 ],
+                "flow_metrics": {
+                    "changed_lines": 180,
+                    "changed_files": 3,
+                    "exceeds_small_batch": False,
+                    "lead_time_hours": 4.25,
+                    "is_rework_or_revert": False,
+                },
             }
         )
+        self.assertIn("## Delivery flow metrics", packet)
+        self.assertIn("| Changed lines | 180 |", packet)
+        self.assertIn("| Lead time (hours) | 4.25 |", packet)
         self.assertIn("## Live checks", packet)
         self.assertIn("| Quality gates | completed | success |", packet)
 

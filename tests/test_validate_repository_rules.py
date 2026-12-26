@@ -55,6 +55,7 @@ VALID_RULESET = {
 VALID_CODEOWNERS = """\
 # Changes to the control tree need the project manager's review.
 /.ai/ @astranero
+/.agents/ @astranero
 /tools/ @astranero
 /.github/ @astranero
 """
@@ -153,8 +154,10 @@ class CodeownersTests(unittest.TestCase):
         self.assertEqual(rules.find_codeowners_problems(VALID_CODEOWNERS), [])
 
     def test_missing_protected_path_fails(self):
-        text = VALID_CODEOWNERS.replace("/tools/ @astranero\n", "")
-        self.assertIn("/tools/", "\n".join(rules.find_codeowners_problems(text)))
+        for protected in ("/.ai/", "/.agents/", "/tools/", "/.github/"):
+            with self.subTest(path=protected):
+                text = VALID_CODEOWNERS.replace(f"{protected} @astranero\n", "")
+                self.assertIn(protected, "\n".join(rules.find_codeowners_problems(text)))
 
     def test_placeholder_owner_fails(self):
         for placeholder in ("@username", "<owner>", "@TODO"):

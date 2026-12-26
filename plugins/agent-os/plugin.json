@@ -1,0 +1,20 @@
+{
+  "name": "agent-os",
+  "displayName": "Agent OS",
+  "version": "0.4.0",
+  "description": "Controlled AI engineering operating system with canonical .ai/ principles, role permissions, progressive-disclosure workflow skills, multi-provider compilation, and deterministic verification gates.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "astranero",
+    "url": "https://github.com/astranero"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astranero/agent-os"
+  },
+  "suggestedPrompts": [
+    "Validate the .ai/ constitution, templates, workflows, and compiled provider artifacts in this repository",
+    "Implement the next Ready card following RED-GREEN-REFACTOR TDD within small-batch vertical slices and emit a Verification Receipt",
+    "Run a multi-pass review sweep across security, architecture, docs, and compiled AI context"
+  ]
+}

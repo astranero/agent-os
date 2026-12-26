@@ -1,0 +1,25 @@
+---
+description: "Agent OS constitutional invariants, Generator != Verifier, 3-strike cap, and human-only boundaries."
+alwaysApply: true
+---
+
+<!-- Generated from .ai/principles/constitution.md by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->
+
+# Agent OS Constitution
+
+- Small, independently reviewable changes
+- No unrequested scope expansion
+- Contracts before implementation
+- Tests before implementation
+- Observable behavior over implementation details
+- Explicit error handling
+- Secure defaults
+- Accessibility by default
+- Backward compatibility
+- Reversible decisions where possible
+- Human approval for irreversible decisions
+- Evidence before completion
+- Reuse first, pay last
+- Generator ≠ Verifier
+- Bounded self-healing (3-strike cap)
+- Active runtime enforcement

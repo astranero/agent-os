@@ -1,25 +1,30 @@
 ---
-version: 0.2.0
+version: 0.3.0
 status: accepted
 owner: project-manager
 approved_by: Kozheen Taher Esa (project manager)
-approved_on: 2026-11-20
+approved_on: 2026-12-26
 ---
 
 # Project constitution
 
 This constitution governs every human and agent working in a repository that
 uses the agent-led engineering operating system. The `.ai/` directory is the
-canonical, provider-neutral source. Provider files such as `AGENTS.md`,
-`CLAUDE.md`, and `.github/agents/*.md` are generated from it and must never be
-edited by hand.
+canonical, provider-neutral source. Provider artifacts (`AGENTS.md`,
+`CLAUDE.md`, `.agents/skills/*/SKILL.md`, `.agents/hooks.json`,
+`.github/copilot-instructions.md`, `.github/agents/*.md`, and
+`.cursor/rules/*.mdc`) are compiled deterministically from `.ai/` via
+`tools/compile_providers.py`, checked for drift in CI, and must never be edited
+by hand.
 
 ## Purpose
 
 The system is a controlled development process, not a set of chat personas.
-Existing coding agents work inside defined roles, use approved tools, produce
-evidence, and cannot bypass quality gates. Humans remain responsible for
-product, architecture, security exceptions, and release decisions.
+Existing coding agents work inside defined roles, load progressive-disclosure
+workflow playbooks on demand, use approved tools under active runtime hooks,
+produce machine-checkable evidence, and cannot bypass quality gates. Humans
+remain responsible for product, architecture, security exceptions, and release
+decisions.
 
 ## Core rules
 
@@ -54,6 +59,17 @@ product, architecture, security exceptions, and release decisions.
     building it ourselves, and a paid product only when nothing else is
     possible. Among viable options, choose the lowest total cost. Every card
     records this decision (see `engineering.md`).
+14. **Generator ≠ Verifier.** Code generators never certify their own output
+    with prose confidence. Every code change requires a deterministic
+    verification oracle executed after the final edit, reported in a
+    Verification Receipt that names any Unverified Surface explicitly.
+15. **Bounded self-healing (3-strike cap).** An agent tests at most three
+    distinct hypotheses for a failing check or defect. After three failed
+    attempts it stops editing and escalates with the reproducer, raw output,
+    hypotheses tried, and `git diff --stat`.
+16. **Active runtime enforcement.** Destructive-command guards, secret checks,
+    role boundaries, and post-edit verification gates are enforced in-loop
+    through compiled lifecycle hooks (`.agents/hooks.json`) in addition to CI.
 
 ## Decision rights
 
@@ -68,9 +84,9 @@ product, architecture, security exceptions, and release decisions.
 
 No agent role may merge, approve its own work, modify branch protection,
 disable security workflows, suppress a security finding, downgrade a
-critical finding, or commit to a paid service. These capabilities are hard-coded as never grantable in
-`tools/validate_constitution.py`, so editing the manifest alone cannot grant
-them.
+critical finding, or commit to a paid service. These capabilities are
+hard-coded as never grantable in `tools/validate_constitution.py`, so editing
+the manifest alone cannot grant them.
 
 ## Precedence when principles conflict
 
@@ -84,7 +100,7 @@ the card or in an ADR:
 5. Architecture principles (`architecture.md`)
 6. Testing principles (`testing.md`)
 7. Engineering and frontend principles (`engineering.md`, `frontend.md`)
-8. Role profiles (`../roles/*.md`)
+8. Workflow playbooks (`../workflows/*.md`) and role profiles (`../roles/*.md`)
 9. Card-level instructions
 
 A lower-precedence document may tighten a higher one but never loosen it. If
@@ -96,18 +112,18 @@ the project manager.
 An agent escalates instead of guessing when it meets: ambiguous acceptance
 criteria, a needed contract or architecture change, a security finding it
 cannot classify, a need for a forbidden capability, a dependency with an
-unknown licence, or any irreversible action. Escalation is a comment on the
-card or pull request that names the decision needed, the options, and the
-recommended option.
+unknown licence, three failed hypotheses on the same defect, or any
+irreversible action. Escalation is a comment on the card or pull request that
+names the decision needed, the options, and the recommended option.
 
 ## Versioning and approval
 
-Every principle file and role profile carries `version` and `status` front
-matter. Status is `proposed`, `accepted`, or `superseded`. Versions follow
-MAJOR.MINOR.PATCH: MAJOR for a rule that removes or reverses an obligation,
-MINOR for a new obligation, PATCH for wording. Changes land through a pull
-request, are validated by `tools/validate_constitution.py`, and move to
-`accepted` only when the project manager records `approved_by` and
+Every principle file, workflow playbook, and role profile carries `version`
+and `status` front matter. Status is `proposed`, `accepted`, or `superseded`.
+Versions follow MAJOR.MINOR.PATCH: MAJOR for a rule that removes or reverses
+an obligation, MINOR for a new obligation, PATCH for wording. Changes land
+through a pull request, are validated by `tools/validate_constitution.py`, and
+move to `accepted` only when the project manager records `approved_by` and
 `approved_on`.
 
 ## Change history
@@ -116,3 +132,4 @@ request, are validated by `tools/validate_constitution.py`, and move to
 |---|---|---|---|
 | 0.1.0 | 2026-11-20 | Initial constitution | Kozheen Taher Esa |
 | 0.2.0 | 2026-11-20 | Rule 13: reuse first, open source before building, paid last | Kozheen Taher Esa |
+| 0.3.0 | 2026-12-26 | Rules 14–16: provider compilation, Generator ≠ Verifier, 3-strike cap, active runtime hooks | Kozheen Taher Esa |

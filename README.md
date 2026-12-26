@@ -1,146 +1,185 @@
-# Agent OS — agent-led engineering operating system
+# Agent OS — Portable AI Engineering Operating System (v0.4.0)
 
-A controlled development system in which existing coding agents (Copilot
-coding agent, Codex, Claude Code, Cursor, OpenHands) work inside defined
-roles, use approved tools, produce evidence, and cannot bypass quality gates.
-GitHub is the system of record; `.ai/` is the canonical, provider-neutral
-source from which provider files are later generated.
+Agent OS is a self-contained, harness-neutral engineering operating system that
+governs coding agents (**Antigravity**, **Claude Code**, **Codex CLI**,
+**Cursor**, **Gemini CLI**, and **GitHub Copilot**) with canonical `.ai/`
+governance, deterministic multi-provider compilation, fail-closed in-loop hooks,
+offline OWASP ASI01–ASI10 security auditing, paved-road verification receipts,
+and 1-command clean-machine setup.
 
-## Status
+## Clean Machine Quickstart (3 Commands)
 
-Phase 0 (constitution) and the role capability part of Phase 1 are
-`status: accepted`, approved by the project manager on 2026-11-20. The
-public system of record is [astranero/agent-os](https://github.com/astranero/agent-os),
-with a public [Agent OS Kanban project](https://github.com/users/astranero/projects/2).
-The `Protect main` ruleset is active and the initial quality-gated push passed.
-The repository also contains a controlled direct-push rejection as protection
-evidence. The normal pull-request path is verified by the live validation PR.
-This is single-maintainer mode: pull requests and all quality checks remain
-required, but GitHub does not require an independent approval because the
-project manager and agent currently use the same account. The project manager
-should still review every agent PR before merging it.
+On any fresh laptop or new coding harness:
 
-The Ready-card schema and acceptance-criteria validation (AGENT-OS-02) and
-the reuse-first, paid-last rule (AGENT-OS-02A, principles v0.2.0) are
-accepted. Every card records whether it reuses existing code, uses open
-source, builds, or pays; paid options need a named human approver.
+```bash
+# 1. Install the self-contained CLI wheel (bundles all runtime modules & .ai/ templates)
+uv tool install git+https://github.com/astranero/agent-os
+
+# 2. Configure installed harnesses non-destructively (auto-detect or all 6 harnesses)
+agent-os setup --harness auto     # or --harness all [--dry-run] [--profile ~/my-profile.yaml]
+
+# 3. Actively verify self-containment, fail-closed hooks, duplicates, and surface security
+agent-os doctor
+```
+
+> `agent-os setup` is idempotent, creates `.bak` backups before atomic JSON/Markdown
+> merges, and never overwrites user hooks, credentials, tokens, or MCP secrets.
+
+## Harness Support Matrix
+
+| Harness | User-Level Setup (`agent-os setup`) | Hooks Protocol | Rules & Skills | Fail-Closed Probe (`doctor`) |
+|---|---|---|---|---|
+| **Antigravity** | `~/.gemini/config/plugins/agent-os/` (standalone plugin bundle) | `PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop` (`--format antigravity`) | `rules/AGENTS.md` + 11 skills | Active `git push --force` deny + `agy plugin validate --strict` |
+| **Claude Code** | `~/.claude/{settings.json,skills/,agents/,CLAUDE.md}` | `PreToolUse`, `PostToolUse`, `Stop` (`--format claude`, exit 2 deny) | Marker-delimited `CLAUDE.md` + 11 skills + 7 agents | Active `Bash` force-push deny (exit 2) |
+| **Codex CLI** | `~/.codex/{hooks.json,skills/,AGENTS.md}` | `PreToolUse`, `PostToolUse`, `Stop` (`--format claude`) | Marker-delimited `AGENTS.md` + 11 skills | Active `shell_command` force-push deny (exit 2) |
+| **Cursor** | `~/.cursor/{hooks.json,skills/}` | `beforeShellExecution`, `afterFileEdit`, `stop` (`--format cursor`) | 11 skills (repo: `.cursor/rules/*.mdc`) | Active `beforeShellExecution` `permission: deny` |
+| **Gemini CLI** | `~/.gemini/{settings.json,GEMINI.md}` | `BeforeTool`, `AfterTool`, `BeforeAgent`, `AfterAgent` (`--format gemini`) | Marker-delimited `GEMINI.md` | Active `run_shell_command` `decision: deny` |
+| **GitHub Copilot** | `~/.copilot/skills/` (repo: `.github/copilot-instructions.md` & `.github/agents/`) | N/A (skills & repo instructions) | 11 skills | Surface security audit |
+
+Adding any future coding harness is a single declarative `HarnessSpec` entry in
+[`src/agent_os/harness_adapters.py`](src/agent_os/harness_adapters.py).
+
+## Per-Repo Setup: Thin Default vs. Vendored Tools
+
+Agent OS defaults to **thin mode** so TypeScript, Go, Rust, or polyglot repos
+stay completely free of vendored Python scripts:
+
+```bash
+# Fresh project (thin mode: .ai/, compiled harness files, .gitignore, CODEOWNERS, lightweight CI)
+agent-os init /path/to/new-repo --owner @you
+
+# Non-destructive adoption into an existing repo:
+# Preserves custom README.md and custom AGENTS.md prose via marker-delimited
+# `<!-- agent-os:start -->...<!-- agent-os:end -->` so `compile --check` & `verify` pass cleanly.
+agent-os adopt /path/to/existing-repo --owner @you
+
+# Opt-in vendored mode (copies tools/*.py shims + requirements*.txt for self-contained Python CI)
+agent-os init /path/to/python-repo --owner @you --vendor-tools
+```
+
+## Personal Machine Profile (Keep Public Core Generic)
+
+Keep your personal skills, companion plugins (`repo-guard`, `subagent-watchdog`,
+domain plugins), and non-secret MCP checklists in a private YAML manifest:
+
+```bash
+# Export non-secret harness, extra-skill, and companion-plugin names from this machine
+# (STRICTLY never reads mcp_config.json secrets, settings tokens, or credentials)
+agent-os profile export --output ~/my-machine-profile.yaml
+
+# Preview and apply on a new machine
+agent-os profile apply ~/my-machine-profile.yaml --dry-run
+agent-os profile apply ~/my-machine-profile.yaml
+```
+
+See [`examples/machine-profile.example.yaml`](examples/machine-profile.example.yaml)
+for the documented schema. `agent-os profile apply` enforces two hard security
+gates before writing any file:
+
+1. **Zero-secret enforcement:** Any literal secret or non-`${ENV_VAR}` value in
+   `mcp_servers` (`env`, sensitive `headers`, or secret `args`) is hard-refused.
+2. **Pre-copy security audit:** Every local `extra_skills` and `extra_plugins`
+   directory is audited by `audit_agent_surface` (OWASP ASI01–ASI10 + `SKILL.md`
+   compliance + symlink escape checks) before a single byte is copied.
+
+## Architecture
+
+1. **Canonical Control Plane (`.ai/` & bundled `src/agent_os/data/`):**
+   - `.ai/principles/` — Constitution, engineering (small-batch vertical slices,
+     complexity bounds), architecture, security (OWASP ASI01–ASI10), testing
+     (RED-GREEN-REFACTOR, anti-theater integrity), and frontend standards.
+   - `.ai/roles/` & `.ai/policies/role-permissions.yaml` — 7 least-privilege
+     roles and 7 code-enforced `NEVER_GRANTABLE_CAPABILITIES` (human-only).
+   - `.ai/workflows/` — 11 progressive-disclosure playbooks (`test-driven-development`,
+     `systematic-debugging`, `verification-harness`, `small-batch-delivery`,
+     `code-review`, `review-sweep`, `vsm-bottleneck-audit`,
+     `skill-security-audit`, `using-git-worktrees`, `documentation-and-adrs`,
+     `skill-creator`).
+   - `.ai/templates/` — Canonical card, user-story, pull-request, ADR,
+     threat-model, and interface contract templates.
+
+2. **Multi-Provider Compiler (`agent-os compile --check`):**
+   Deterministically compiles `.ai/` into `AGENTS.md` (`<= 120` lines / `< 8 KB`,
+   full or marker-delimited), `CLAUDE.md -> AGENTS.md`, `.agents/skills/*/SKILL.md`,
+   `.agents/hooks.json`, `.github/copilot-instructions.md`, `.github/agents/*.md`,
+   `.cursor/rules/*.mdc`, `plugins/agent-os/` (workspace-agnostic global rules +
+   standalone fail-closed `hooks/run_hook.py`), and `src/agent_os/data/`.
+   Optional targets: `gemini`, `gemini-extension`, `claude-hooks`, `codex-hooks`,
+   `cursor-hooks`, `multi-hooks`, `claude-plugin`.
+
+3. **In-Loop Fail-Closed Hook Runtime (`agent-os hook`):**
+   Zero-third-party-dep hook engine supporting `--format antigravity|claude|cursor|gemini`:
+   - `pre-tool`: shell-parses pipelines, wrappers (`sudo`/`env`/`timeout`/`xargs`/`docker exec`),
+     heredocs, and subshells to hard-block `git push --force`/`-f`/`+refspec`,
+     `git reset --hard`, `git clean -fd/-fx`, destructive SQL (`DROP`/`TRUNCATE`),
+     remote pipe-to-shell (`curl | sh`), `NEVER_GRANTABLE` GitHub CLI mutations,
+     live secrets, and active-role protected-path writes.
+   - `post-tool`: tracks edited code files (cleared on passing `agent-os verify`,
+     `pytest`, `unittest`, `npm/pnpm/yarn test`, `cargo test`, `go test`, `make test`,
+     `verify.sh`, or `repo-guard check`) and scans edited files for Trojan Source
+     Unicode, secrets, silent `except: pass`, and test weakening.
+   - `pre-invocation` & `stop`: one-shot hazard alert injection and repo-aware
+     **Generator != Verifier** verification reminder.
+
+4. **Paved-Road Verification, Audit & Coordination (`verify`, `audit`, `claim`, `worktree`, `watchdog`):**
+   Single deterministic `agent-os verify` suite emitting JUnit XML + Verification
+   Receipt with explicit Unverified Surface, offline `agent-os audit`, and
+   git-native card claiming, isolated worktrees, and 3-strike watchdog escalations.
+
+## Unified CLI Reference
+
+```bash
+# Machine & harness portability
+agent-os setup --harness <auto|all|name,...> [--scope user|repo] [--home PATH] [--dry-run] [--json]
+agent-os doctor [--home PATH] [--root PATH] [--json]
+agent-os profile export [--home PATH] --output ~/my-profile.yaml
+agent-os profile apply ~/my-profile.yaml [--home PATH] [--dry-run]
+
+# Repository bootstrap & compilation
+agent-os init /path/to/new-repo --owner @you [--vendor-tools]
+agent-os adopt /path/to/existing-repo --owner @you [--vendor-tools]
+agent-os compile [--check] [--targets LIST] [--root DIR]
+
+# Verification, security audit, cards, PRs, and coordination
+agent-os verify [--junit /tmp/junit.xml] [--receipt /tmp/receipt.md]
+agent-os audit [--json]
+agent-os card validate .ai/templates/examples/pilot-create-account.md
+agent-os pr check --pr-body pr.md --card card.md --draft false
+agent-os packet --pr-body pr.md --card card.md --receipt /tmp/receipt.md --output packet.md
+agent-os claim pilot-create-account --role backend-developer --worktree
+agent-os status
+agent-os watchdog
+```
+
+All `PYTHONDONTWRITEBYTECODE=1 python3 tools/<script>.py` entrypoints remain
+available as thin compatibility shims delegating to `src/agent_os/`.
 
 ## Layout
 
-```
-.ai/
-  principles/   constitution, engineering, architecture, security, testing, frontend
-  roles/        one profile per role, ten required sections each
-  policies/     role-permissions.yaml, role-capability.schema.json,
-                card-readiness.schema.json, main-branch-ruleset.json
-  templates/    implementation-card.md, user-story.md, pull-request.md,
-                examples/ (pilot card)
-.github/        generated from .ai/templates/ — do not edit by hand
-  ISSUE_TEMPLATE/  implementation-card.md, user-story.md, config.yml
-  pull_request_template.md
-  workflows/quality-gates.yml   hand-written CI, not generated
-  CODEOWNERS, dependabot.yml    hand-written, checked by validate_repository_rules.py
-tools/
-  validate_constitution.py
-  validate_card.py
-  generate_github_templates.py
-  check_pull_request.py
-  validate_repository_rules.py
-tests/
-  test_validate_constitution.py
-  test_validate_card.py
+```text
+.ai/                Canonical principles, roles, policies, templates, and 11 workflows
+.agents/            Compiled progressive-disclosure skills and Antigravity hooks.json
+.cursor/rules/      Compiled Cursor .mdc rules
+.github/            Compiled Copilot instructions/agents, generated templates, CI, CODEOWNERS
+AGENTS.md           Compiled root agent contract (CLAUDE.md -> AGENTS.md symlink)
+examples/           Starter templates (machine-profile.example.yaml)
+plugins/agent-os/   Standalone Antigravity plugin bundle (`agy plugin validate --strict`)
+pyproject.toml      Self-contained PEP 621 wheel (`src/agent_os/` + `src/agent_os/data/`)
+src/agent_os/       Core runtime modules, harness adapters, setup/doctor/profile CLIs, bundled data
+tools/              Thin compatibility shims delegating to `src/agent_os/`
+tests/              Behavioral unittest suite
 ```
 
-## Commands
+## CI & Protecting `main`
 
-```
-pip install -r requirements.txt
-python3 -m unittest discover -s tests -v
-python3 tools/validate_constitution.py
-python3 tools/validate_card.py path/to/card.md            # Ready stage
-python3 tools/validate_card.py --stage review card.md     # all results Passed
-python3 tools/validate_card.py --json card.md             # parsed card model
-python3 tools/generate_github_templates.py                # regenerate .github/
-python3 tools/generate_github_templates.py --check        # fail on drift
-python3 tools/check_pull_request.py check --pr-body body.md --card card.md --draft false
-python3 tools/validate_repository_rules.py                # ruleset, CODEOWNERS, Dependabot
-```
+`.github/workflows/quality-gates.yml` maintains exact 4-job lockstep with
+`.ai/policies/main-branch-ruleset.json` (`integration_id: 15368`, SHA-pinned
+actions, read-only permissions except `codeql`):
 
-## CI
+1. `Tests, constitution, and template drift`
+2. `Pull request and linked card`
+3. `Dependency review`
+4. `CodeQL`
 
-`.github/workflows/quality-gates.yml` runs on every pull request and push to
-`main`: unit tests, the constitution validator, and the template drift
-check. For pull requests it also requires exactly one `Closes #N` link,
-fetches that issue as the card, and validates it at the Ready stage while
-the PR is a draft and at the Review stage once it is ready for review. It
-uses a read-only token and only `actions/checkout` and `actions/setup-python`.
-
-## Protecting `main`
-
-`.ai/policies/main-branch-ruleset.json` is a GitHub repository ruleset kept
-in version control. It blocks force pushes and deleting `main`, requires a
-pull request, dismisses stale reviews when new commits arrive, and requires
-both quality-gate jobs to pass from GitHub Actions on an up-to-date branch.
-Single-maintainer mode intentionally requires no independent approval. Nobody
-can bypass the ruleset, including admins. `validate_repository_rules.py` fails
-if a workflow job is renamed without updating the ruleset.
-
-Dependabot (`.github/dependabot.yml`) opens weekly update PRs for the
-actions and the pip requirements. Those PRs cannot link a card, so they skip
-only the "Pull request and linked card" job; they still need the other check.
-
-The ruleset is already applied to `astranero/agent-os`. To reproduce or update
-it, use `gh` logged in as a repository administrator and keep the checked-in
-JSON as the source of truth:
-
-```
-gh api --method POST repos/astranero/agent-os/rulesets \
-  --input .ai/policies/main-branch-ruleset.json
-```
-
-To change it later, edit the JSON file in a reviewed PR, then update the
-ruleset with `gh api --method PUT repos/OWNER/REPO/rulesets/RULESET_ID
---input ...`. On GitHub's free plan, rulesets are enforced only on public
-repositories; a private repository needs a paid plan, which needs the
-project manager's approval.
-
-The repository deliberately keeps pull requests and required quality checks,
-but does not require an independent approval in single-maintainer mode. The
-project manager reviews the agent's PR and merges it from the same account.
-Adding a second agent identity later would allow independent code-owner review
-without changing the rest of the ruleset.
-
-## Moving to GitHub
-
-`projects/agent-os` remains inside the Magpie vault, while
-`astranero/agent-os` is the public GitHub copy. `HANDOFF.md` is a vault-only
-operator handoff and must not be published. The public copy is made by
-starting from a fresh repository and excluding vault-only/generated files:
-
-```
-rsync -a --exclude='__pycache__/' --exclude='HANDOFF.md' \
-  --exclude='.DS_Store' projects/agent-os/ /path/to/fresh/agent-os/
-```
-
-Commit and push the copy from its fresh repository. The workflow starts on the
-push and on every later pull request. Do not copy the vault's `.git`, parent
-vault files, or other files outside `projects/agent-os/`.
-
-A card is Ready when every section is filled in (no `TBD`, `TODO`, or
-`<placeholder>`), the user story reads "As a …, I want …, so that …", every
-Gherkin scenario has Given, exactly one When, and Then in that order with
-observable Then steps, at least one scenario is tagged `@failure`, and every
-scenario has a traceability row with a test location. A card can move to
-Review only when every traceability result is `Passed`.
-
-The validator checks that principles carry a version and status, every role
-profile has the required sections, the manifest uses only known
-capabilities, no capability is both granted and denied, and no role is ever
-granted merging, self-approval, branch-protection changes, security-workflow
-disabling, finding suppression, or critical-finding downgrades.
-
-## Next cards
-
-The remaining implementation cards (action pinning, review-packet generator,
-coordinator, security analysis, Storybook preview, and the first vertical
-slice) are tracked in the vault board at `.ai/KANBAN.md`.
+`.github/CODEOWNERS` protects `/.ai/`, `/.agents/`, `/tools/`, and `/.github/`.
+`HANDOFF.md` is local vault-only and remains untracked/gitignored.

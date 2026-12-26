@@ -1,0 +1,60 @@
+# Agent OS Machine Profile (Starter Template)
+#
+# Store your personal copy privately (e.g. in your private dotfiles or encrypted
+# cloud drive) — NEVER commit real tokens, API keys, or credentials.
+#
+# Usage:
+#   agent-os profile export --output ~/my-machine-profile.yaml
+#   agent-os profile apply ~/my-machine-profile.yaml --dry-run
+#   agent-os profile apply ~/my-machine-profile.yaml
+
+schema_version: 1
+name: starter-machine-profile
+
+# Harnesses to configure with Agent OS global rules, skills, and fail-closed hooks.
+# Supported: antigravity, claude, codex, cursor, gemini, copilot
+harnesses:
+  - antigravity
+  - claude
+  - codex
+  - cursor
+  - gemini
+  - copilot
+
+# Companion CLI tools checked on PATH (never auto-executed).
+companion_tools:
+  - name: repo-guard
+    check_command: repo-guard
+    install_hint: "Install repo-guard for local quality, security, and value-stream gates"
+  - name: agy
+    check_command: agy
+    install_hint: "Install Antigravity CLI to validate local plugin bundles"
+
+# Optional personal skills (each local source directory is security-audited by
+# `agent-os audit` BEFORE a single byte is copied).
+extra_skills:
+  # - name: my-domain-skill
+  #   source: ./skills/my-domain-skill
+  #   harnesses: [antigravity, claude, codex, cursor, copilot]
+  - name: example-external-skill
+    install_hint: "Point `source:` to a local folder containing a valid SKILL.md"
+
+# Optional companion plugins (each local source directory is audited BEFORE copying).
+extra_plugins:
+  # - name: subagent-watchdog
+  #   source: ./plugins/subagent-watchdog
+  - name: example-companion-plugin
+    install_hint: "Point `source:` to a local plugin directory containing plugin.json"
+
+# Non-secret MCP server templates and environment variable checklists.
+# SECURITY INVARIANT: Literal secrets/tokens are HARD-REFUSED. Use ${ENV_VAR} only.
+mcp_servers:
+  - name: github
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-github@2025.4.8"
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
+    required_env:
+      - GITHUB_PERSONAL_ACCESS_TOKEN

@@ -1,5 +1,5 @@
 ---
-version: 0.2.0
+version: 0.3.0
 status: accepted
 owner: architect
 ---
@@ -10,11 +10,12 @@ owner: architect
 
 - Any change to system boundaries, a published contract, the data model, a
   runtime dependency, or a cross-cutting pattern requires an architecture
-  decision record in `.ai/architecture/adr/`.
-- An ADR states context, decision, alternatives considered, consequences,
-  and how the decision can be reversed. Status is `proposed`, `accepted`,
-  `superseded`, or `rejected`.
-- Superseded ADRs are kept and link to their replacement.
+  decision record in `.ai/architecture/adr/` authored from `.ai/templates/adr.md`.
+- An ADR states context, decision, alternatives considered, reuse and cost,
+  consequences (including explicit tradeoffs), and how the decision can be
+  reversed. Status is `proposed`, `accepted`, `superseded`, or `rejected`.
+- Accepted ADRs are immutable: to change direction, author a new ADR that
+  supersedes the previous one and update the old ADR's status link only.
 - An ADR that introduces a component, library, or service lists the existing
   and open-source alternatives considered and the total cost of each, and
   follows the order of preference in `engineering.md` (existing,
@@ -23,20 +24,24 @@ owner: architect
 ## Contracts first
 
 - HTTP APIs are described in OpenAPI under `.ai/contracts/openapi/`; data
-  shapes in JSON Schema under `.ai/contracts/schemas/`.
+  shapes in JSON Schema under `.ai/contracts/schemas/`; cross-module or CLI
+  contracts follow `.ai/templates/contract.md`.
 - A contract is reviewed and merged before or together with the first code
   that implements it, never after.
 - Contract changes are classified as additive, deprecating, or breaking.
   Breaking changes need an ADR, a new version, and a migration plan.
 
-## Boundaries
+## Boundaries and modularity
 
-- Each module has one clear responsibility and a documented public surface.
-  Callers depend on that surface, not on internals.
+- Each module has one clear responsibility (`<= 600` lines), cohesive classes
+  (`LCOM4 == 1`), and a documented public surface. Callers depend on that
+  surface, not on private internals (`_helper` imports across modules are
+  forbidden).
 - Trust boundaries (user input, network, third-party services, file uploads,
-  inter-service calls) are named in the design and in the threat model.
-- Business rules live in code that can be tested without network, database,
-  or UI.
+  inter-service calls, and external MCP/tool surfaces) are named in the design
+  and in the threat model (`.ai/templates/threat-model.md`).
+- Business rules live in pure code that can be tested without network,
+  database, or UI.
 
 ## Non-functional requirements
 

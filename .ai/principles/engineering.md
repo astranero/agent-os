@@ -1,25 +1,34 @@
 ---
-version: 0.2.0
+version: 0.3.0
 status: accepted
 owner: architect
 ---
 
 # Engineering principles
 
-## Change size and scope
+## Small-batch vertical slices and scope
 
-- A card should be implementable in one pull request of roughly 400 changed
-  lines or fewer, excluding generated files and lockfiles. Larger work is
-  split by the architect before it becomes Ready.
+- Target vertical slices of **300 net changed lines or fewer** and **5 touched
+  source files or fewer** per commit or pull request.
+- Hard PR ceiling: **400 changed lines or fewer**, excluding lockfiles
+  (`uv.lock`, `package-lock.json`, `Cargo.lock`) and generated provider or
+  template files (`.github/ISSUE_TEMPLATE/*`, `.github/agents/*`,
+  `.agents/skills/*`, `.cursor/rules/*`). Larger legitimate changes require an
+  explicit `size/waived` label paired with a recorded rationale.
+- Separate structural prep refactors (moves, renames, helper extractions with
+  zero behavior change) from behavioral commits (features or bugfixes). Never
+  hide logic edits inside mechanical diffs.
 - A pull request changes only what its card names. Unrelated refactoring,
   formatting sweeps, and dependency bumps are separate cards.
 - If work reveals the card is wrong or too large, stop, record what was
   learned on the card, and escalate. Do not silently widen the change.
 
-## Readable code
+## Readable, bounded code
 
 - Identifiers, comments, and maintainer-facing text are in clear, plain
   English unless a domain convention requires otherwise.
+- Keep functions `<= 60` lines, cyclomatic complexity `<= 12`, cognitive
+  complexity `<= 15`, and source modules `<= 600` lines.
 - Prefer specific names, small single-purpose units, visible contracts, and
   linear control flow over clever compression.
 - Comments explain why: a constraint, trade-off, invariant, or surprising
@@ -30,14 +39,15 @@ owner: architect
 
 - Validate all external input at the boundary where it enters the system.
 - Every error is either handled with a defined behavior or propagated with
-  context. Swallowed exceptions are review blockers.
+  context. Swallowed exceptions (`except: pass`, empty `catch {}`) are review
+  blockers.
 - Error responses follow the contract's error schema and never leak stack
   traces, secrets, or internal identifiers.
 
-## Reuse and cost
+## Reuse before generating (reuse and cost)
 
-Do not reinvent the wheel. Before building anything, check what already
-exists, and choose the first viable option in this order:
+Search the repository for existing helpers, modules, or components before
+writing new code. Choose the first viable option in this order:
 
 1. **Existing:** code, components, or dependencies already in the project,
    including the standard library.
@@ -63,18 +73,23 @@ enforces this, and no agent role may commit to a paid service.
 
 ## Dependencies
 
-- A new runtime dependency requires the architect's approval on the card and
-  a licence check.
-- Lockfiles are committed. Version ranges are pinned for applications.
+- A new runtime dependency requires the architect's approval on the card, a
+  supply-chain check (slopsquatting, maintenance, vulnerabilities), and a
+  licence check.
+- Lockfiles are committed (`uv.lock`, etc.) and direct dependencies are pinned
+  to exact versions for applications.
 
 ## Documentation
 
 - When behavior, a contract, or an operational procedure changes, the
   matching documentation changes in the same pull request.
-- Each repository keeps its real test, lint, and build commands in one
-  documented place so agents and CI run the same commands.
+- Each repository keeps its real test, lint, and verify commands in canonical
+  `.ai/` sources compiled into `AGENTS.md` so agents and CI run the exact same
+  commands.
 
-## Evidence
+## Evidence and verification receipt
 
-- "It works" is not evidence. Evidence is a command, its exit status, and
-  the relevant output, captured by CI or attached to the review packet.
+- "It works" or prose self-certification is not evidence (Generator ≠ Verifier).
+- Every completed coding change includes a **Verification Receipt** naming the
+  exact deterministic commands run after the final edit, exit statuses, diff
+  audit metrics, and an explicit **Unverified surface** (or `none`).

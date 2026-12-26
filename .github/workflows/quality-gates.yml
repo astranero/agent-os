@@ -58,8 +58,14 @@ jobs:
       - name: GitHub templates match .ai/templates
         run: python tools/generate_github_templates.py --check
 
+      - name: Compiled provider artifacts match .ai/
+        run: python tools/compile_providers.py --check
+
       - name: Main-branch ruleset, CODEOWNERS, and Dependabot
         run: python tools/validate_repository_rules.py
+
+      - name: Agent surface security and SKILL.md audit
+        run: python tools/audit_agent_surface.py
 
   pull-request-gate:
     name: Pull request and linked card

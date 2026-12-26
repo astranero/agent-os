@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Standalone Agent OS lifecycle hook launcher with fail-closed stdlib guard.
+
+Resolution priority:
+1. Repository checkout `tools/hook_runtime.py` when run inside a checkout.
+2. Installed `agent_os` package or `agent-os` executable on PATH.
+3. Built-in stdlib safety fallback denying destructive git/SQL, remote
+   pipe-to-shell, NEVER_GRANTABLE `gh` commands, and leaked live secrets.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_SHELL_TOOLS = frozenset(
+    {
+        "run_command",
+        "bash",
+        "shell",
+        "execute_command",
+        "shell_command",
+        "exec_command",
+        "run_shell_command",
+        "run_terminal_cmd",
+        "beforeshellexecution",
+    }
+)
+_SQL_CLIS = frozenset(
+    {"psql", "mysql", "mariadb", "sqlite", "sqlite3", "duckdb", "sqlcmd", "pgcli", "mycli", "turso"}
+)
+_WRAPPERS = frozenset({"env", "sudo", "nice", "command", "time", "nohup", "exec"})
+_WRAPPER_VAL_OPTS = frozenset({"-u", "-g", "-p", "-C", "-S", "-n", "-k", "-s"})
+_SECRET_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
+    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("API Key", re.compile(r"\bsk-(?:proj-|ant-api\d*-)[A-Za-z0-9_-]{20,}\b")),
+    ("Slack Token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Private Key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+)
+_PIPE_SHELL_RE = re.compile(
+    r"\b(?:curl|wget|fetch)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?|perl|ruby)\b",
+    re.IGNORECASE,
+)
+_SUBSHELL_FETCH_RE = re.compile(
+    r"\b(?:sh|bash|zsh|eval)\b[^\n]*(?:\$\(|`)\s*(?:curl|wget|fetch)\b", re.IGNORECASE
+)
+_SQL_DANGER_RE = re.compile(
+    r"\b(?:DROP\s+(?:TEMPORARY\s+)?(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+(?:TABLE\s+)?)\b",
+    re.IGNORECASE,
+)
+_GH_RULESET_API_RE = re.compile(r"(?:/rulesets|/protection|/branch-protection|/code-scanning/alerts)", re.IGNORECASE)
+_SUBSHELL_CMD_RE = re.compile(r"\$\(([^()]+)\)|`([^`]+)`")
+
+
+def _try_repo_tools(argv: list[str]) -> int | None:
+    """Invoke checkout `tools/hook_runtime.py` if present next to `plugins/agent-os/`."""
+    here = Path(__file__).resolve()
+    if len(here.parents) <= 3:
+        return None
+    repo_tools = here.parents[3] / "tools"
+    if not (repo_tools / "hook_runtime.py").is_file():
+        return None
+    if str(repo_tools) not in sys.path:
+        sys.path.insert(0, str(repo_tools))
+    try:
+        import hook_runtime  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return int(hook_runtime.main(argv))
+
+
+def _try_installed_package(argv: list[str]) -> int | None:
+    """Invoke `agent_os.hook_runtime` directly when installed in the active Python."""
+    try:
+        from agent_os import hook_runtime as pkg_hook  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return int(pkg_hook.main(argv))
+
+
+def _try_cli_binary(argv: list[str], raw_stdin: str) -> int | None:
+    """Invoke `agent-os hook ...` when the CLI executable is installed on PATH."""
+    binary = shutil.which("agent-os")
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run([binary, "hook", *argv], input=raw_stdin, text=True, check=False)
+    except OSError:
+        return None
+    return int(proc.returncode)
+
+
+def _parse_cli_flags(argv: list[str]) -> tuple[str, str]:
+    """Extract `(event, fmt)` from hook CLI arguments."""
+    event = argv[0] if argv else "pre-tool"
+    fmt = "antigravity"
+    for idx, tok in enumerate(argv):
+        if tok == "--format" and idx + 1 < len(argv):
+            fmt = argv[idx + 1]
+        elif tok.startswith("--format="):
+            fmt = tok.split("=", 1)[1]
+    return event, fmt
+
+
+def _extract_shell_cmd(payload: dict[str, Any]) -> str:
+    """Extract shell command text from Antigravity, Claude, Codex, Cursor, or Gemini payloads."""
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        name = str(tool_call.get("name") or "").strip().lower()
+        args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    elif payload.get("tool_name"):
+        name = str(payload.get("tool_name") or "").strip().lower()
+        args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    elif isinstance(payload.get("command"), str):
+        name, args = "beforeshellexecution", payload
+    else:
+        return ""
+    if name not in _SHELL_TOOLS:
+        return ""
+    for key in ("CommandLine", "commandLine", "command", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _skip_wrapper_opts(tokens: list[str]) -> list[str]:
+    """Advance past wrapper flags and `KEY=VALUE` assignments while keeping inner command flags."""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            return tokens[idx + 1 :]
+        if tok in _WRAPPER_VAL_OPTS:
+            idx += 2
+            continue
+        if tok.startswith("-") or ("=" in tok and not tok.startswith("-")):
+            idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _strip_wrappers(tokens: list[str]) -> list[str]:
+    """Peel env assignments, simple wrappers, and `timeout <dur>` prefixes."""
+    cur = list(tokens)
+    while cur:
+        head = cur[0]
+        base = os.path.basename(head).lower()
+        if "=" in head and not head.startswith("-"):
+            cur = cur[1:]
+        elif base in _WRAPPERS:
+            cur = _skip_wrapper_opts(cur[1:])
+        elif base in ("timeout", "gtimeout"):
+            rest = _skip_wrapper_opts(cur[1:])
+            cur = rest[1:] if len(rest) >= 2 else []
+        else:
+            break
+    return cur
+
+
+def _deny_git_push(rest: list[str]) -> str | None:
+    """Deny `git push --force`, `-f`, or `+refspec` while permitting `--force-with-lease`."""
+    pos: list[str] = []
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        idx += 1
+        if tok == "--":
+            pos.extend(rest[idx:])
+            break
+        if tok in ("-o", "--push-option", "--receive-pack", "--exec", "--repo"):
+            idx += 1
+        elif tok == "--force" or (tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:].split("o", 1)[0]):
+            return "Blocked destructive command: `git push --force`/`-f` is denied."
+        elif not tok.startswith("-"):
+            pos.append(tok)
+    if any(ref.startswith("+") and len(ref) > 1 for ref in pos[1:]):
+        return "Blocked destructive command: `git push` with `+refspec` force-push is denied."
+    return None
+
+
+def _deny_git_clean(rest: list[str]) -> str | None:
+    """Deny `git clean` combining `-f`/`--force` with `-d`/`-x`/`-X` unless dry-run."""
+    joined = "".join(t[1:] for t in rest if t.startswith("-") and not t.startswith("--"))
+    has_f = ("--force" in rest) or ("f" in joined)
+    has_dx = bool(set(joined) & {"d", "x", "X"})
+    is_dry = ("--dry-run" in rest) or ("n" in joined)
+    if has_f and has_dx and not is_dry:
+        return "Blocked destructive command: `git clean -fd/-fx` is denied."
+    return None
+
+
+def _deny_git_tokens(tokens: list[str]) -> str | None:
+    """Check tokenized `git` command for force-push, hard reset, or destructive clean."""
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        idx += 2 if tokens[idx] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+    if idx >= len(tokens):
+        return None
+    sub, rest = tokens[idx], tokens[idx + 1 :]
+    if sub == "push":
+        return _deny_git_push(rest)
+    if sub == "reset" and "--hard" in rest:
+        return "Blocked destructive command: `git reset --hard` is denied."
+    if sub == "clean":
+        return _deny_git_clean(rest)
+    return None
+
+
+def _deny_gh_tokens(tokens: list[str], segment: str) -> str | None:
+    """Deny human-only `gh` CLI mutations (merge, disable workflow, ruleset, protection API)."""
+    words = [t for t in tokens[1:] if not t.startswith("-")]
+    pair = tuple(words[:2])
+    if pair == ("pr", "merge"):
+        return "Blocked NEVER_GRANTABLE action: `gh pr merge` is human-only."
+    if pair == ("workflow", "disable") or (words and words[0] == "ruleset"):
+        return "Blocked NEVER_GRANTABLE GitHub CLI mutation."
+    if words and words[0] == "api" and _GH_RULESET_API_RE.search(segment):
+        return "Blocked NEVER_GRANTABLE `gh api` protection/ruleset mutation."
+    return None
+
+
+def _deny_segment(segment: str, depth: int) -> str | None:
+    """Evaluate one shell segment for git, gh, or nested `-c` shell hazards."""
+    try:
+        tokens = _strip_wrappers(shlex.split(segment))
+    except ValueError:
+        tokens = _strip_wrappers(segment.split())
+    if not tokens:
+        return None
+    base = os.path.basename(tokens[0]).lower()
+    if base == "git":
+        return _deny_git_tokens(tokens)
+    if base == "gh":
+        return _deny_gh_tokens(tokens, segment)
+    if depth < 2 and base in ("sh", "bash", "zsh") and "-c" in tokens:
+        pos = tokens.index("-c")
+        if pos + 1 < len(tokens):
+            return _fallback_deny_reason(tokens[pos + 1], depth + 1)
+    return None
+
+
+def _check_static_hazards(command: str) -> str | None:
+    """Check command text for live secrets, pipe-to-shell, and destructive SQL CLIs."""
+    for label, pattern in _SECRET_RES:
+        if pattern.search(command):
+            return f"Blocked command containing live secret material ({label})."
+    if _PIPE_SHELL_RE.search(command) or _SUBSHELL_FETCH_RE.search(command):
+        return "Blocked remote pipe-to-shell execution."
+    if _SQL_DANGER_RE.search(command):
+        words = {os.path.basename(tok).lower() for tok in re.findall(r"[A-Za-z0-9_./-]+", command)}
+        if words & _SQL_CLIS:
+            return "Blocked destructive SQL statement via CLI client."
+    return None
+
+
+def _check_subshells(command: str, depth: int) -> str | None:
+    """Recursively evaluate `$(...)` and backtick substitutions up to depth 2."""
+    if depth >= 2:
+        return None
+    for match in _SUBSHELL_CMD_RE.finditer(command):
+        reason = _fallback_deny_reason(match.group(1) or match.group(2) or "", depth + 1)
+        if reason:
+            return reason
+    return None
+
+
+def _fallback_deny_reason(command: str, depth: int = 0) -> str | None:
+    """Return a denial reason for destructive or forbidden shell commands, else None."""
+    if not command:
+        return None
+    static_hit = _check_static_hazards(command)
+    if static_hit:
+        return static_hit
+    for part in re.split(r"&&|\|\||;|\||\n", command):
+        reason = _deny_segment(part.strip(), depth)
+        if reason:
+            return reason
+    return _check_subshells(command, depth)
+
+
+def _emit_decision(event: str, fmt: str, reason: str | None) -> int:
+    """Emit protocol-compliant JSON/exit code for standalone fallback decisions."""
+    if event != "pre-tool":
+        out = {"decision": "allow"} if (event == "stop" and fmt in ("antigravity", "gemini")) else {}
+        sys.stdout.write(json.dumps(out) + "\n")
+        return 0
+    if fmt == "claude":
+        if reason:
+            sys.stderr.write(reason + "\n")
+            return 2
+        sys.stdout.write("{}\n")
+        return 0
+    if fmt == "cursor":
+        payload = (
+            {"permission": "deny", "userMessage": reason, "agentMessage": reason}
+            if reason
+            else {"permission": "allow"}
+        )
+        sys.stdout.write(json.dumps(payload) + "\n")
+        return 0
+    payload = {"decision": "deny", "reason": reason} if reason else {"decision": "allow"}
+    sys.stdout.write(json.dumps(payload) + "\n")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    """Forward hook events to full runtime or enforce standalone stdlib safety gate."""
+    for runner in (_try_repo_tools, _try_installed_package):
+        code = runner(argv)
+        if code is not None:
+            return code
+
+    raw_stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+    cli_code = _try_cli_binary(argv, raw_stdin)
+    if cli_code is not None:
+        return cli_code
+
+    event, fmt = _parse_cli_flags(argv)
+    try:
+        parsed = json.loads(raw_stdin) if raw_stdin.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    payload = parsed if isinstance(parsed, dict) else {}
+    reason = _fallback_deny_reason(_extract_shell_cmd(payload)) if event == "pre-tool" else None
+    return _emit_decision(event, fmt, reason)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
