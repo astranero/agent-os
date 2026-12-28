@@ -140,12 +140,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     clean_env["AGENT_OS_IFC_DB"] = str(ifc_db)
     clean_env["AGENT_OS_IFC"] = "1"
 
-    if bindings:
-        with credential_broker.CredentialBroker(bindings) as broker:
-            clean_env["AGENT_OS_AIRLOCK_BROKER_URL"] = f"http://127.0.0.1:{broker.port}/proxy"
-            clean_env["AGENT_OS_AIRLOCK_BROKER_TOKEN"] = broker.token
-            return _exec_airlock_child(cmd, ws, tmp_dir, clean_env, args, broker_port=broker.port)
-    return _exec_airlock_child(cmd, ws, tmp_dir, clean_env, args, broker_port=None)
+    with credential_broker.CredentialBroker(bindings, ifc_db=ifc_db) as broker:
+        clean_env["AGENT_OS_AIRLOCK_BROKER_URL"] = f"http://127.0.0.1:{broker.port}/proxy"
+        clean_env["AGENT_OS_AIRLOCK_IFC_URL"] = f"http://127.0.0.1:{broker.port}/ifc/evaluate"
+        clean_env["AGENT_OS_AIRLOCK_BROKER_TOKEN"] = broker.token
+        return _exec_airlock_child(cmd, ws, tmp_dir, clean_env, args, broker_port=broker.port)
 
 
 def build_parser() -> argparse.ArgumentParser:

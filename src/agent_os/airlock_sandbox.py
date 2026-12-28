@@ -26,16 +26,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SENSITIVE_ENV_RE = re.compile(
-    r"(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|API_KEY)",
+    r"(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|API_KEY|"
+    r"DATABASE_URL|REDIS_URL|MONGODB_URI|KUBECONFIG|DOCKER_HOST|SENTRY_DSN|PGPASSWORD|MYSQL_PWD|"
+    r"_(?:DSN|URI|CONN|CONNECTION_STRING)$)",
     re.IGNORECASE,
 )
+_URL_EMBEDDED_CRED_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^/\s@]+:[^/\s@]+@", re.IGNORECASE)
 _PLACEHOLDER_RE = re.compile(r"^__AIRLOCK_SECRET_[A-Za-z0-9_]+_[0-9a-f]{12}__$")
 SAFE_ENV_EXACT = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TMPDIR",
     "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "VIRTUAL_ENV", "PWD",
     "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP",
     "AGENT_OS_AIRLOCK_SESSION", "AGENT_OS_IFC_DB", "AGENT_OS_IFC",
-    "AGENT_OS_AIRLOCK_BROKER_URL", "AGENT_OS_AIRLOCK_BROKER_TOKEN",
+    "AGENT_OS_AIRLOCK_BROKER_URL", "AGENT_OS_AIRLOCK_IFC_URL", "AGENT_OS_AIRLOCK_BROKER_TOKEN",
 })
 DEFAULT_DENY_HOME_RELS: tuple[str, ...] = (
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".npmrc", ".pypirc",
@@ -77,6 +80,7 @@ class SandboxOptions:
     backend: str = "auto"
     no_network: bool = False
     broker_port: int | None = None
+    broker_socket: Path | None = None
     extra_deny_reads: tuple[Path, ...] = ()
     allow_unsafe_fallback: bool = False
 
@@ -112,7 +116,9 @@ def sanitize_environment(
     *,
     secret_allowlist: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, str], dict[str, SecretBinding]]:
-    """Strip host secrets from `env` and issue opaque placeholders for allowlisted secrets."""
+    """Strip host secrets from `env` (by key or live-secret value) and issue opaque placeholders."""
+    from agent_os import shell_safety
+
     allow = secret_allowlist or {}
     clean: dict[str, str] = {}
     bindings: dict[str, SecretBinding] = {}
@@ -129,7 +135,9 @@ def sanitize_environment(
         if _PLACEHOLDER_RE.match(val):
             clean[key] = val
             continue
-        if not _is_safe_env_key(key) and SENSITIVE_ENV_RE.search(key):
+        if not _is_safe_env_key(key) and (
+            SENSITIVE_ENV_RE.search(key) or _URL_EMBEDDED_CRED_RE.match(val) or shell_safety.find_live_secret(val)
+        ):
             continue
         clean[key] = val
     return clean, bindings
@@ -219,13 +227,14 @@ def render_seatbelt_profile(
 
 
 def _build_nono_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
-    cmd = ["nono", "run", "--allow-write", str(opts.workspace.resolve()), "--allow-write", str(opts.tmp_dir.resolve())]
-    for pstr in _all_deny_paths(opts.extra_deny_reads):
-        cmd.extend(["--deny-read", pstr])
-    for sock in _linux_deny_unix_sockets():
-        cmd.extend(["--deny-unix-socket", sock])
+    """Construct authentic `always-further/nono` CLI invocation (deny-by-default capability sandbox)."""
+    cmd = [
+        "nono", "run",
+        "--allow", str(opts.workspace.resolve()),
+        "--write", str(opts.tmp_dir.resolve()),
+    ]
     if opts.no_network:
-        cmd.append("--no-network")
+        cmd.append("--block-net")
     return [*cmd, "--", *command]
 
 
@@ -253,6 +262,9 @@ def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
         _append_bwrap_mask(cmd, sock)
     for pstr in _all_deny_paths(opts.extra_deny_reads):
         _append_bwrap_mask(cmd, pstr)
+    if opts.broker_socket is not None and opts.broker_socket.exists():
+        sock_s = str(opts.broker_socket.resolve())
+        cmd.extend(["--bind", sock_s, sock_s])
     if opts.no_network:
         cmd.append("--unshare-net")
     return [*cmd, "--", *command]
@@ -270,10 +282,15 @@ def build_sandbox_command(
     """Construct list-form argv wrapping `command` inside the selected OS kernel sandbox."""
     resolved = resolve_backend(backend) if backend == "auto" else backend
     no_network = bool(extra.get("no_network", False))
+    raw_port = extra.get("broker_port")
+    broker_port = int(raw_port) if raw_port is not None else None
+    raw_sock = extra.get("broker_socket")
+    broker_socket = Path(str(raw_sock)) if raw_sock is not None else None
     deny_tuple = tuple(Path(p) for p in (extra.get("extra_deny_reads") or ()))  # type: ignore[arg-type]
     opts = SandboxOptions(
         workspace=workspace, tmp_dir=tmp_dir, backend=resolved or backend,
-        no_network=no_network, extra_deny_reads=deny_tuple,
+        no_network=no_network, broker_port=broker_port, broker_socket=broker_socket,
+        extra_deny_reads=deny_tuple,
     )
     if resolved == "seatbelt":
         exe = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"

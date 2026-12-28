@@ -14,6 +14,7 @@ Runs strictly outside the sandboxed child process on `127.0.0.1:<ephemeral_port>
 from __future__ import annotations
 
 import hmac
+import http.client
 import http.server
 import ipaddress
 import json
@@ -22,8 +23,8 @@ import socket
 import ssl
 import threading
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from agent_os.airlock_sandbox import SecretBinding
@@ -41,27 +42,51 @@ class BrokerPolicyError(PermissionError):
     """Raised when an outbound request violates URL scheme, SSRF, redirect, or host-allowlist policy."""
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse HTTP 3xx redirects so secrets cannot be bounced to an unallowlisted host."""
+def _is_strictly_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True iff `ip_obj` is globally routable and not private/loopback/link-local/reserved/multicast."""
+    if getattr(ip_obj, "ipv4_mapped", None) is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(
+        ip_obj.is_global
+        and not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    )
 
-    def redirect_request(self, *_args: Any, **_kwargs: Any) -> Any:
-        """Reject any HTTP 3xx redirect attempt."""
-        raise BrokerPolicyError("Blocked outbound HTTP redirect inside credential broker")
 
-
-def _assert_public_host(host: str, port: int) -> None:
-    """Resolve `host` and reject loopback, link-local, private, multicast, or reserved IPs."""
+def _assert_public_host(host: str, port: int) -> str:
+    """Resolve `host`, reject any non-public IP, and return the first validated IP for pinned connection."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise BrokerPolicyError(f"DNS resolution failed for host '{host}': {exc}") from exc
+    if not infos:
+        raise BrokerPolicyError(f"DNS resolution returned no addresses for host '{host}'")
+    first_ip = ""
     for info in infos:
         raw_ip = str(info[4][0]).split("%", 1)[0]
         ip_obj = ipaddress.ip_address(raw_ip)
-        if getattr(ip_obj, "ipv4_mapped", None) is not None:
-            ip_obj = ip_obj.ipv4_mapped
-        if not ip_obj.is_global:
+        if not _is_strictly_public_ip(ip_obj):
             raise BrokerPolicyError(f"Blocked SSRF to non-public address '{ip_obj}' for host '{host}'")
+        if not first_ip:
+            first_ip = raw_ip
+    return first_ip
+
+
+def _open_pinned_connection(scheme: str, host: str, port: int, pinned_ip: str) -> http.client.HTTPConnection:
+    """Connect directly to `pinned_ip` (preventing DNS rebinding) while preserving TLS SNI for `host`."""
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(pinned_ip, port=port, timeout=15.0, context=ctx)
+        raw_sock = socket.create_connection((pinned_ip, port), timeout=15.0)
+        conn.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        return conn
+    return http.client.HTTPConnection(pinned_ip, port=port, timeout=15.0)
 
 
 def _default_http_transport(
@@ -70,23 +95,33 @@ def _default_http_transport(
     headers: dict[str, str],
     body: bytes,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Perform an outbound HTTPS/HTTP request blocking SSRF and 3xx redirects."""
+    """Perform a DNS-pinned outbound HTTPS/HTTP request blocking SSRF and 3xx redirects."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise BrokerPolicyError("Unsupported outbound URL scheme")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise BrokerPolicyError("URL userinfo is forbidden in credential broker")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    _assert_public_host(parsed.hostname.lower(), port)
+    host = parsed.hostname.lower()
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    pinned_ip = _assert_public_host(host, port)
 
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    opener.add_handler(_NoRedirectHandler())
-    req = urllib.request.Request(url, data=body or None, headers=headers, method=method.upper())
-    with opener.open(req, timeout=15.0) as resp:
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    req_headers = dict(headers)
+    req_headers["Host"] = host if port == default_port else f"{host}:{port}"
+    conn = _open_pinned_connection(parsed.scheme, host, port, pinned_ip)
+    try:
+        conn.request(method.upper(), target, body=body or None, headers=req_headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            raise BrokerPolicyError(f"Blocked outbound HTTP {status} redirect inside credential broker")
         raw = resp.read(MAX_BROKER_BODY + 1)[:MAX_BROKER_BODY]
-        return int(resp.status), dict(resp.headers.items()), raw
+        return status, dict(resp.getheaders()), raw
+    finally:
+        conn.close()
 
 
 def _substitute_placeholders(
@@ -178,7 +213,13 @@ class _BrokerRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_json_dict(self) -> dict[str, Any] | None:
-        length = min(int(self.headers.get("Content-Length") or 0), MAX_BROKER_BODY)
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return None
+        if length < 0 or length > MAX_BROKER_BODY:
+            return None
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -186,9 +227,9 @@ class _BrokerRequestHandler(http.server.BaseHTTPRequestHandler):
         return payload if isinstance(payload, dict) else None
 
     def do_POST(self) -> None:
-        """Authenticate and proxy one `/proxy` JSON request."""
+        """Authenticate and dispatch `/proxy` or `/ifc/evaluate` JSON requests."""
         broker: CredentialBroker = self.server.broker  # type: ignore[attr-defined]
-        if self.path != "/proxy":
+        if self.path not in ("/proxy", "/ifc/evaluate"):
             self._write_json(404, {"error": "not found"})
             return
         provided = str(self.headers.get("X-Airlock-Token") or "")
@@ -198,13 +239,23 @@ class _BrokerRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         payload = self._read_json_dict()
         if payload is None:
-            self._write_json(400, {"error": "invalid JSON object payload"})
+            self._write_json(400, {"error": "invalid JSON object payload or Content-Length"})
             return
         try:
-            code, out = broker.handle_proxy_payload(payload)
+            code, out = (
+                broker.handle_ifc_payload(payload)
+                if self.path == "/ifc/evaluate"
+                else broker.handle_proxy_payload(payload)
+            )
         except BrokerPolicyError as exc:
             broker.stats["blocked"] += 1
             self._write_json(403, {"error": str(exc)})
+            return
+        except TimeoutError as exc:
+            self._write_json(504, {"error": f"Upstream timeout: {exc}"})
+            return
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            self._write_json(502, {"error": f"Upstream transport error: {exc}"})
             return
         self._write_json(code, out)
 
@@ -218,7 +269,7 @@ class _BrokerHTTPServer(http.server.ThreadingHTTPServer):
 
 
 class CredentialBroker:
-    """Thread-backed localhost HTTP broker enforcing 256-bit token auth & host-bound secret injection."""
+    """Thread-backed localhost HTTP broker enforcing 256-bit token auth, secret injection & host-side IFC."""
 
     def __init__(
         self,
@@ -226,12 +277,14 @@ class CredentialBroker:
         *,
         transport: TransportFn | None = None,
         allow_http: bool = False,
+        ifc_db: Path | None = None,
     ) -> None:
         self.bindings = dict(bindings)
         self.allow_http = allow_http
+        self.ifc_db = ifc_db
         self.token = secrets.token_hex(32)
         self._transport = transport or _default_http_transport
-        self.stats: dict[str, int] = {"allowed": 0, "blocked": 0, "redacted": 0}
+        self.stats: dict[str, int] = {"allowed": 0, "blocked": 0, "redacted": 0, "ifc_checks": 0}
         self._server: _BrokerHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -241,6 +294,24 @@ class CredentialBroker:
         if self._server is None:
             raise RuntimeError("CredentialBroker is not running")
         return int(self._server.server_address[1])
+
+    def handle_ifc_payload(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Evaluate one prospective IFC check outside the sandbox against host SQLite state."""
+        from agent_os import ifc_store
+
+        session_id = str(payload.get("session_id") or "").strip() or "default"
+        workspace = str(payload.get("workspace") or "").strip() or "."
+        tool_name = str(payload.get("tool_name") or "").strip()
+        args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+        decision = ifc_store.evaluate_prospective(session_id, workspace, tool_name, args, db_path=self.ifc_db)
+        self.stats["ifc_checks"] += 1
+        return 200, {
+            "allowed": decision.allowed,
+            "reason": decision.reason,
+            "has_private_data": decision.has_private_data,
+            "has_untrusted_input": decision.has_untrusted_input,
+            "has_external_egress": decision.has_external_egress,
+        }
 
     def handle_proxy_payload(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Process one authenticated `/proxy` request payload and return `(http_status, json_body)`."""
@@ -279,3 +350,42 @@ class CredentialBroker:
 
     def __exit__(self, *_exc: object) -> None:
         self.stop()
+
+
+def query_broker_ifc(
+    ifc_url: str,
+    token: str,
+    *,
+    session_id: str,
+    workspace: Path | str,
+    tool_name: str,
+    args: dict[str, Any],
+    timeout: float = 3.0,
+) -> tuple[bool, str]:
+    """Query the host-side Airlock broker `/ifc/evaluate` endpoint from inside a sandboxed hook."""
+    parsed = urllib.parse.urlparse(ifc_url)
+    host = parsed.hostname or "127.0.0.1"
+    if host not in ("127.0.0.1", "localhost"):
+        return False, "Blocked: Airlock IFC broker URL must target localhost."
+    port = parsed.port or 80
+    body = json.dumps({
+        "session_id": session_id,
+        "workspace": str(workspace),
+        "tool_name": tool_name,
+        "args": args,
+    }).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            parsed.path or "/ifc/evaluate",
+            body=body,
+            headers={"Content-Type": "application/json", "X-Airlock-Token": token},
+        )
+        resp = conn.getresponse()
+        data = json.loads(resp.read(MAX_BROKER_BODY).decode("utf-8"))
+        if resp.status != 200 or not isinstance(data, dict):
+            return False, f"Blocked: Airlock IFC broker returned HTTP {resp.status}."
+        return bool(data.get("allowed", False)), str(data.get("reason") or "")
+    finally:
+        conn.close()

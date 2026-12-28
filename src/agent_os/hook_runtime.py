@@ -287,21 +287,21 @@ def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | N
 
 
 def _evaluate_ifc_if_active(
-    payload: dict[str, Any],
-    tool_name: str,
-    args: dict[str, Any],
-    repo_root: Path,
+    payload: dict[str, Any], tool_name: str, args: dict[str, Any], repo_root: Path,
 ) -> str | None:
-    """Run APPA prospective Rule-of-Two IFC check when airlock/IFC mode is active."""
+    """Run APPA prospective Rule-of-Two IFC check via Airlock broker (preferred) or local SQLite."""
     session_id = os.environ.get("AGENT_OS_AIRLOCK_SESSION", "").strip()
     ifc_enabled = os.environ.get("AGENT_OS_IFC", "").strip().lower() in ("1", "true", "yes")
     if not session_id and not ifc_enabled:
         return None
+    sid = session_id or str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "default")
+    ifc_url = os.environ.get("AGENT_OS_AIRLOCK_IFC_URL", "").strip()
+    broker_tok = os.environ.get("AGENT_OS_AIRLOCK_BROKER_TOKEN", "").strip()
+    if ifc_url and broker_tok:
+        from agent_os import credential_broker
+        allowed, reason = credential_broker.query_broker_ifc(ifc_url, broker_tok, session_id=sid, workspace=repo_root, tool_name=tool_name, args=args)
+        return None if allowed else reason
     from agent_os import ifc_store
-
-    sid = session_id or str(
-        payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "default"
-    )
     decision = ifc_store.evaluate_prospective(sid, repo_root, tool_name, args)
     return None if decision.allowed else decision.reason
 
