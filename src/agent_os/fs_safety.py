@@ -39,6 +39,8 @@ def _normalize_target(raw: str) -> str:
         return "/"
     if not cleaned.startswith(("$", "~")):
         normed = posixpath.normpath(cleaned.replace("\\", "/"))
+        if normed.startswith("//"):
+            normed = "/" + normed.lstrip("/")
         if normed == "/":
             return "/"
         cleaned = normed
@@ -125,17 +127,25 @@ def _split_find_paths_and_expr(args: list[str]) -> tuple[list[str], list[str]]:
     return (paths or ["."]), args[idx:]
 
 
+def _exec_clause_deletes(expr: list[str], start: int) -> bool:
+    """Return True if a `find -exec/-execdir ... ;/+` clause invokes `rm` directly or via wrapper."""
+    end = start
+    while end < len(expr) and expr[end] not in (";", "+"):
+        end += 1
+    sub = expr[start:end]
+    if any(os.path.basename(a).lower() == "rm" for a in sub):
+        return True
+    head = os.path.basename(sub[0]).lower() if sub else ""
+    return head in ("sh", "bash", "zsh", "dash", "ksh", "env") and any("rm" in a for a in sub[1:])
+
+
 def _find_deletes_files(expr: list[str]) -> bool:
-    """Return True if a `find` expression executes `-delete`, `-exec rm`, or shell wrapper calling `rm`."""
+    """Return True if a `find` expression executes `-delete`, `-exec rm`, or wrapped/shell `rm`."""
     for idx, tok in enumerate(expr):
         if tok == "-delete":
             return True
-        if tok in ("-exec", "-execdir") and idx + 1 < len(expr):
-            cmd = os.path.basename(expr[idx + 1]).lower()
-            if cmd == "rm":
-                return True
-            if cmd in ("sh", "bash", "zsh", "dash", "ksh") and any("rm" in a for a in expr[idx + 2 : idx + 6]):
-                return True
+        if tok in ("-exec", "-execdir") and idx + 1 < len(expr) and _exec_clause_deletes(expr, idx + 1):
+            return True
     return False
 
 

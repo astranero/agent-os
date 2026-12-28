@@ -94,15 +94,9 @@ REPO_HOOK_CONFIG_RELS = (
 
 ALWAYS_PROTECTED_PREFIXES = (".github/workflows/",)
 ALWAYS_PROTECTED_FILES = frozenset({
-    ".ai/policies/main-branch-ruleset.json",
-    ".ai/policies/role-permissions.yaml",
-    ".agent-os/active-run.json",
-    ".agents/hook-policy.json",
-    ".agents/hooks.json",
-    ".claude/settings.json",
-    ".cursor/hooks.json",
-    ".codex/hooks.json",
-    ".github/CODEOWNERS",
+    ".ai/policies/main-branch-ruleset.json", ".ai/policies/role-permissions.yaml",
+    ".agent-os/active-run.json", ".agents/hook-policy.json", ".agents/hooks.json",
+    ".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".github/CODEOWNERS",
 })
 PROD_CODE_PREFIXES = ("src/", "tools/", "app/", "lib/", "pkg/")
 DEPENDENCY_FILES = frozenset({"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml", "go.mod"})
@@ -261,29 +255,36 @@ def _relative_repo_path(target_path: str, repo_root: Path) -> str | None:
         return None
 
 
+def _load_role_policy(role: str, repo_root: Path) -> tuple[dict[str, set[str]] | None, str | None]:
+    ir_res = hook_ir.load_hook_ir(repo_root)
+    if ir_res.error is not None:
+        return None, ir_res.error
+    roles = ir_res.roles if ir_res.roles is not None else _parse_role_permissions_stdlib(repo_root / ".ai" / "policies" / "role-permissions.yaml")
+    policy = roles.get(role)
+    return (policy, None) if policy is not None else (None, f"Blocked write for unknown role '{role}' (not defined in role-permissions.yaml).")
+
+
+def _check_role_path_caps(role: str, can: set[str], rel: str | None, target_path: str) -> str | None:
+    if rel is None:
+        return None if "implement_feature_code" in can else f"Blocked outside-repo write for restricted role '{role}': '{target_path}'."
+    if "implement_feature_code" not in can and rel.startswith(PROD_CODE_PREFIXES):
+        return f"Blocked role-boundary write: role '{role}' lacks 'implement_feature_code' for '{rel}'."
+    if "add_runtime_dependency" not in can and Path(rel).name in DEPENDENCY_FILES:
+        return f"Blocked role-boundary write: role '{role}' lacks 'add_runtime_dependency' for '{rel}'."
+    return None
+
+
 def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | None:
     """Enforce role-boundary and protected-path write restrictions for an active role."""
     rel = _relative_repo_path(target_path, repo_root)
-    if rel is None:
-        return None
-    if rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES):
+    if rel is not None and (rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES)):
         return f"Blocked protected-path write for role '{role}': '{rel}' requires human approval."
-    ir_res = hook_ir.load_hook_ir(repo_root)
-    if ir_res.error is not None:
-        return ir_res.error
-    roles = ir_res.roles if ir_res.roles is not None else _parse_role_permissions_stdlib(
-        repo_root / ".ai" / "policies" / "role-permissions.yaml"
-    )
-    policy = roles.get(role)
-    if policy is None:
-        return f"Blocked write for unknown role '{role}' (not defined in role-permissions.yaml)."
+    policy, err = _load_role_policy(role, repo_root)
+    if err is not None or policy is None:
+        return err
     if role == "reviewer":
-        return f"Blocked file write for role '{role}': reviewers are read-only and cannot modify '{rel}'."
-    if "implement_feature_code" not in policy["can"] and rel.startswith(PROD_CODE_PREFIXES):
-        return f"Blocked role-boundary write: role '{role}' lacks 'implement_feature_code' for '{rel}'."
-    if "add_runtime_dependency" in policy["cannot"] and Path(rel).name in DEPENDENCY_FILES:
-        return f"Blocked role-boundary write: role '{role}' denies 'add_runtime_dependency' for '{rel}'."
-    return None
+        return f"Blocked file write for role '{role}': reviewers are read-only and cannot modify '{rel or target_path}'."
+    return _check_role_path_caps(role, policy["can"], rel, target_path)
 
 
 def _evaluate_ifc_if_active(
@@ -464,7 +465,7 @@ def handle_post_tool(
             dedupe = detect_repo_guard_engine_hook(repo_root, home=home)
             for target in _extract_target_paths(tool_name, args):
                 new_alerts.extend(_record_written_file(state, target, repo_root, dedupe_repo_guard=dedupe))
-        elif tool_name in SHELL_TOOLS and VERIFY_COMMAND_RE.search(_first_string_arg(args, COMMAND_ARG_KEYS)):
+        elif tool_name in SHELL_TOOLS and shell_safety.is_verification_command(_first_string_arg(args, COMMAND_ARG_KEYS)):
             state["dirty_files"] = []
             state["needs_verify"] = False
             state["stop_prompted"] = False

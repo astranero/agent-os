@@ -302,19 +302,20 @@ def grant_declassification(
     workspace_root: Path | str,
     *,
     reason: str,
-    approved_by: str = "human",
-    ttl_seconds: int = 300,
-    tool_scope: str = "",
-    db_path: Path | None = None,
+    **opts: Any,
 ) -> None:
     """Record a time-bounded (and optionally tool-scoped) human declassification approval."""
+    approved_by = str(opts.get("approved_by") or "human")
+    ttl_seconds = max(10, int(opts.get("ttl_seconds", 300)))
+    tool_scope = str(opts.get("tool_scope") or "").strip()[:80]
+    db_path = opts.get("db_path")
     ws_hash = workspace_hash(workspace_root)
-    expires = _utc_iso(_utc_now() + datetime.timedelta(seconds=max(10, int(ttl_seconds))))
+    expires = _utc_iso(_utc_now() + datetime.timedelta(seconds=ttl_seconds))
     with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
         conn.execute(
             "INSERT INTO declassifications (session_id, workspace_hash, reason, approved_by, expires_at, tool_scope) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, ws_hash, reason[:240], approved_by[:80], expires, tool_scope.strip()[:80]),
+            (session_id, ws_hash, reason[:240], approved_by[:80], expires, tool_scope),
         )
 
 

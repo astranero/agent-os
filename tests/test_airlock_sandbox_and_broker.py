@@ -43,19 +43,21 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
         self.assertEqual(bindings[placeholder].real_value, "ghp_real_github_token_value_1234567890")
         self.assertEqual(bindings[placeholder].allowed_hosts, ("api.github.com",))
 
-    def test_nono_command_locks_down_systemd_dbus_unix_sockets(self) -> None:
+    def test_nono_command_uses_real_nono_cli_flags_and_locks_down_network(self) -> None:
         from agent_os import airlock_sandbox as sb
 
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
             ws.mkdir()
             cmd = sb.build_sandbox_command(
-                ["echo", "hi"], workspace=ws, tmp_dir=Path(tmp) / "t", backend="nono",
+                ["echo", "hi"], workspace=ws, tmp_dir=Path(tmp) / "t", backend="nono", no_network=True,
             )
-            joined = " ".join(cmd)
-            self.assertEqual(cmd[0], "nono")
-            self.assertIn("--deny-unix-socket", joined)
-            self.assertIn("dbus", joined)
+            self.assertEqual(cmd[:2], ["nono", "run"])
+            self.assertIn("--allow", cmd)
+            self.assertIn("--write", cmd)
+            self.assertIn("--block-net", cmd)
+            self.assertNotIn("--deny-unix-socket", cmd)
+            self.assertNotIn("--allow-rw", cmd)
 
     def test_live_macos_seatbelt_blocks_secret_reads_and_outside_writes_while_allowing_workspace(self) -> None:
         from agent_os import airlock_sandbox as sb

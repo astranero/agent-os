@@ -81,7 +81,7 @@ def _check_git_push(sub_args: list[str]) -> str | None:
                 return reason
         else:
             positional.append(tok)
-    if any(ref.startswith("+") and len(ref) > 1 for ref in positional[1:]):
+    if any(ref.startswith("+") and len(ref) > 1 for ref in positional):
         return "Blocked destructive command: `git push` with `+refspec` force-push is denied."
     return None
 
@@ -180,8 +180,12 @@ def check_gh_stage(args: list[str]) -> str | None:
     head = non_flags[0] if non_flags else ""
     if head == "ruleset":
         return "Blocked NEVER_GRANTABLE action: `gh ruleset` (`modify_branch_protection`) is human-only."
-    if head == "api" and any(seg in " ".join(args).lower() for seg in GH_PROTECTED_API_SEGMENTS):
-        return "Blocked NEVER_GRANTABLE action: `gh api` against branch protection/rulesets/security alerts is human-only."
+    if head == "api":
+        joined = " ".join(args).lower()
+        if any(seg in joined for seg in GH_PROTECTED_API_SEGMENTS) or (
+            "/pulls/" in joined and "/merge" in joined
+        ) or ("/actions/workflows/" in joined and "/disable" in joined):
+            return "Blocked NEVER_GRANTABLE action: `gh api` against branch protection/rulesets/merge/workflows is human-only."
     return None
 
 
@@ -195,20 +199,33 @@ def is_sql_cli(stage: list[str]) -> bool:
 
 
 def find_destructive_sql(text: str) -> str | None:
-    """Return matched destructive SQL statement after stripping SQL literals and comments."""
-    cleaned = SQL_BLOCK_COMMENT_RE.sub(" ", SQL_LINE_COMMENT_RE.sub("", SQL_SINGLE_STR_RE.sub("''", text)))
+    """Return matched destructive SQL statement after stripping SQL comments then string literals."""
+    no_comments = SQL_BLOCK_COMMENT_RE.sub(" ", SQL_LINE_COMMENT_RE.sub("", text))
+    cleaned = SQL_SINGLE_STR_RE.sub("''", no_comments)
     match = DESTRUCTIVE_SQL_RE.search(cleaned)
     return match.group(0).upper() if match else None
 
 
+_SQL_VALUE_FLAGS = frozenset({"-c", "-e", "-q", "-Q", "--command", "--execute", "--query"})
+
+
 def _extract_sql_arg_parts(stage: list[str]) -> list[str]:
-    """Extract non-flag arguments and attached `-c`/`-e`/`-q`/`-Q` SQL payloads from a stage."""
+    """Extract non-flag arguments, SQL value-flag payloads (even starting with `--`), and `--command=`/`--execute=`."""
     parts: list[str] = []
-    for tok in stage[1:]:
+    idx = 1
+    while idx < len(stage):
+        tok = stage[idx]
+        if tok in _SQL_VALUE_FLAGS and idx + 1 < len(stage):
+            parts.append(stage[idx + 1])
+            idx += 2
+            continue
         if len(tok) > 2 and tok[0] == "-" and tok[1] in "ceQq" and tok[2] != "-":
             parts.append(tok[2:])
+        elif tok.startswith(("--command=", "--execute=", "--query=")):
+            parts.append(tok.split("=", 1)[1])
         elif not tok.startswith("-"):
             parts.append(tok)
+        idx += 1
     return parts
 
 

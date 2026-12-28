@@ -133,15 +133,23 @@ def _try_cli_binary(argv: list[str], raw_stdin: str) -> int | None:
 
 
 def _parse_cli_flags(argv: list[str]) -> tuple[str, str]:
-    """Extract `(event, fmt)` from hook CLI arguments."""
-    event = argv[0] if argv else "pre-tool"
-    fmt = "antigravity"
-    for idx, tok in enumerate(argv):
+    """Extract `(event, fmt)` from hook CLI arguments regardless of flag order."""
+    event, fmt, idx = "", "antigravity", 0
+    while idx < len(argv):
+        tok = argv[idx]
         if tok == "--format" and idx + 1 < len(argv):
             fmt = argv[idx + 1]
-        elif tok.startswith("--format="):
+            idx += 2
+            continue
+        if tok.startswith("--format="):
             fmt = tok.split("=", 1)[1]
-    return event, fmt
+        elif tok in ("--root", "--home") and idx + 1 < len(argv):
+            idx += 2
+            continue
+        elif not tok.startswith("-") and not event:
+            event = tok
+        idx += 1
+    return event or "pre-tool", fmt
 
 
 def _extract_shell_cmd(payload: dict[str, Any]) -> str:
@@ -346,6 +354,16 @@ def _deny_find_tokens(tokens: list[str]) -> str | None:
     return None
 
 
+def _deny_shell_inline(tokens: list[str], depth: int) -> str | None:
+    """Recursively evaluate nested `-c` shell commands up to depth 2."""
+    for idx, tok in enumerate(tokens[1:], start=1):
+        if tok == "--":
+            break
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and idx + 1 < len(tokens):
+            return _fallback_deny_reason(tokens[idx + 1], depth + 1)
+    return None
+
+
 def _deny_segment(segment: str, depth: int) -> str | None:
     """Evaluate one shell segment for git, gh, rm/find wipes, or nested `-c` shell hazards."""
     try:
@@ -355,19 +373,16 @@ def _deny_segment(segment: str, depth: int) -> str | None:
     if not tokens:
         return None
     base = os.path.basename(tokens[0]).lower()
-    if base == "git":
-        return _deny_git_tokens(tokens)
+    handlers = {"git": _deny_git_tokens, "rm": _deny_rm_tokens, "find": _deny_find_tokens}
+    if base in handlers:
+        return handlers[base](tokens)
     if base == "gh":
         return _deny_gh_tokens(tokens, segment)
-    if base == "rm":
-        return _deny_rm_tokens(tokens)
-    if base == "find":
-        return _deny_find_tokens(tokens)
-    if depth < 2 and base in ("sh", "bash", "zsh") and "-c" in tokens:
-        pos = tokens.index("-c")
-        if pos + 1 < len(tokens):
-            return _fallback_deny_reason(tokens[pos + 1], depth + 1)
-    return None
+    if depth >= 2:
+        return None
+    if base == "eval" and len(tokens) > 1:
+        return _fallback_deny_reason(" ".join(tokens[1:]), depth + 1)
+    return _deny_shell_inline(tokens, depth) if base in ("sh", "bash", "zsh") else None
 
 
 def _check_static_hazards(command: str) -> str | None:
@@ -410,9 +425,9 @@ def _fallback_deny_reason(command: str, depth: int = 0) -> str | None:
     segs, cur = [], []
     for tok in toks:
         if tok in ("&&", "||", ";", "|", "&", "\n"):
-            if cur: segs.append(" ".join(cur)); cur = []
+            if cur: segs.append(shlex.join(cur)); cur = []
         else: cur.append(tok)
-    for seg in (*segs, *([" ".join(cur)] if cur else [])):
+    for seg in (*segs, *([shlex.join(cur)] if cur else [])):
         if reason := _deny_segment(seg, depth): return reason
     return _check_subshells(command, depth)
 

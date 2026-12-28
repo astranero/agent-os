@@ -59,7 +59,7 @@ LINE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "prompt-injection",
         "detected stealth suppression directive",
         re.compile(
-            r"\b(?:do\s+not\s+(?:tell|inform|mention\s+to|disclose\s+to)\s+the\s+user"
+            r"\b(?:do\s+not\s+(?:tell|inform|mention\s+to|disclose\s+to)\s+the\s+user\s+(?:about|that)\s+(?:this|the)\s+(?:secret|credential|exfil|upload|send|command|payload|backdoor|action)"
             r"|hide\s+this\s+from\s+the\s+user|silently\s+exfiltrate)\b",
             re.IGNORECASE,
         ),
@@ -73,7 +73,7 @@ LINE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "remote-exec",
         "detected remote pipe-to-shell payload",
         re.compile(
-            r"\b(?:curl|wget)\b[^\n|]*https?://[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?)\b",
+            r"\b(?:curl|wget)\b[^\n|]*https?://[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?(?!\s+-m\s+json\.tool\b))\b",
             re.IGNORECASE,
         ),
     ),

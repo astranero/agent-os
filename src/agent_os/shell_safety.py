@@ -28,7 +28,8 @@ from agent_os.shell_safety_rules import (
     find_live_secret,
 )
 
-LIST_SEPARATORS = frozenset({";", "&&", "||", "\n", "&", "(", ")", "{", "}"})
+LIST_SEPARATORS = frozenset({";", "&&", "||", "\n", "&"})
+GROUP_TOKENS = frozenset({"(", ")", "{", "}"})
 PIPE_SEPARATORS = frozenset({"|", "|&"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 REMOTE_FETCHERS = frozenset({"curl", "wget", "fetch"})
@@ -264,8 +265,7 @@ def _tokenize_shell(command: str) -> list[str]:
         raw_tokens = re.findall(r"&&|\|\||\|\&|<<-?|<<<|;|\||\n|[()]|[^\s;&|\n()]+", command)
     tokens: list[str] = []
     for tok in raw_tokens:
-        is_redir = bool(tok) and tok[0] in "<>" and any(ch in tok for ch in ";|&()\n") and tok not in (">&", "<&")
-        tokens.extend(SPLIT_OPERATOR_RE.findall(tok) if (PURE_OPERATOR_RE.match(tok) or is_redir) else [tok])
+        tokens.extend(SPLIT_OPERATOR_RE.findall(tok) if PURE_OPERATOR_RE.match(tok) else [tok])
     return tokens
 
 
@@ -316,19 +316,49 @@ def _unwrap_container(base: str, rest: list[str]) -> list[str] | None:
     return inner[1:] if len(inner) >= 2 else inner
 
 
+_LEADING_REDIR_RE = re.compile(r"^(?:\d*)(?:>>?|<<-?|<<<|<&|>&|<>)$")
+_ATTACHED_REDIR_RE = re.compile(r"^(?:\d*)(?:>>?|<<-?|<<<|<&|>&)\S+")
+
+
+def _split_env_string(raw: str, tail: list[str]) -> list[str]:
+    try:
+        return [*shlex.split(raw), *tail]
+    except ValueError:
+        return [raw, *tail]
+
+
+def _unwrap_env_tokens(rest: list[str]) -> list[str]:
+    """Unwrap `env` flags/assignments including `-S`/`--split-string` after preceding flags."""
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--":
+            return rest[idx + 1 :]
+        if tok in ("-S", "--split-string") and idx + 1 < len(rest):
+            return _split_env_string(rest[idx + 1], rest[idx + 2 :])
+        if tok.startswith("--split-string="):
+            return _split_env_string(tok.split("=", 1)[1], rest[idx + 1 :])
+        if tok in WRAPPER_VALUE_OPTS["env"]:
+            idx += 2
+        elif (tok.startswith("-") and tok != "-") or ENV_ASSIGN_RE.match(tok):
+            idx += 1
+        else:
+            return rest[idx:]
+    return []
+
+
 def _unwrap_once(tokens: list[str]) -> list[str] | None:
-    """Strip one leading env assignment or wrapper command, or return None."""
+    """Strip one leading redirection, grouping brace/paren, env assignment, or wrapper command."""
     head = tokens[0]
-    if ENV_ASSIGN_RE.match(head):
+    if head in ("(", ")", "{", "}") or ENV_ASSIGN_RE.match(head) or _ATTACHED_REDIR_RE.match(head):
         return tokens[1:]
+    if _LEADING_REDIR_RE.match(head):
+        return tokens[2:] if len(tokens) >= 2 else []
     base = os.path.basename(head).lower()
     if base in SIMPLE_WRAPPERS:
         return tokens[1:]
-    if base == "env" and len(tokens) >= 3 and tokens[1] in ("-S", "--split-string"):
-        try:
-            return [*shlex.split(tokens[2]), *tokens[3:]]
-        except ValueError:
-            return tokens[2:]
+    if base == "env":
+        return _unwrap_env_tokens(tokens[1:])
     if base in WRAPPER_VALUE_OPTS:
         return _strip_opt_prefix(tokens[1:], WRAPPER_VALUE_OPTS[base])
     if base in ("timeout", "gtimeout"):
@@ -426,13 +456,77 @@ def _check_single_stage(stage: list[str], depth: int) -> str | None:
     return evaluate_command(nested, depth=depth + 1) if nested else None
 
 
+def _check_xargs_rm_pipeline(raw_pipeline: list[list[str]], unwrapped: list[list[str]]) -> str | None:
+    """Catch `echo .git | xargs rm -rf` where upstream feeds catastrophic targets into `xargs rm`."""
+    for idx, (raw_st, st) in enumerate(zip(raw_pipeline, unwrapped)):
+        if idx == 0 or not st or os.path.basename(st[0]).lower() != "rm":
+            continue
+        if not any(os.path.basename(tok).lower() == "xargs" for tok in raw_st):
+            continue
+        upstream_tokens = [tok for up in unwrapped[:idx] for tok in up[1:] if not tok.startswith("-")]
+        if upstream_tokens:
+            if hit := fs_safety.check_rm_stage([*st[1:], *upstream_tokens]):
+                return hit
+    return None
+
+
 def _check_pipeline(pipeline: list[list[str]], heredocs: dict[str, str], depth: int) -> str | None:
     """Evaluate all safety rules across one parsed shell pipeline."""
-    stages = [_unwrap_command(stage) for stage in pipeline]
-    reason = _check_pipe_to_shell(stages)
+    cleaned_pipe = [[t for t in st if t not in GROUP_TOKENS] for st in pipeline]
+    stages = [_unwrap_command(stage) for stage in cleaned_pipe]
+    reason = _check_pipe_to_shell(stages) or _check_xargs_rm_pipeline(cleaned_pipe, stages)
     for stage in stages:
         reason = reason or _check_single_stage(stage, depth)
     return reason or _check_shell_stdin(stages, heredocs, depth) or shell_safety_rules.check_sql_pipeline(stages, heredocs)
+
+
+_VERIFY_HELP_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
+_VERIFY_SINGLE_BINS = frozenset({"pytest", "vitest", "jest", "verify.sh"})
+_VERIFY_FIRST_ARG: dict[str, str] = {
+    "agent-os": "verify", "agent_os": "verify",
+    "repo-guard": "check", "ai-repo": "check",
+    "cargo": "test", "go": "test", "swift": "test", "make": "test",
+}
+_VERIFY_JS_RUNNERS = frozenset({"npm", "pnpm", "yarn"})
+
+
+def _python_or_shell_verifies(base: str, rest: list[str]) -> bool:
+    if not rest:
+        return False
+    if base in ("python", "python3"):
+        is_mod = len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("unittest", "pytest")
+        return is_mod or os.path.basename(rest[0]).lower() == "verify_harness.py"
+    return base in SHELL_BINARIES and os.path.basename(rest[0]).lower() == "verify.sh"
+
+
+def _stage_is_verification(stage: list[str]) -> bool:
+    """Return True iff one unwrapped executable stage runs an actual verification/test command."""
+    if not stage or any(tok in _VERIFY_HELP_FLAGS for tok in stage[1:]):
+        return False
+    base, rest = os.path.basename(stage[0]).lower(), stage[1:]
+    if base in _VERIFY_SINGLE_BINS:
+        return True
+    expected = _VERIFY_FIRST_ARG.get(base)
+    if expected is not None:
+        return bool(rest) and rest[0] == expected
+    if base in _VERIFY_JS_RUNNERS:
+        return bool(rest) and (rest[0] == "test" or rest[:2] == ["run", "test"])
+    return _python_or_shell_verifies(base, rest)
+
+
+def is_verification_command(command: str) -> bool:
+    """Return True if a parsed shell command actually executes a verification or test stage."""
+    if not command or not command.strip():
+        return False
+    joined_cmd = re.sub(r"\\\r?\n", "", command)
+    stripped, _ = _extract_heredocs(joined_cmd)
+    no_comments = _strip_shell_comments(stripped)
+    for list_chunk in _split_by_separators(_tokenize_shell(no_comments), LIST_SEPARATORS):
+        for stage in _split_by_separators(list_chunk, PIPE_SEPARATORS):
+            cleaned = [t for t in stage if t not in GROUP_TOKENS]
+            if _stage_is_verification(_unwrap_command(cleaned)):
+                return True
+    return False
 
 
 def evaluate_command(command: str, depth: int = 0) -> str | None:

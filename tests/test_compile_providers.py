@@ -145,7 +145,8 @@ class ProviderCompilerTests(unittest.TestCase):
 class RealRepositoryProviderTests(unittest.TestCase):
     def test_real_repository_has_zero_provider_drift_and_valid_plugin_manifest(self):
         completed = subprocess.run(
-            [sys.executable, str(COMPILER_SCRIPT), "--check"],
+            [sys.executable, str(COMPILER_SCRIPT), "--check", "--root", str(PROJECT_ROOT)],
+            cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
             check=False,

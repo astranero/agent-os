@@ -359,20 +359,18 @@ def _core_skill_names() -> set[str]:
         return set()
 
 
-def _is_third_party_skill_budget_warning(
+def _is_third_party_skill_advisory(
     home: Path, surface: Path, finding: dict[str, Any], core_skills: set[str]
 ) -> bool:
-    """Return True if a finding is a third-party `SKILL.md` line/byte budget overrun."""
-    if finding.get("category") != "skill-compliance" or finding.get("severity") != "MEDIUM":
-        return False
-    if "exceeds budget" not in str(finding.get("message") or ""):
-        return False
+    """Return True if a finding is a third-party user-skill compliance/install-doc advisory."""
     agent_os_plugin = (home / ".gemini" / "config" / "plugins" / "agent-os").resolve()
     if surface.resolve() == agent_os_plugin:
         return False
     parts = Path(str(finding.get("path") or "")).parts
     skill_name = parts[0] if len(parts) >= 2 else ""
-    return bool(skill_name) and skill_name not in core_skills
+    if not skill_name or skill_name in core_skills:
+        return False
+    return str(finding.get("category") or "") == "skill-compliance"
 
 
 def _check_user_surface_audit(home: Path) -> DoctorCheck:
@@ -389,7 +387,7 @@ def _check_user_surface_audit(home: Path) -> DoctorCheck:
         total_files += int(report["files_scanned"])
         for finding in report["findings"]:
             detail = f"{surface.name}/{finding['path']}:{finding['line']} [{finding['category']}] {finding['message']}"
-            if _is_third_party_skill_budget_warning(home, surface, finding, core_skills):
+            if _is_third_party_skill_advisory(home, surface, finding, core_skills):
                 warning_details.append(detail)
             elif finding["severity"] in ("CRITICAL", "HIGH") or finding["category"] == "skill-compliance":
                 blocking_details.append(detail)
@@ -404,8 +402,8 @@ def _check_user_surface_audit(home: Path) -> DoctorCheck:
         return DoctorCheck(
             "user-surface-audit",
             "WARN",
-            f"0 security blockers; {len(warning_details)} third-party skill budget warning(s) across {total_files} file(s): {warning_details[0]}",
-            guidance="Third-party SKILL.md files over 250 lines / 24 KB are reported as WARN; trim if desired",
+            f"0 core security blockers; {len(warning_details)} third-party skill advisory(ies) across {total_files} file(s): {warning_details[0]}",
+            guidance="Third-party user skills with compliance/doc advisories are reported as WARN; inspect or trim if desired",
         )
     return DoctorCheck(
         "user-surface-audit",
