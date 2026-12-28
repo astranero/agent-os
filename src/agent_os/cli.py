@@ -46,6 +46,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "patterns": "Buffer recurring antipatterns, cluster root causes, and mine transcript corrections",
     "hook": "Execute lifecycle hook event (pre-tool/post-tool/pre-invocation/stop)",
     "airlock": "Run harnesses inside kernel capability sandbox with brokered secrets and session IFC",
+    "jittest": "Run ACH diff-scoped mutation gate, shortcut detector, and trajectory cheat audit",
     "claim": "Claim a Ready card for a permitted role with optional worktree",
     "worktree": "Create, list, or cleanly remove isolated git worktrees",
     "watchdog": "Classify active run health and emit escalation packets",
@@ -125,6 +126,11 @@ def _dispatch_airlock(rest: list[str]) -> int:
     return int(airlock_cli.main(rest))
 
 
+def _dispatch_jittest(rest: list[str]) -> int:
+    from agent_os import jittest_gate
+    return int(jittest_gate.main(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -143,6 +149,7 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "audit": _dispatch_audit,
     "hook": _dispatch_hook,
     "airlock": _dispatch_airlock,
+    "jittest": _dispatch_jittest,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),
