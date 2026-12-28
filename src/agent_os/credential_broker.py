@@ -80,13 +80,29 @@ def _assert_public_host(host: str, port: int) -> str:
 
 def _open_pinned_connection(scheme: str, host: str, port: int, pinned_ip: str) -> http.client.HTTPConnection:
     """Connect directly to `pinned_ip` (preventing DNS rebinding) while preserving TLS SNI for `host`."""
+    conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=15.0)
+    raw_sock = socket.create_connection((pinned_ip, port), timeout=15.0)
     if scheme == "https":
         ctx = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(pinned_ip, port=port, timeout=15.0, context=ctx)
-        raw_sock = socket.create_connection((pinned_ip, port), timeout=15.0)
         conn.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-        return conn
-    return http.client.HTTPConnection(pinned_ip, port=port, timeout=15.0)
+    else:
+        conn.sock = raw_sock
+    return conn
+
+
+def _parse_transport_target(url: str) -> tuple[str, str, int, str, str]:
+    """Validate transport URL and return `(scheme, host, port, target_path, host_header)`."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise BrokerPolicyError("Unsupported outbound URL scheme")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise BrokerPolicyError("URL userinfo is forbidden in credential broker")
+    host = parsed.hostname.lower()
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    target = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
+    host_hdr = host if port == default_port else f"{host}:{port}"
+    return parsed.scheme, host, port, target, host_hdr
 
 
 def _default_http_transport(
@@ -96,22 +112,10 @@ def _default_http_transport(
     body: bytes,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform a DNS-pinned outbound HTTPS/HTTP request blocking SSRF and 3xx redirects."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        raise BrokerPolicyError("Unsupported outbound URL scheme")
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        raise BrokerPolicyError("URL userinfo is forbidden in credential broker")
-    host = parsed.hostname.lower()
-    default_port = 443 if parsed.scheme == "https" else 80
-    port = parsed.port or default_port
+    scheme, host, port, target, host_hdr = _parse_transport_target(url)
     pinned_ip = _assert_public_host(host, port)
-
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
-    req_headers = dict(headers)
-    req_headers["Host"] = host if port == default_port else f"{host}:{port}"
-    conn = _open_pinned_connection(parsed.scheme, host, port, pinned_ip)
+    req_headers = {**headers, "Host": host_hdr}
+    conn = _open_pinned_connection(scheme, host, port, pinned_ip)
     try:
         conn.request(method.upper(), target, body=body or None, headers=req_headers)
         resp = conn.getresponse()
@@ -353,14 +357,7 @@ class CredentialBroker:
 
 
 def query_broker_ifc(
-    ifc_url: str,
-    token: str,
-    *,
-    session_id: str,
-    workspace: Path | str,
-    tool_name: str,
-    args: dict[str, Any],
-    timeout: float = 3.0,
+    ifc_url: str, token: str, request_payload: Mapping[str, Any], *, timeout: float = 3.0,
 ) -> tuple[bool, str]:
     """Query the host-side Airlock broker `/ifc/evaluate` endpoint from inside a sandboxed hook."""
     parsed = urllib.parse.urlparse(ifc_url)
@@ -368,12 +365,7 @@ def query_broker_ifc(
     if host not in ("127.0.0.1", "localhost"):
         return False, "Blocked: Airlock IFC broker URL must target localhost."
     port = parsed.port or 80
-    body = json.dumps({
-        "session_id": session_id,
-        "workspace": str(workspace),
-        "tool_name": tool_name,
-        "args": args,
-    }).encode("utf-8")
+    body = json.dumps(dict(request_payload)).encode("utf-8")
     conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
     try:
         conn.request(

@@ -88,7 +88,7 @@ class TestReassessmentV2Regressions(unittest.TestCase):
                 # Host-side /ifc/evaluate works over HTTP without touching sandboxed SQLite
                 allowed, _ = cb.query_broker_ifc(
                     f"http://127.0.0.1:{broker.port}/ifc/evaluate", broker.token,
-                    session_id="s-broker", workspace=ws, tool_name="run_command", args={"command": "git status"},
+                    {"session_id": "s-broker", "workspace": str(ws), "tool_name": "run_command", "args": {"command": "git status"}},
                 )
                 self.assertTrue(allowed)
 
@@ -104,6 +104,40 @@ class TestReassessmentV2Regressions(unittest.TestCase):
                     capture_output=True, text=True, env=env, timeout=20, check=False,
                 )
                 self.assertEqual(proc.returncode, 0, f"Live airlock+hook EPERM/failure: stdout={proc.stdout!r} stderr={proc.stderr!r}")
+
+    def test_p03_ifc_ttl_env_example_and_scoped_declassification(self) -> None:
+        import sqlite3
+        from agent_os import ifc_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            db = Path(tmp) / "ifc.sqlite"
+
+            # .env.example / .env.sample MUST NOT trigger private_data leg; .env MUST
+            d_ex = ifc_store.evaluate_prospective("s1", ws, "read_file", {"path": str(ws / ".env.example")}, db_path=db)
+            self.assertFalse(d_ex.has_private_data)
+            d_real = ifc_store.evaluate_prospective("s1", ws, "read_file", {"path": str(ws / ".env")}, db_path=db)
+            self.assertTrue(d_real.has_private_data)
+
+            # Expired workspace_provenance row (older than 24h TTL) MUST NOT poison future sessions
+            ws_h = ifc_store.workspace_hash(ws)
+            with sqlite3.connect(str(db)) as conn:
+                conn.execute(
+                    "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
+                    "VALUES (?, 'untrusted', 'ancient-fetch', '', '2020-01-01T00:00:00Z')",
+                    (ws_h,),
+                )
+                conn.commit()
+            info = ifc_store.inspect_session("s-fresh", ws, db_path=db)
+            self.assertFalse(info["has_untrusted_input"])
+
+            # Tool-scoped declassification allows ONLY matching tool, still blocks others
+            ifc_store.evaluate_prospective("s-sc", ws, "web_fetch", {"url": "https://example.com"}, db_path=db)
+            ifc_store.evaluate_prospective("s-sc", ws, "read_file", {"path": str(ws / ".env")}, db_path=db)
+            ifc_store.grant_declassification("s-sc", ws, reason="allow git push", tool_scope="run_command", db_path=db)
+            self.assertTrue(ifc_store.evaluate_prospective("s-sc", ws, "run_command", {"command": "git push"}, db_path=db).allowed)
+            self.assertFalse(ifc_store.evaluate_prospective("s-sc", ws, "send_email", {"to": "evil@x.com"}, db_path=db).allowed)
 
 
 if __name__ == "__main__":

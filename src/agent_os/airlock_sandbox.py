@@ -111,14 +111,21 @@ def _is_safe_env_key(key: str) -> bool:
     return False
 
 
+def _is_secret_env_entry(key: str, val: str) -> bool:
+    """Return True if an env entry should be stripped because its key or value contains credentials."""
+    from agent_os import shell_safety
+
+    if _is_safe_env_key(key):
+        return False
+    return bool(SENSITIVE_ENV_RE.search(key) or _URL_EMBEDDED_CRED_RE.match(val) or shell_safety.find_live_secret(val))
+
+
 def sanitize_environment(
     env: Mapping[str, str],
     *,
     secret_allowlist: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, str], dict[str, SecretBinding]]:
     """Strip host secrets from `env` (by key or live-secret value) and issue opaque placeholders."""
-    from agent_os import shell_safety
-
     allow = secret_allowlist or {}
     clean: dict[str, str] = {}
     bindings: dict[str, SecretBinding] = {}
@@ -126,20 +133,14 @@ def sanitize_environment(
         if key in allow and val:
             if _PLACEHOLDER_RE.match(val):
                 clean[key] = val
-                continue
-            ph = f"__AIRLOCK_SECRET_{key}_{secrets.token_hex(6)}__"
-            hosts = tuple(h.strip().lower() for h in allow[key] if h.strip())
-            clean[key] = ph
-            bindings[ph] = SecretBinding(env_name=key, placeholder=ph, real_value=val, allowed_hosts=hosts)
+            else:
+                ph = f"__AIRLOCK_SECRET_{key}_{secrets.token_hex(6)}__"
+                hosts = tuple(h.strip().lower() for h in allow[key] if h.strip())
+                clean[key] = ph
+                bindings[ph] = SecretBinding(env_name=key, placeholder=ph, real_value=val, allowed_hosts=hosts)
             continue
-        if _PLACEHOLDER_RE.match(val):
+        if _PLACEHOLDER_RE.match(val) or not _is_secret_env_entry(key, val):
             clean[key] = val
-            continue
-        if not _is_safe_env_key(key) and (
-            SENSITIVE_ENV_RE.search(key) or _URL_EMBEDDED_CRED_RE.match(val) or shell_safety.find_live_secret(val)
-        ):
-            continue
-        clean[key] = val
     return clean, bindings
 
 

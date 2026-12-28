@@ -56,16 +56,18 @@ CREATE TABLE IF NOT EXISTS declassifications (
     workspace_hash TEXT NOT NULL,
     reason TEXT NOT NULL,
     approved_by TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    tool_scope TEXT NOT NULL DEFAULT ''
 );
 """
+DEFAULT_WS_TAINT_TTL_HOURS = 24
 
 _PRIVATE_PATH_RE = re.compile(
     r"(?:(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s'\"]+|/home/[^/\s'\"]+)/\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials|config/gh|config/gcloud|azure|terraform\.d)|"
     r"(?:^|[/\s'\"=])\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials)(?=$|[/\s'\"])|"
     r"/etc/(?:shadow|master\.passwd)|"
     r"/Library/Keychains|"
-    r"(?:^|[/\s'\"=;|&<>])\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"=;|&<>])|"
+    r"(?:^|[/\s'\"=;|&<>])\.env(?!\.(?:example|sample|template|dist|defaults|schema)(?=$|[/\s'\"=;|&<>]))(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"=;|&<>])|"
     r"(?:^|[/\s'\"])(?:id_rsa|id_ed25519|credentials\.json|keychain)(?=$|[/\s'\"])|"
     r"\b(?:printenv|env\s*\|)\b.*(?:key|secret|token|pass))",
     re.IGNORECASE | re.DOTALL,
@@ -83,9 +85,9 @@ _EGRESS_TOOL_TOKENS = (
     "http_post", "upload", "publish",
 )
 _EGRESS_CMD_RE = re.compile(
-    r"(?:\b(?:curl|wget)\b.*(?:-X\s*POST|--request\s+POST|-d\b|--data|--json|--post-file|-F\b|-T\b|--upload-file|\?[^\s'\"]+=)|"
-    r"\b(?:urllib\.request|requests\.(?:post|put|patch|get)|httpx\.(?:post|put|patch|get)|fetch\s*\()|"
-    r"\b(?:nc|ncat|netcat|scp|rsync|sftp)\b|"
+    r"(?:\b(?:curl|wget)\b.*(?:-X\s*POST|--request\s+POST|-d\b|--data|--json|--post-file|-F\b|-T\b|--upload-file|-H\b|--header|\?[^\s'\"]+=)|"
+    r"\b(?:urllib\.request|requests\.(?:post|put|patch|get)|httpx\.(?:post|put|patch|get)|http\.client|socket\.create_connection|fetch\s*\()|"
+    r"\b(?:nc|ncat|netcat|scp|rsync|sftp|dig|nslookup)\b|"
     r"\bgit\s+push\b|\bgh\s+(?:pr\s+create|issue\s+comment|pr\s+comment)\b)",
     re.IGNORECASE | re.DOTALL,
 )
@@ -136,6 +138,9 @@ def _connect(db_path: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA_SQL)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(declassifications)").fetchall()}
+            if "tool_scope" not in cols:
+                conn.execute("ALTER TABLE declassifications ADD COLUMN tool_scope TEXT NOT NULL DEFAULT ''")
             _INITIALIZED_DBS.add(key)
         if write:
             conn.execute("BEGIN IMMEDIATE")
@@ -191,21 +196,39 @@ def _load_session_row(conn: sqlite3.Connection, session_id: str, ws_hash: str) -
     }
 
 
+def _ws_taint_cutoff_iso() -> str:
+    raw_hrs = os.environ.get("AGENT_OS_IFC_WS_TTL_HOURS", str(DEFAULT_WS_TAINT_TTL_HOURS))
+    try:
+        hrs = max(1, int(raw_hrs))
+    except ValueError:
+        hrs = DEFAULT_WS_TAINT_TTL_HOURS
+    return _utc_iso(_utc_now() - datetime.timedelta(hours=hrs))
+
+
 def _load_workspace_untrusted(conn: sqlite3.Connection, ws_hash: str) -> list[str]:
+    cutoff = _ws_taint_cutoff_iso()
     rows = conn.execute(
-        "SELECT DISTINCT source FROM workspace_provenance WHERE workspace_hash = ? AND taint_kind = 'untrusted'",
-        (ws_hash,),
+        "SELECT DISTINCT source FROM workspace_provenance "
+        "WHERE workspace_hash = ? AND taint_kind = 'untrusted' AND recorded_at >= ?",
+        (ws_hash, cutoff),
     ).fetchall()
     return [str(r[0]) for r in rows]
 
 
-def _has_active_declassification(conn: sqlite3.Connection, session_id: str, ws_hash: str) -> bool:
+def _has_active_declassification(
+    conn: sqlite3.Connection, session_id: str, ws_hash: str, tool_name: str = "",
+) -> bool:
     now_iso = _utc_iso()
-    row = conn.execute(
-        "SELECT 1 FROM declassifications WHERE session_id = ? AND workspace_hash = ? AND expires_at > ? LIMIT 1",
+    rows = conn.execute(
+        "SELECT tool_scope FROM declassifications WHERE session_id = ? AND workspace_hash = ? AND expires_at > ?",
         (session_id, ws_hash, now_iso),
-    ).fetchone()
-    return row is not None
+    ).fetchall()
+    low_tool = tool_name.strip().lower()
+    for (scope,) in rows:
+        sc = str(scope or "").strip().lower()
+        if not sc or (low_tool and (low_tool == sc or low_tool.startswith(sc))):
+            return True
+    return False
 
 
 def _upsert_session(
@@ -243,6 +266,23 @@ def _merge_unique(items: list[str], label: str, active: bool) -> list[str]:
     return [*items, label]
 
 
+def _upsert_workspace_provenance(
+    conn: sqlite3.Connection, ws_hash: str, taint_kind: str, source: str, content_sha256: str = "",
+) -> None:
+    """Insert deduplicated workspace provenance and prune entries older than TTL."""
+    src_s = source[:160]
+    conn.execute("DELETE FROM workspace_provenance WHERE recorded_at < ?", (_ws_taint_cutoff_iso(),))
+    conn.execute(
+        "DELETE FROM workspace_provenance WHERE workspace_hash = ? AND taint_kind = ? AND source = ?",
+        (ws_hash, taint_kind, src_s),
+    )
+    conn.execute(
+        "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (ws_hash, taint_kind, src_s, content_sha256, _utc_iso()),
+    )
+
+
 def record_workspace_taint(
     workspace_root: Path | str,
     taint_kind: str,
@@ -251,14 +291,10 @@ def record_workspace_taint(
     content_sha256: str = "",
     db_path: Path | None = None,
 ) -> None:
-    """Persist workspace-scoped provenance surviving across session resets."""
+    """Persist workspace-scoped provenance surviving across session resets (TTL-bounded)."""
     ws_hash = workspace_hash(workspace_root)
     with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
-        conn.execute(
-            "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (ws_hash, taint_kind, source[:160], content_sha256, _utc_iso()),
-        )
+        _upsert_workspace_provenance(conn, ws_hash, taint_kind, source, content_sha256)
 
 
 def grant_declassification(
@@ -268,16 +304,17 @@ def grant_declassification(
     reason: str,
     approved_by: str = "human",
     ttl_seconds: int = 300,
+    tool_scope: str = "",
     db_path: Path | None = None,
 ) -> None:
-    """Record a time-bounded human declassification approval for one session."""
+    """Record a time-bounded (and optionally tool-scoped) human declassification approval."""
     ws_hash = workspace_hash(workspace_root)
     expires = _utc_iso(_utc_now() + datetime.timedelta(seconds=max(10, int(ttl_seconds))))
     with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
         conn.execute(
-            "INSERT INTO declassifications (session_id, workspace_hash, reason, approved_by, expires_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (session_id, ws_hash, reason[:240], approved_by[:80], expires),
+            "INSERT INTO declassifications (session_id, workspace_hash, reason, approved_by, expires_at, tool_scope) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, ws_hash, reason[:240], approved_by[:80], expires, tool_scope.strip()[:80]),
         )
 
 
@@ -311,11 +348,7 @@ def _record_taint_if_needed(
 ) -> None:
     _upsert_session(conn, session_id, ws_hash, state)
     if call_untrusted:
-        conn.execute(
-            "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
-            "VALUES (?, 'untrusted', ?, '', ?)",
-            (ws_hash, label[:160], _utc_iso()),
-        )
+        _upsert_workspace_provenance(conn, ws_hash, "untrusted", label)
 
 
 def _compute_post_state(
@@ -364,7 +397,7 @@ def evaluate_prospective(
     with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
         state = _compute_post_state(_load_session_row(conn, session_id, ws_hash), _load_workspace_untrusted(conn, ws_hash), legs)
         is_trifecta = bool(state["private"] and state["untrusted"] and state["egress"])
-        if is_trifecta and (call_egress or call_priv or call_untrusted) and not _has_active_declassification(conn, session_id, ws_hash):
+        if is_trifecta and (call_egress or call_priv or call_untrusted) and not _has_active_declassification(conn, session_id, ws_hash, tool_name):
             reason = (
                 "Blocked by APPA prospective Rule of Two IFC gate: session combines "
                 f"untrusted input ({', '.join(state['untrusted_sources'][:3])}) + "
