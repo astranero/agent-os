@@ -1,0 +1,207 @@
+{
+  "digest": "29d25d85a7459bb4f167a2ec8d574d632fd4f2d6872bbd90af77765046a996c1",
+  "never_grantable": [
+    "approve_own_pull_request",
+    "commit_to_paid_service",
+    "disable_security_workflows",
+    "downgrade_critical_finding",
+    "merge_pull_request",
+    "modify_branch_protection",
+    "suppress_security_finding"
+  ],
+  "roles": {
+    "architect": {
+      "can": [
+        "add_runtime_dependency",
+        "comment_on_pull_request",
+        "create_branch",
+        "open_draft_pull_request",
+        "push_feature_branch",
+        "read_issues",
+        "read_repository",
+        "run_contract_validator",
+        "update_own_pull_request",
+        "write_acceptance_scenarios",
+        "write_adr",
+        "write_contracts",
+        "write_implementation_cards",
+        "write_issues",
+        "write_threat_model"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "backend-developer": {
+      "can": [
+        "claim_ready_card",
+        "create_branch",
+        "implement_feature_code",
+        "open_draft_pull_request",
+        "push_feature_branch",
+        "read_issues",
+        "read_repository",
+        "run_contract_validator",
+        "run_coverage",
+        "run_dependency_scan",
+        "run_migration_checks",
+        "run_static_analysis",
+        "run_tests",
+        "update_own_pull_request"
+      ],
+      "cannot": [
+        "add_runtime_dependency",
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "frontend-developer": {
+      "can": [
+        "claim_ready_card",
+        "create_branch",
+        "implement_feature_code",
+        "open_draft_pull_request",
+        "publish_preview",
+        "push_feature_branch",
+        "read_issues",
+        "read_repository",
+        "run_accessibility_checks",
+        "run_browser_tests",
+        "run_static_analysis",
+        "run_storybook",
+        "run_tests",
+        "run_visual_regression",
+        "update_own_pull_request"
+      ],
+      "cannot": [
+        "add_runtime_dependency",
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "project-manager": {
+      "can": [
+        "accept_card",
+        "comment_on_pull_request",
+        "manage_backlog",
+        "read_issues",
+        "read_repository",
+        "record_decision",
+        "write_issues"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "reviewer": {
+      "can": [
+        "approve_pull_request",
+        "comment_on_pull_request",
+        "read_issues",
+        "read_repository",
+        "request_changes"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "push_feature_branch",
+        "suppress_security_finding"
+      ]
+    },
+    "security-reviewer": {
+      "can": [
+        "block_pull_request",
+        "comment_on_pull_request",
+        "read_issues",
+        "read_repository",
+        "request_changes",
+        "run_codeql",
+        "run_container_scan",
+        "run_dependency_scan",
+        "run_dynamic_security_scan",
+        "run_secret_scan",
+        "run_semgrep",
+        "run_static_analysis",
+        "write_threat_model"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "approve_pull_request",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "test-engineer": {
+      "can": [
+        "comment_on_pull_request",
+        "create_branch",
+        "open_draft_pull_request",
+        "push_feature_branch",
+        "read_issues",
+        "read_repository",
+        "request_changes",
+        "run_browser_tests",
+        "run_contract_validator",
+        "run_coverage",
+        "run_tests",
+        "update_own_pull_request",
+        "write_acceptance_scenarios"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    }
+  },
+  "schema_version": 1
+}

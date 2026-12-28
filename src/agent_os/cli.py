@@ -27,18 +27,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from agent_os import (
-    __version__,
-    audit_agent_surface,
-    bootstrap_project,
-    compile_providers,
-    doctor,
-    hook_runtime,
-    profile,
-    setup_cli,
-    verify_harness,
-    workflow_dispatch,
-)
+from agent_os import __version__
 
 CLI_VERSION = __version__
 
@@ -90,18 +79,71 @@ def _run_bootstrap(mode: str, rest: list[str]) -> int:
         forwarded.append("--force")
     if opts.vendor_tools:
         forwarded.append("--vendor-tools")
-    return bootstrap_project.main(forwarded)
+    from agent_os import bootstrap_project
+
+    return int(bootstrap_project.main(forwarded))
+
+
+def _dispatch_setup(rest: list[str]) -> int:
+    from agent_os import setup_cli
+    return int(setup_cli.main(rest))
+
+
+def _dispatch_doctor(rest: list[str]) -> int:
+    from agent_os import doctor
+    return int(doctor.main(rest))
+
+
+def _dispatch_profile(rest: list[str]) -> int:
+    from agent_os import profile
+    return int(profile.main(rest))
+
+
+def _dispatch_compile(rest: list[str]) -> int:
+    from agent_os import compile_providers
+    return int(compile_providers.main(rest))
+
+
+def _dispatch_verify(rest: list[str]) -> int:
+    from agent_os import verify_harness
+    return int(verify_harness.main(rest))
+
+
+def _dispatch_audit(rest: list[str]) -> int:
+    from agent_os import audit_agent_surface
+    return int(audit_agent_surface.main(rest))
+
+
+def _dispatch_hook(rest: list[str]) -> int:
+    from agent_os import hook_runtime
+    return int(hook_runtime.main(rest))
+
+
+def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
+    """Lazily load workflow handlers only when a workflow subcommand is invoked."""
+    def _runner(rest: list[str]) -> int:
+        from agent_os import workflow_dispatch
+        return int(workflow_dispatch.WORKFLOW_HANDLERS[command](rest))
+
+    return _runner
 
 
 DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
-    "setup": setup_cli.main,
-    "doctor": doctor.main,
-    "profile": profile.main,
-    "compile": compile_providers.main,
-    "verify": verify_harness.main,
-    "audit": audit_agent_surface.main,
-    "hook": hook_runtime.main,
-    **workflow_dispatch.WORKFLOW_HANDLERS,
+    "setup": _dispatch_setup,
+    "doctor": _dispatch_doctor,
+    "profile": _dispatch_profile,
+    "compile": _dispatch_compile,
+    "verify": _dispatch_verify,
+    "audit": _dispatch_audit,
+    "hook": _dispatch_hook,
+    "card": _dispatch_workflow("card"),
+    "pr": _dispatch_workflow("pr"),
+    "packet": _dispatch_workflow("packet"),
+    "patterns": _dispatch_workflow("patterns"),
+    "watchdog": _dispatch_workflow("watchdog"),
+    "claim": _dispatch_workflow("claim"),
+    "worktree": _dispatch_workflow("worktree"),
+    "status": _dispatch_workflow("status"),
 }
 
 

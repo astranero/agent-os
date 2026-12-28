@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import hook_hazards, shell_safety
+from agent_os import hook_hazards, hook_ir, shell_safety
 from agent_os.hook_hazards import (
     JS_BLANKET_IGNORE_RE,
     JS_TEST_SKIP_RE,
@@ -258,7 +258,12 @@ def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | N
         return None
     if rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES):
         return f"Blocked protected-path write for role '{role}': '{rel}' requires human approval."
-    roles = _parse_role_permissions_stdlib(repo_root / ".ai" / "policies" / "role-permissions.yaml")
+    ir_res = hook_ir.load_hook_ir(repo_root)
+    if ir_res.error is not None:
+        return ir_res.error
+    roles = ir_res.roles if ir_res.roles is not None else _parse_role_permissions_stdlib(
+        repo_root / ".ai" / "policies" / "role-permissions.yaml"
+    )
     policy = roles.get(role)
     if policy is None:
         return f"Blocked write for unknown role '{role}' (not defined in role-permissions.yaml)."

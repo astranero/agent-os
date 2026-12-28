@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -362,6 +362,94 @@ def _safe_mtime(path: Path) -> float:
         return 0.0
 
 
+_DETERMINISTIC_CONSTRAINT_RE = re.compile(
+    r"\b(?:repo-guard/|linter|ast|type[s]?/schema|hook|script/hook|test|mypy|ruff|semgrep|opengrep)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_stale_entry(entry: BufferEntry, cutoff: datetime) -> bool:
+    """Return True if an open count==1 entry has not been seen since `cutoff`."""
+    if entry.status != "open" or entry.count > 1:
+        return False
+    try:
+        seen = datetime.strptime(entry.last_seen.strip(), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return seen < cutoff
+
+
+def _load_repo_guard_noisy_rules(repo_root: Path) -> list[dict[str, object]]:
+    """Read noisy/probation/demoted rules from `.repo-guard/rule-governance.json` when present."""
+    gov_path = repo_root / ".repo-guard" / "rule-governance.json"
+    if not gov_path.is_file():
+        return []
+    try:
+        data = json.loads(gov_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, dict):
+        return []
+    return [
+        {"rule_id": rid, **meta}
+        for rid, meta in sorted(rules.items())
+        if isinstance(meta, dict) and meta.get("status") in ("probation", "demoted", "tune_required")
+    ]
+
+
+def _is_superseded_prose(entry: BufferEntry) -> bool:
+    """Return True if a non-retired entry already has a deterministic automated constraint."""
+    return bool(entry.status != "retired" and entry.constraint and _DETERMINISTIC_CONSTRAINT_RE.search(entry.constraint))
+
+
+def _build_audit_fp_report(
+    path: Path,
+    stale: list[BufferEntry],
+    superseded: list[BufferEntry],
+    noisy_rules: list[dict[str, object]],
+    *,
+    retired_applied: bool,
+) -> dict[str, object]:
+    """Build structured JSON report for `agent-os patterns audit-fp`."""
+    return {
+        "buffer_path": str(path),
+        "retired_applied": retired_applied,
+        "stale_entries": [{"id": e.entry_id, "last_seen": e.last_seen, "pattern": e.pattern} for e in stale],
+        "superseded_prose": [{"id": e.entry_id, "constraint": e.constraint, "pattern": e.pattern} for e in superseded],
+        "noisy_rules": noisy_rules,
+    }
+
+
+def cmd_audit_fp(args: argparse.Namespace) -> int:
+    """Audit pattern buffer for stale entries, superseded prose, and noisy repo-guard rules."""
+    file_arg, use_global = _target_args(args)
+    path = resolve_buffer_path(file_arg, use_global)
+    entries = parse_buffer(path)
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else _detect_repo_root(Path.cwd())
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, int(args.stale_days)))
+
+    stale = [e for e in entries if _is_stale_entry(e, cutoff)]
+    superseded = [e for e in entries if _is_superseded_prose(e)]
+    if args.retire and superseded:
+        for entry in superseded:
+            entry.status = "retired"
+        write_buffer(path, entries)
+
+    noisy_rules = _load_repo_guard_noisy_rules(repo_root)
+    report = _build_audit_fp_report(
+        path, stale, superseded, noisy_rules, retired_applied=bool(args.retire and superseded),
+    )
+    if args.as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(
+        f"Tricorder audit: {len(stale)} stale entry(ies), "
+        f"{len(superseded)} superseded prose rule(s), {len(noisy_rules)} noisy repo-guard rule(s)."
+    )
+    return 0
+
+
 def cmd_mine_transcripts(args: argparse.Namespace) -> int:
     """Scan recent local Antigravity transcripts for candidate user corrections."""
     brain_dir = (
@@ -435,7 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.set_defaults(func=cmd_add)
 
     p_list = sub.add_parser("list", parents=[sub_target], help="List buffered patterns.")
-    p_list.add_argument("--status", choices=("open", "resolved", "all"), default="open")
+    p_list.add_argument("--status", choices=("open", "resolved", "retired", "all"), default="open")
     p_list.set_defaults(func=cmd_list)
 
     p_clusters = sub.add_parser("clusters", parents=[sub_target], help="Show open patterns ready for promotion.")
@@ -452,6 +540,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--max-hits", type=int, default=30, help="Max candidate lines to output.")
     p_mine.add_argument("--brain-dir", default=None, help="Override Antigravity brain directory.")
     p_mine.set_defaults(func=cmd_mine_transcripts)
+
+    p_audit = sub.add_parser("audit-fp", parents=[sub_target], help="Audit stale/superseded prose and noisy repo-guard rules.")
+    p_audit.add_argument("--repo", default=None, help="Repository root containing `.repo-guard/rule-governance.json`.")
+    p_audit.add_argument("--stale-days", type=int, default=90, help="Age threshold for count=1 open entries.")
+    p_audit.add_argument("--retire", action="store_true", help="Mark superseded prose patterns as retired.")
+    p_audit.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON report.")
+    p_audit.set_defaults(func=cmd_audit_fp)
 
     return parser
 

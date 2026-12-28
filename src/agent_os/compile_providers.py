@@ -455,7 +455,9 @@ def expected_outputs(
         for wf in workflows:
             files[f".agents/skills/{wf['name']}/SKILL.md"] = render_skill_md(wf)
     if "hooks" in selected:
+        from agent_os import hook_ir
         files[".agents/hooks.json"] = render_hooks_json()
+        files[hook_ir.HOOK_IR_REL] = hook_ir.render_hook_ir_json(roles, constitution.NEVER_GRANTABLE_CAPABILITIES)
     if "github" in selected:
         files[".github/copilot-instructions.md"] = render_copilot_instructions(ai_root, roles, workflows)
         for role in roles:

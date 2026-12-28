@@ -88,6 +88,37 @@ def _try_installed_package(argv: list[str]) -> int | None:
     return int(pkg_hook.main(argv))
 
 
+def _resolve_venv_python() -> str | None:
+    """Inspect `agent-os` shebang to locate its venv Python for single-hop execv."""
+    binary = shutil.which("agent-os")
+    if not binary:
+        return None
+    try:
+        first_line = Path(binary).read_bytes()[:256].splitlines()[0].decode("utf-8", errors="ignore")
+    except (OSError, IndexError):
+        return None
+    if not first_line.startswith("#!"):
+        return None
+    interp = first_line[2:].strip().split()[0]
+    if "python" in Path(interp).name.lower() and os.path.isfile(interp) and os.access(interp, os.X_OK):
+        return interp
+    return None
+
+
+def _try_exec_venv_hook(argv: list[str]) -> None:
+    """Replace current process with `venv-python -m agent_os.hook_runtime` (zero subprocess overhead)."""
+    if os.environ.get("_AGENT_OS_HOOK_REEXEC") == "1":
+        return
+    interp = _resolve_venv_python()
+    if not interp or os.path.realpath(interp) == os.path.realpath(sys.executable):
+        return
+    os.environ["_AGENT_OS_HOOK_REEXEC"] = "1"
+    try:
+        os.execv(interp, [interp, "-m", "agent_os.hook_runtime", *argv])
+    except OSError:
+        return
+
+
 def _try_cli_binary(argv: list[str], raw_stdin: str) -> int | None:
     """Invoke `agent-os hook ...` when the CLI executable is installed on PATH."""
     binary = shutil.which("agent-os")
@@ -409,6 +440,7 @@ def main(argv: list[str]) -> int:
         if code is not None:
             return code
 
+    _try_exec_venv_hook(argv)
     raw_stdin = "" if sys.stdin.isatty() else sys.stdin.read()
     cli_code = _try_cli_binary(argv, raw_stdin)
     if cli_code is not None:

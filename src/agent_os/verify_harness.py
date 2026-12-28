@@ -45,7 +45,7 @@ SOFT_MAX_LOC = 300
 HARD_MAX_LOC = 400
 
 GENERATED_DIFF_FILES = frozenset(
-    {"AGENTS.md", "CLAUDE.md", ".agents/hooks.json", ".github/copilot-instructions.md"}
+    {"AGENTS.md", "CLAUDE.md", ".agents/hooks.json", ".agents/hook-policy.json", ".github/copilot-instructions.md"}
 )
 JS_HAZARD_RE = re.compile(r"\b(?:it|test|describe)\.(?:skip|only)\s*\(|\bdebugger\s*;")
 TODO_COMMENT_RE = re.compile(r"(?:#|//)\s*(?:TODO|FIXME)\s*:", re.IGNORECASE)
