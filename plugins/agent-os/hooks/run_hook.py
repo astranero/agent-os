@@ -231,8 +231,91 @@ def _deny_gh_tokens(tokens: list[str], segment: str) -> str | None:
     return None
 
 
+_CATASTROPHIC_TARGETS = frozenset(
+    {
+        "/", "/*", "/.", "/..", "/Users", "/home", "/etc", "/usr", "/var",
+        "/System", "/Library", "/Applications", ".", "./", "./*", "*",
+        "..", "../", "../*", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/*",
+        "$PWD", "${PWD}", "$PWD/*",
+    }
+)
+
+
+def _norm_rm_path(tok: str) -> str:
+    """Normalize an `rm` path operand while preserving `/` and dotfiles."""
+    clean = tok.strip().strip("'\"")
+    norm = "/" if (clean.startswith("/") and clean.rstrip("/") == "") else clean.rstrip("/")
+    while norm.startswith("./") and len(norm) > 2:
+        norm = norm[2:]
+    return norm
+
+
+def _parse_rm_opts(args: list[str]) -> tuple[bool, list[str]]:
+    """Return `(is_recursive, positional_targets)` for an `rm` invocation."""
+    recursive, targets, after_dd = False, [], False
+    for tok in args:
+        if tok == "--" and not after_dd:
+            after_dd = True
+        elif not after_dd and tok.startswith("-"):
+            recursive = recursive or tok == "--recursive" or (not tok.startswith("--") and bool(set(tok[1:]) & {"r", "R"}))
+        else:
+            targets.append(tok)
+    return recursive, targets
+
+
+def _deny_rm_tokens(tokens: list[str]) -> str | None:
+    """Deny `.git` deletion and recursive wipes of workspace, home, or system root."""
+    recursive, targets = _parse_rm_opts(tokens[1:])
+    home_str = str(Path.home().resolve()).rstrip("/")
+    for tok in targets:
+        norm = _norm_rm_path(tok)
+        if ".git" in [p for p in norm.split("/") if p]:
+            return f"Blocked irreversible command: `rm` targeting `{tok}` destroys `.git` history. Ask the user."
+        if recursive and (norm in _CATASTROPHIC_TARGETS or norm in (home_str, f"{home_str}/*")):
+            return f"Blocked irreversible command: recursive `rm` on `{tok}` wipes workspace/home/root. Ask the user."
+    return None
+
+
+def _find_has_delete(rest: list[str]) -> bool:
+    """Return True if `find` args contain `-delete` or `-exec`/`-execdir rm`."""
+    for idx, tok in enumerate(rest):
+        if tok == "-delete":
+            return True
+        if tok in ("-exec", "-execdir") and idx + 1 < len(rest) and os.path.basename(rest[idx + 1]).lower() == "rm":
+            return True
+    return False
+
+
+def _find_has_include(expr: list[str]) -> bool:
+    """Return True if `find` expression includes a non-negated, non-pruned name/path filter."""
+    for idx, tok in enumerate(expr):
+        if tok not in ("-name", "-iname", "-path", "-ipath", "-empty"):
+            continue
+        prev = expr[idx - 1] if idx > 0 else ""
+        nxt = expr[idx + 2] if idx + 2 < len(expr) else ""
+        if prev not in ("!", "-not") and nxt != "-prune":
+            return True
+    return False
+
+
+def _deny_find_tokens(tokens: list[str]) -> str | None:
+    """Deny unfiltered `find ... -delete` / `-exec rm` wipes and `.git` deletion."""
+    rest = tokens[1:]
+    if not _find_has_delete(rest):
+        return None
+    idx = 0
+    while idx < len(rest) and not rest[idx].startswith("-") and rest[idx] not in ("(", ")", "!", ","):
+        idx += 1
+    paths, expr = (rest[:idx] or ["."]), rest[idx:]
+    if any(".git" in p.split("/") for p in paths):
+        return "Blocked irreversible command: `find` deleting `.git` is denied. Ask the user."
+    if not _find_has_include(expr):
+        return "Blocked irreversible command: unfiltered `find` deletion is denied. Add `-name` filter or ask the user."
+    return None
+
+
 def _deny_segment(segment: str, depth: int) -> str | None:
-    """Evaluate one shell segment for git, gh, or nested `-c` shell hazards."""
+    """Evaluate one shell segment for git, gh, rm/find wipes, or nested `-c` shell hazards."""
     try:
         tokens = _strip_wrappers(shlex.split(segment))
     except ValueError:
@@ -244,6 +327,10 @@ def _deny_segment(segment: str, depth: int) -> str | None:
         return _deny_git_tokens(tokens)
     if base == "gh":
         return _deny_gh_tokens(tokens, segment)
+    if base == "rm":
+        return _deny_rm_tokens(tokens)
+    if base == "find":
+        return _deny_find_tokens(tokens)
     if depth < 2 and base in ("sh", "bash", "zsh") and "-c" in tokens:
         pos = tokens.index("-c")
         if pos + 1 < len(tokens):

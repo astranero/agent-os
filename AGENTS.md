@@ -10,7 +10,7 @@ update `.ai/` and run `PYTHONDONTWRITEBYTECODE=1 python3 tools/compile_providers
 Run all deterministic gates after the final edit before handoff:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_harness.py --no-repo-guard
+PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_harness.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 tools/validate_constitution.py
 PYTHONDONTWRITEBYTECODE=1 python3 tools/generate_github_templates.py --check
@@ -39,6 +39,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 
 - `code-review` (`.agents/skills/code-review/SKILL.md`) — Performs a structured adversarial pre-merge code review on a PR, branch diff, or working tree covering plan alignment, edge cases, security boundaries, complexity, and test integrity with prioritized findings.
 - `documentation-and-adrs` (`.agents/skills/documentation-and-adrs/SKILL.md`) — Authors and updates immutable Architecture Decision Records (ADRs), interface contracts, READMEs, and compiled agent instructions so documentation stays synchronized with code and architectural invariants.
+- `harness-hardening` (`.agents/skills/harness-hardening/SKILL.md`) — Buffers recurring antipatterns and agent mistakes, clusters root causes, promotes systemic fixes up the deterministic constraint ladder (types, linters, repo-guard rules, scripts, hooks), and prunes mechanical prose rules into code. Use when hardening a repo or fixing repeated failures.
 - `review-sweep` (`.agents/skills/review-sweep/SKILL.md`) — Runs an autonomous multi-pass security, database, architecture, documentation, and AI-context drift review across a repository, applying mechanical fixes per pass while surfacing decision forks.
 - `skill-creator` (`.agents/skills/skill-creator/SKILL.md`) — Guides authoring and validating focused, portable agent skills from scratch, enforcing strict YAML frontmatter, line and byte budgets, router descriptions with negative triggers, and 16-20 prompt trigger eval sets.
 - `skill-security-audit` (`.agents/skills/skill-security-audit/SKILL.md`) — Statically audits third-party agent skills, plugins, lifecycle hooks, and MCP server configs for data exfiltration combos, prompt injection, Trojan Source Unicode, secrets, and unscoped tools before installation.
@@ -46,5 +47,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 - `systematic-debugging` (`.agents/skills/systematic-debugging/SKILL.md`) — Enforces a 4-phase root-cause debugging protocol: read full error traces, build a minimal reliable reproducer, trace data flow to the root cause, and test one minimal hypothesis at a time with a failing regression test and a 3-strike cap.
 - `test-driven-development` (`.agents/skills/test-driven-development/SKILL.md`) — Guides feature implementation and behavioral changes through a strict RED-GREEN-REFACTOR loop: write a failing behavioral test first, verify it fails for the expected reason, implement minimal passing code, and refactor while green.
 - `using-git-worktrees` (`.agents/skills/using-git-worktrees/SKILL.md`) — Creates, bootstraps, verifies, and safely cleans up isolated git worktrees outside cloud-synced folders for parallel agent tasks, risky refactors, or side-by-side branch reviews.
-- `verification-harness` (`.agents/skills/verification-harness/SKILL.md`) — Enforces Generator-not-equal-Verifier discipline, deterministic verification oracles, diff-quality auditing, bounded 3-strike self-healing loops, and machine-generated Verification Receipts before handoff.
+- `verification-harness` (`.agents/skills/verification-harness/SKILL.md`) — Enforces two-tier Generator-not-equal-Verifier discipline: deterministic runtime/UI/perf oracles, fresh-context adversarial verifier subagents, diff-quality auditing, and 3-strike self-healing before handoff.
 - `vsm-bottleneck-audit` (`.agents/skills/vsm-bottleneck-audit/SKILL.md`) — Audits a software delivery workflow using Value Stream Management, all five DORA 2025 metrics including Deployment Rework Rate, the DORA AI Capabilities Model, and Theory-of-Constraints ROI gates.

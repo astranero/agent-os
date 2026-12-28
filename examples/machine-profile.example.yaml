@@ -21,6 +21,20 @@ harnesses:
   - gemini
   - copilot
 
+# Optional companion repo-guard analysis engine provisioning (non-secret).
+repo_guard:
+  enabled: true
+  source: "git+https://github.com/astranero/repo-guard.git"
+  # workspace: ~/Projects
+  mcp_targets:
+    - antigravity
+    - claude
+    - cursor
+    - codex
+  install_plugin: true
+  hook_mode: engine
+  schedule: daily
+
 # Companion CLI tools checked on PATH (never auto-executed).
 companion_tools:
   - name: repo-guard

@@ -30,6 +30,7 @@ import yaml
 
 from agent_os import (
     audit_agent_surface,
+    companion_setup,
     compile_providers,
     harness_adapters,
     paths,
@@ -367,6 +368,20 @@ def _install_validated_plugins(
     return results
 
 
+def _resolve_profile_harnesses(
+    data: dict[str, Any], resolved_home: Path, harnesses_override: Sequence[str] | None
+) -> list[str]:
+    """Resolve and validate target harnesses from CLI override, manifest, or detection."""
+    if harnesses_override is not None:
+        return [harness_adapters.get_adapter(str(h)).spec.name for h in harnesses_override]
+    raw_harnesses = data.get("harnesses")
+    if raw_harnesses is None:
+        return harness_adapters.detect_harnesses(resolved_home)
+    if not isinstance(raw_harnesses, list):
+        raise ProfileError("'harnesses' must be a list of harness names")
+    return [harness_adapters.get_adapter(str(h)).spec.name for h in raw_harnesses]
+
+
 def apply_profile(
     manifest_path: Path | str,
     *,
@@ -378,32 +393,23 @@ def apply_profile(
     resolved_manifest = Path(manifest_path).expanduser().resolve()
     resolved_home = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
     data = _load_profile_manifest(resolved_manifest)
-
-    if harnesses_override is not None:
-        harnesses = [harness_adapters.get_adapter(str(h)).spec.name for h in harnesses_override]
-    else:
-        raw_harnesses = data.get("harnesses")
-        if raw_harnesses is None:
-            harnesses = harness_adapters.detect_harnesses(resolved_home)
-        elif isinstance(raw_harnesses, list):
-            harnesses = [harness_adapters.get_adapter(str(h)).spec.name for h in raw_harnesses]
-        else:
-            raise ProfileError("'harnesses' must be a list of harness names")
+    harnesses = _resolve_profile_harnesses(data, resolved_home, harnesses_override)
 
     # Fail-closed validation & security audit of ALL sections before writing anything.
     mcp_checklist = _validate_mcp_servers(data.get("mcp_servers"))
     companion_tools = _check_companion_tools(data.get("companion_tools"))
     validated_skills = _validate_extra_skills(data.get("extra_skills"), resolved_manifest.parent, harnesses)
     validated_plugins = _validate_extra_plugins(data.get("extra_plugins"), resolved_manifest.parent)
+    try:
+        rg_cfg = companion_setup.validate_repo_guard_profile_config(data.get("repo_guard"), harnesses)
+    except companion_setup.CompanionSetupError as error:
+        raise ProfileError(str(error)) from error
 
     bundle = harness_adapters.build_user_bundle() if harnesses else None
     harness_results = [
         harness_adapters.get_adapter(name).install_user(resolved_home, dry_run=dry_run, bundle=bundle)
         for name in harnesses
     ]
-    skill_results = _install_validated_skills(validated_skills, resolved_home, dry_run=dry_run)
-    plugin_results = _install_validated_plugins(validated_plugins, resolved_home, dry_run=dry_run)
-
     return {
         "status": "OK",
         "dry_run": dry_run,
@@ -412,8 +418,9 @@ def apply_profile(
         "harnesses": harnesses,
         "harness_results": harness_results,
         "companion_tools": companion_tools,
-        "extra_skills": skill_results,
-        "extra_plugins": plugin_results,
+        "repo_guard": companion_setup.apply_profile_repo_guard(rg_cfg, harnesses, resolved_home, dry_run=dry_run),
+        "extra_skills": _install_validated_skills(validated_skills, resolved_home, dry_run=dry_run),
+        "extra_plugins": _install_validated_plugins(validated_plugins, resolved_home, dry_run=dry_run),
         "mcp_servers": mcp_checklist,
     }
 
@@ -496,6 +503,7 @@ def export_profile(home: Path | str | None = None, output: Path | str | None = N
         "schema_version": PROFILE_SCHEMA_VERSION,
         "name": "my-machine-profile",
         "harnesses": harnesses,
+        "repo_guard": companion_setup.inspect_repo_guard_export_state(resolved_home),
         "companion_tools": companion_tools,
         "extra_skills": _scan_non_secret_skills(resolved_home, core_skills),
         "extra_plugins": _scan_non_secret_plugins(resolved_home),
@@ -526,6 +534,8 @@ def format_apply_report(report: dict[str, Any]) -> str:
     for tool in report["companion_tools"]:
         state = "OK" if tool["installed"] else f"MISSING ({tool.get('install_hint') or 'install manually'})"
         lines.append(f"  Companion tool `{tool['name']}`: {state}")
+    if isinstance(report.get("repo_guard"), dict):
+        lines.append(companion_setup.format_companion_report(report["repo_guard"]))
     for srv in report["mcp_servers"]:
         missing = ", ".join(srv["missing_env"]) if srv["missing_env"] else "all required env vars set"
         lines.append(f"  MCP `{srv['name']}` env checklist: {missing}")
@@ -566,7 +576,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         else:
             sys.stdout.write(rendered)
         return 0
-    except (OSError, ProfileError, harness_adapters.AdapterError) as error:
+    except (OSError, ProfileError, companion_setup.CompanionSetupError, harness_adapters.AdapterError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 

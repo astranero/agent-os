@@ -13,6 +13,21 @@ import os
 import re
 import shlex
 
+from agent_os import fs_safety, shell_safety_rules
+from agent_os.shell_safety_rules import (
+    DESTRUCTIVE_SQL_RE,
+    GH_PROTECTED_API_SEGMENTS,
+    GIT_GLOBAL_OPTS,
+    GIT_PUSH_VALUE_OPTS,
+    HEREDOC_TOKEN_RE,
+    SECRET_PATTERNS,
+    SQL_BLOCK_COMMENT_RE,
+    SQL_CLI_BINARIES,
+    SQL_LINE_COMMENT_RE,
+    SQL_SINGLE_STR_RE,
+    find_live_secret,
+)
+
 LIST_SEPARATORS = frozenset({";", "&&", "||", "\n", "&", "(", ")"})
 PIPE_SEPARATORS = frozenset({"|", "|&"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
@@ -24,25 +39,8 @@ STDIN_FEEDERS = frozenset({"echo", "printf"})
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PURE_OPERATOR_RE = re.compile(r"^[;&|()\n]+$")
 SPLIT_OPERATOR_RE = re.compile(r"&&|\|\||\|\&|<<-?|<<<|[;&|()\n]")
-HEREDOC_TOKEN_RE = re.compile(r"^__HEREDOC_\d+__$")
 REMOTE_SUBST_RE = re.compile(r"(?:\$\(|`)\s*(?:curl|wget|fetch)\b", re.IGNORECASE)
 
-SQL_CLI_BINARIES = frozenset({
-    "psql", "mysql", "mariadb", "sqlite", "sqlite3", "duckdb",
-    "clickhouse-client", "sqlcmd", "usql", "pgcli", "mycli", "snowsql", "turso",
-})
-SQL_SINGLE_STR_RE = re.compile(r"'(?:''|[^'])*'")
-SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
-SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-DESTRUCTIVE_SQL_RE = re.compile(
-    r"\b(?:DROP\s+(?:TEMPORARY\s+)?(?:TABLE|DATABASE|SCHEMA)\b"
-    r"|TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?"
-    r"(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$.]*\b)(?!\s*\())",
-    re.IGNORECASE,
-)
-
-GIT_GLOBAL_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
-GIT_PUSH_VALUE_OPTS = frozenset({"-o", "--push-option", "--receive-pack", "--exec", "--repo"})
 TIMEOUT_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
 WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "-C", "-S"}),
@@ -60,25 +58,21 @@ CONTAINER_GLOBAL_OPTS: dict[str, frozenset[str]] = {
     "kubectl": frozenset({"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user"}),
 }
 CONTAINER_EXEC_OPTS = frozenset({"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "-n", "--namespace", "-c", "--container"})
-GH_PROTECTED_API_SEGMENTS = ("/rulesets", "/protection", "/branch-protection", "/code-scanning/alerts", "rulesets")
 
-SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
-    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
-    ("Anthropic/OpenAI API Key", re.compile(r"\bsk-(?:proj-|ant-api\d*-)[A-Za-z0-9_-]{20,}\b")),
-    ("Slack Token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
-    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("Private Key Material", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
-)
-
-
-def find_live_secret(text: str) -> str | None:
-    """Return the matched provider label if `text` contains a live secret pattern."""
-    for label, pattern in SECRET_PATTERNS:
-        if pattern.search(text):
-            return label
-    return None
+__all__ = [
+    "DESTRUCTIVE_SQL_RE",
+    "GH_PROTECTED_API_SEGMENTS",
+    "GIT_GLOBAL_OPTS",
+    "GIT_PUSH_VALUE_OPTS",
+    "HEREDOC_TOKEN_RE",
+    "SECRET_PATTERNS",
+    "SQL_BLOCK_COMMENT_RE",
+    "SQL_CLI_BINARIES",
+    "SQL_LINE_COMMENT_RE",
+    "SQL_SINGLE_STR_RE",
+    "evaluate_command",
+    "find_live_secret",
+]
 
 
 def _step_quotes(text: str, idx: int, in_s: bool, in_d: bool) -> tuple[int, bool, bool, bool]:
@@ -348,161 +342,6 @@ def _unwrap_command(stage: list[str]) -> list[str]:
     return tokens
 
 
-def _check_push_option(tok: str) -> str | None:
-    """Return denial reason if a `git push` flag is `--force` or short `-f`."""
-    if tok == "--force":
-        return "Blocked destructive command: `git push --force` is denied (use `--force-with-lease`)."
-    if tok.startswith("--") or len(tok) <= 1:
-        return None
-    short_part = tok[1:].split("o", 1)[0]
-    if "f" in short_part:
-        return "Blocked destructive command: `git push -f` is denied (use `--force-with-lease`)."
-    return None
-
-
-def _check_git_push(sub_args: list[str]) -> str | None:
-    """Deny `git push --force`, `-f`, and `+refspec` while allowing `--force-with-lease`."""
-    positional, idx = [], 0
-    while idx < len(sub_args):
-        tok = sub_args[idx]
-        idx += 1
-        if tok == "--":
-            positional.extend(sub_args[idx:])
-            break
-        if tok in GIT_PUSH_VALUE_OPTS:
-            idx += 1
-        elif tok.startswith("-"):
-            reason = _check_push_option(tok)
-            if reason:
-                return reason
-        else:
-            positional.append(tok)
-    if any(ref.startswith("+") and len(ref) > 1 for ref in positional[1:]):
-        return "Blocked destructive command: `git push` with `+refspec` force-push is denied."
-    return None
-
-
-def _collect_clean_flags(sub_args: list[str]) -> set[str]:
-    """Collect active flags for `git clean` prior to `--`."""
-    flags: set[str] = set()
-    idx = 0
-    while idx < len(sub_args):
-        tok = sub_args[idx]
-        if tok == "--":
-            break
-        if tok in ("-e", "--exclude"):
-            idx += 2
-            continue
-        if tok in ("--force", "--dry-run"):
-            flags.add(tok)
-        elif tok.startswith("-") and not tok.startswith("--"):
-            flags.update(tok[1:].split("e", 1)[0])
-        idx += 1
-    return flags
-
-
-def _check_git_clean(sub_args: list[str]) -> str | None:
-    """Deny `git clean` combining `-f`/`--force` with `-d`/`-x`/`-X` unless dry-run."""
-    flags = _collect_clean_flags(sub_args)
-    has_force = bool(flags & {"f", "--force"})
-    has_destructive = bool(flags & {"d", "x", "X"})
-    is_dry_run = bool(flags & {"n", "--dry-run"})
-    if has_force and has_destructive and not is_dry_run:
-        return "Blocked destructive command: `git clean` with `-f` and `-d`/`-x` deletes untracked files."
-    return None
-
-
-def _check_git_reset(sub_args: list[str]) -> str | None:
-    """Deny `git reset --hard` before `--`."""
-    pre_dash = sub_args[: sub_args.index("--")] if "--" in sub_args else sub_args
-    if "--hard" in pre_dash:
-        return "Blocked destructive command: `git reset --hard` discards uncommitted work."
-    return None
-
-
-def _parse_git_subcommand(args: list[str]) -> tuple[str, list[str]]:
-    """Return `(subcommand, sub_args)` skipping leading git global options."""
-    idx = 0
-    while idx < len(args):
-        tok = args[idx]
-        if tok in GIT_GLOBAL_OPTS:
-            idx += 2
-        elif tok.startswith("-"):
-            idx += 1
-        else:
-            return tok, args[idx + 1 :]
-    return "", []
-
-
-def _check_git_stage(args: list[str]) -> str | None:
-    """Inspect a git command invocation for blocked destructive subcommands."""
-    subcmd, sub_args = _parse_git_subcommand(args)
-    checkers = {"push": _check_git_push, "reset": _check_git_reset, "clean": _check_git_clean}
-    checker = checkers.get(subcmd)
-    return checker(sub_args) if checker else None
-
-
-def _check_gh_stage(args: list[str]) -> str | None:
-    """Block `NEVER_GRANTABLE` GitHub CLI operations (merge, rulesets, workflow disable)."""
-    non_flags = [tok for tok in args if not tok.startswith("-")]
-    pair = tuple(non_flags[:2])
-    if pair == ("pr", "merge"):
-        return "Blocked NEVER_GRANTABLE action: `gh pr merge` (`merge_pull_request`) is human-only."
-    if pair == ("workflow", "disable"):
-        return "Blocked NEVER_GRANTABLE action: `gh workflow disable` (`disable_security_workflows`) is forbidden."
-    head = non_flags[0] if non_flags else ""
-    if head == "ruleset":
-        return "Blocked NEVER_GRANTABLE action: `gh ruleset` (`modify_branch_protection`) is human-only."
-    if head == "api" and any(seg in " ".join(args).lower() for seg in GH_PROTECTED_API_SEGMENTS):
-        return "Blocked NEVER_GRANTABLE action: `gh api` against branch protection/rulesets/security alerts is human-only."
-    return None
-
-
-def _is_sql_cli(stage: list[str]) -> bool:
-    """Return True if an unwrapped stage invokes a CLI SQL client."""
-    if not stage:
-        return False
-    base = os.path.basename(stage[0]).lower()
-    second = stage[1] if len(stage) > 1 else ""
-    return base in SQL_CLI_BINARIES or (base == "cockroach" and second == "sql") or (base == "bq" and second == "query")
-
-
-def _find_destructive_sql(text: str) -> str | None:
-    """Return matched destructive SQL statement after stripping SQL literals and comments."""
-    cleaned = SQL_BLOCK_COMMENT_RE.sub(" ", SQL_LINE_COMMENT_RE.sub("", SQL_SINGLE_STR_RE.sub("''", text)))
-    match = DESTRUCTIVE_SQL_RE.search(cleaned)
-    return match.group(0).upper() if match else None
-
-
-def _scan_stage_sql(stage: list[str], heredocs: dict[str, str]) -> str | None:
-    """Scan one pipeline stage and its heredocs for destructive SQL."""
-    surface = " ".join(
-        tok[2:] if (len(tok) > 2 and tok[0] == "-" and tok[1] in "ceQq" and tok[2] != "-") else tok
-        for tok in stage
-    )
-    hit = _find_destructive_sql(surface)
-    if hit:
-        return f"Blocked destructive SQL via shell client (`{hit}`)."
-    for tok in stage:
-        body = heredocs.get(tok) if HEREDOC_TOKEN_RE.match(tok) else None
-        hhit = _find_destructive_sql(body) if body else None
-        if hhit:
-            return f"Blocked destructive SQL heredoc via shell client (`{hhit}`)."
-    return None
-
-
-def _check_sql_pipeline(stages: list[list[str]], heredocs: dict[str, str]) -> str | None:
-    """Check SQL CLI stages and upstream inputs for destructive SQL."""
-    sql_indices = [idx for idx, st in enumerate(stages) if _is_sql_cli(st)]
-    if not sql_indices:
-        return None
-    for st in stages[: max(sql_indices) + 1]:
-        reason = _scan_stage_sql(st, heredocs)
-        if reason:
-            return reason
-    return None
-
-
 def _check_pipe_to_shell(stages: list[list[str]]) -> str | None:
     """Block remote fetch commands piped directly into a shell or script interpreter."""
     fetcher_idx = next((i for i, st in enumerate(stages) if st and os.path.basename(st[0]).lower() in REMOTE_FETCHERS), None)
@@ -548,14 +387,18 @@ def _check_shell_stdin(stages: list[list[str]], heredocs: dict[str, str], depth:
 
 
 def _check_single_stage(stage: list[str], depth: int) -> str | None:
-    """Check one unwrapped stage for git, gh, remote eval, or nested shell `-c` hazards."""
+    """Check one unwrapped stage for git, gh, rm/find wipes, remote eval, or nested shell `-c`."""
     if not stage:
         return None
     base = os.path.basename(stage[0]).lower()
     if base == "git":
-        return _check_git_stage(stage[1:])
+        return shell_safety_rules.check_git_stage(stage[1:])
     if base == "gh":
-        return _check_gh_stage(stage[1:])
+        return shell_safety_rules.check_gh_stage(stage[1:])
+    if base == "rm":
+        return fs_safety.check_rm_stage(stage[1:])
+    if base == "find":
+        return fs_safety.check_find_stage(stage[1:])
     if base in (SHELL_BINARIES | {"eval"}) and REMOTE_SUBST_RE.search(" ".join(stage[1:])):
         return f"Blocked remote code execution via `{base}` with embedded curl/wget substitution."
     nested = _extract_nested_shell_cmd(stage) if depth < 3 else None
@@ -568,7 +411,7 @@ def _check_pipeline(pipeline: list[list[str]], heredocs: dict[str, str], depth: 
     reason = _check_pipe_to_shell(stages)
     for stage in stages:
         reason = reason or _check_single_stage(stage, depth)
-    return reason or _check_shell_stdin(stages, heredocs, depth) or _check_sql_pipeline(stages, heredocs)
+    return reason or _check_shell_stdin(stages, heredocs, depth) or shell_safety_rules.check_sql_pipeline(stages, heredocs)
 
 
 def evaluate_command(command: str, depth: int = 0) -> str | None:

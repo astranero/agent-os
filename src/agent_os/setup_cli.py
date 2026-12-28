@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import compile_providers, harness_adapters, profile
+from agent_os import companion_setup, compile_providers, harness_adapters, profile
 from agent_os.paths import resolve_project_root
 
 REPO_DETECT_DIRS: dict[str, str] = {
@@ -69,6 +69,7 @@ def run_setup(
     home: Path | str | None = None,
     root: Path | str | None = None,
     dry_run: bool = False,
+    repo_guard: companion_setup.RepoGuardSetupOptions | None = None,
 ) -> dict[str, Any]:
     """Execute Agent OS setup across selected harnesses and return a structured report."""
     resolved_home = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
@@ -84,7 +85,7 @@ def run_setup(
         else:
             results.append(adapter.install_repo(resolved_root, dry_run=dry_run))
 
-    return {
+    report: dict[str, Any] = {
         "status": "OK",
         "scope": scope,
         "dry_run": dry_run,
@@ -93,6 +94,20 @@ def run_setup(
         "selected": selected,
         "results": results,
     }
+    if repo_guard is not None:
+        eff_opts = companion_setup.RepoGuardSetupOptions(
+            source=repo_guard.source,
+            workspace=repo_guard.workspace,
+            mcp_targets=repo_guard.mcp_targets,
+            install_plugin=("antigravity" in selected) if (scope == "user" and repo_guard.install_plugin is None) else bool(repo_guard.install_plugin and scope == "user"),
+            hook_mode=repo_guard.hook_mode,
+            schedule=repo_guard.schedule,
+            upgrade=repo_guard.upgrade,
+            dry_run=dry_run,
+            project_root=resolved_root if scope == "repo" else None,
+        )
+        report["repo_guard"] = companion_setup.setup_repo_guard(selected, home=resolved_home, options=eff_opts)
+    return report
 
 
 def _summarize_actions(actions: list[dict[str, Any]]) -> str:
@@ -114,7 +129,7 @@ def format_setup_report(report: dict[str, Any]) -> str:
     """Render human-readable summary lines for a setup execution report."""
     prefix = "[DRY-RUN] " if report["dry_run"] else ""
     target = report["home"] if report["scope"] == "user" else report["root"]
-    if not report["selected"]:
+    if not report["selected"] and not report.get("repo_guard"):
         return (
             f"{prefix}No existing harness directories detected under {target}.\n"
             "Pass --harness all or specify harnesses explicitly (e.g. --harness antigravity,claude)."
@@ -122,6 +137,8 @@ def format_setup_report(report: dict[str, Any]) -> str:
     lines = [f"{prefix}Agent OS setup ({report['scope']} scope -> {target})"]
     for item in report["results"]:
         lines.append(f"  - {item['display_name']} ({item['harness']}): {_summarize_actions(item['actions'])}")
+    if isinstance(report.get("repo_guard"), dict):
+        lines.append(companion_setup.format_companion_report(report["repo_guard"]))
     lines.append("Next step: run `agent-os doctor` to verify fail-closed hooks across every harness.")
     return "\n".join(lines)
 
@@ -138,6 +155,28 @@ def build_setup_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", type=Path, default=None, help="override user home directory (safe for sandboxes)")
     parser.add_argument("--root", type=Path, default=None, help="override repository root for --scope repo")
     parser.add_argument("--profile", type=Path, default=None, help="optional machine-profile.yaml to apply in user scope")
+    parser.add_argument(
+        "--with-repo-guard",
+        action="store_true",
+        help="provision companion repo-guard (install, MCP, Antigravity plugin in engine mode, update schedule)",
+    )
+    parser.add_argument(
+        "--repo-guard-source",
+        default=companion_setup.DEFAULT_REPO_GUARD_SOURCE,
+        help="git URL, local checkout path, or package spec for companion repo-guard",
+    )
+    parser.add_argument("--workspace", type=Path, default=None, help="default workspace path for repo-guard MCP")
+    parser.add_argument(
+        "--schedule",
+        choices=("daily", "weekly", "none"),
+        default="daily",
+        help="periodic repo-guard security update schedule (default: daily)",
+    )
+    parser.add_argument(
+        "--upgrade-repo-guard",
+        action="store_true",
+        help="reinstall/upgrade repo-guard even when already on PATH",
+    )
     parser.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
     parser.add_argument("--json", action="store_true", dest="as_json", help="emit machine-readable JSON report")
     return parser
@@ -165,14 +204,32 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(prof_report, indent=2) if options.as_json else profile.format_apply_report(prof_report))
             return 0
+        rg_opts = (
+            companion_setup.RepoGuardSetupOptions(
+                source=options.repo_guard_source,
+                workspace=options.workspace,
+                schedule=options.schedule,
+                upgrade=options.upgrade_repo_guard,
+                dry_run=options.dry_run,
+            )
+            if options.with_repo_guard
+            else None
+        )
         report = run_setup(
             harness=options.harness,
             scope=options.scope,
             home=options.home,
             root=options.root,
             dry_run=options.dry_run,
+            repo_guard=rg_opts,
         )
-    except (OSError, harness_adapters.AdapterError, compile_providers.CompilationError, profile.ProfileError) as error:
+    except (
+        OSError,
+        harness_adapters.AdapterError,
+        compile_providers.CompilationError,
+        profile.ProfileError,
+        companion_setup.CompanionSetupError,
+    ) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     if options.as_json:

@@ -50,6 +50,13 @@ EXCLUDED_BATCH_SIZE_FILES = frozenset(
     }
 )
 
+EXCLUDED_BATCH_SIZE_PATHS = frozenset(
+    {
+        ".repo-guard/metrics-history.jsonl",
+        ".repo-guard/rule-feedback.jsonl",
+    }
+)
+
 EXCLUDED_BATCH_SIZE_PREFIXES = (
     ".github/ISSUE_TEMPLATE/",
     ".github/agents/",
@@ -72,11 +79,13 @@ def linked_issue_numbers(pull_request_body: str) -> list[int]:
 
 
 def is_excluded_from_batch_size(file_path: str) -> bool:
-    """Return True if a path is a lockfile or generated provider artifact."""
+    """Return True if a path is a lockfile, generated artifact, or telemetry log."""
     normalized = file_path.replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
     normalized = normalized.lstrip("/")
+    if normalized in EXCLUDED_BATCH_SIZE_PATHS:
+        return True
     file_name = normalized.rsplit("/", 1)[-1]
     if file_name in EXCLUDED_BATCH_SIZE_FILES:
         return True

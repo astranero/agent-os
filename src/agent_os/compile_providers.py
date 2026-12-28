@@ -67,7 +67,7 @@ TOOL_MATCHER = (
 )
 
 VERIFY_COMMANDS = (
-    "PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_harness.py --no-repo-guard",
+    "PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_harness.py",
     "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v",
     "PYTHONDONTWRITEBYTECODE=1 python3 tools/validate_constitution.py",
     "PYTHONDONTWRITEBYTECODE=1 python3 tools/generate_github_templates.py --check",

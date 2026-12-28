@@ -31,12 +31,16 @@ class WheelAndPortabilityTests(unittest.TestCase):
         with resources.bundled_ai_root() as ai_root:
             self.assertEqual(validate_constitution.validate_control_tree(ai_root), [])
             workflows = compile_providers.load_workflows(ai_root)
-            self.assertEqual(len(workflows), 11)
+            self.assertEqual(len(workflows), 12)
             names = {wf["name"] for wf in workflows}
             self.assertTrue(
-                {"test-driven-development", "documentation-and-adrs", "using-git-worktrees", "skill-creator"}.issubset(
-                    names
-                )
+                {
+                    "test-driven-development",
+                    "documentation-and-adrs",
+                    "using-git-worktrees",
+                    "skill-creator",
+                    "harness-hardening",
+                }.issubset(names)
             )
 
     def test_resolve_project_root_uses_cwd_and_never_falls_back_to_package_dir(self) -> None:

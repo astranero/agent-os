@@ -42,6 +42,11 @@ owner: architect
   and in the threat model (`.ai/templates/threat-model.md`).
 - Business rules live in pure code that can be tested without network,
   database, or UI.
+- Governance vs. analysis state: `.ai/` holds committed Agent OS governance
+  (principles, roles, policies, templates, workflows); `.repo-guard/` holds
+  machine-managed static-analysis state (baselines, VEX attestations, config,
+  and append-only metrics/feedback logs). Neither tool overwrites the other's
+  directory.
 
 ## Non-functional requirements
 

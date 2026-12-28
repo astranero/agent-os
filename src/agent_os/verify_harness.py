@@ -12,8 +12,9 @@ Verification Receipt with explicit Unverified Surface:
 4. Optional `repo-guard` check (auto-detected on PATH, with stdlib fallback).
 
 Usage:
-    python3 tools/verify_harness.py [--diff BASE] [--junit PATH] [--json]
-        [--receipt PATH] [--no-repo-guard] [--strict-batch] [--root DIR]
+    python3 tools/verify_harness.py [--diff BASE] [--repo-guard-diff RANGE]
+        [--junit PATH] [--json] [--json-out PATH] [--receipt PATH]
+        [--no-repo-guard] [--strict-batch] [--root DIR]
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,7 +36,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_os import check_pull_request
+from agent_os import check_pull_request, repo_guard_bridge
 from agent_os.paths import resolve_project_root
 
 PACKAGE_PARENT = Path(__file__).resolve().parents[1]
@@ -445,32 +445,29 @@ def audit_git_diff(root: Path, diff_base: str | None = None) -> dict[str, Any]:
     }
 
 
-def run_repo_guard(root: Path, disabled: bool) -> tuple[CheckResult | None, dict[str, Any]]:
+def run_repo_guard(
+    root: Path, disabled: bool, *, diff_range: str | None = None
+) -> tuple[CheckResult | None, dict[str, Any]]:
     """Run optional `repo-guard check --no-sca --no-security --format json` when installed."""
-    if disabled:
-        return None, {"status": "skipped", "reason": "disabled via --no-repo-guard"}
-    binary = shutil.which("repo-guard")
-    if not binary:
-        return None, {"status": "skipped", "reason": "repo-guard not installed on PATH"}
-    cmd = [binary, "check", str(root), "--no-sca", "--no-security", "--format", "json"]
-    code, stdout, stderr, elapsed_ms = _run_subprocess(cmd, root)
-    try:
-        parsed = json.loads(stdout)
-    except json.JSONDecodeError:
-        parsed = {}
-    summary = f"gate={parsed.get('gate', 'unknown')}, quality={parsed.get('quality_score', 'n/a')}"
-    if code != 0 and not parsed and stderr:
-        summary = stderr.splitlines()[-1]
-    return (
-        CheckResult("repo-guard", "repo-guard check . --no-sca --no-security --format json", "PASS" if code == 0 else "FAIL", code, elapsed_ms, summary),
-        {"status": "PASS" if code == 0 else "FAIL", "returncode": code, "report": parsed},
+    rg_info = repo_guard_bridge.run_repo_guard_check(root, disabled=disabled, diff_range=diff_range)
+    if rg_info.get("status") == "skipped":
+        return None, rg_info
+    check = CheckResult(
+        "repo-guard",
+        str(rg_info.get("command") or "repo-guard check . --no-sca --no-security --format json"),
+        str(rg_info.get("status") or "FAIL"),
+        int(rg_info.get("returncode", 1)),
+        int(rg_info.get("duration_ms", 0)),
+        str(rg_info.get("summary") or "repo-guard check completed"),
     )
+    return check, rg_info
 
 
 def build_verification_report(
     root: Path,
     *,
     diff_base: str | None = None,
+    repo_guard_diff: str | None = None,
     junit_path: Path | None = None,
     no_repo_guard: bool = False,
     strict_batch: bool = False,
@@ -480,7 +477,7 @@ def build_verification_report(
     test_check, test_stats = _run_tests_stage(repo_root, junit_path)
     checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
     diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
-    rg_check, rg_info = run_repo_guard(repo_root, disabled=no_repo_guard)
+    rg_check, rg_info = run_repo_guard(repo_root, disabled=no_repo_guard, diff_range=repo_guard_diff)
     if rg_check is not None:
         checks.append(rg_check)
 
@@ -538,6 +535,12 @@ def render_receipt_markdown(report: dict[str, Any]) -> str:
         lines.append(f"  - `[HAZARD]` {hazard}")
     for advisory in diff["advisories"]:
         lines.append(f"  - `[ADVISORY]` {advisory}")
+    rg_info = report.get("repo_guard")
+    if isinstance(rg_info, dict) and rg_info.get("status") != "skipped":
+        rg_md = repo_guard_bridge.render_repo_guard_markdown(
+            rg_info, heading="### Static analysis & value stream (repo-guard)", include_value_stream=True
+        )
+        lines.extend(("", rg_md))
     lines.extend(("", "### Unverified surface", ""))
     for item in report["unverified_surface"]:
         lines.append(f"- {item}")
@@ -550,9 +553,11 @@ def build_verify_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--diff", dest="diff_base", default=None, help="git base ref to audit")
+    parser.add_argument("--repo-guard-diff", dest="repo_guard_diff", default=None, help="git ref/range for repo-guard --diff")
     parser.add_argument("--junit", type=Path, default=None, help="write JUnit XML report to PATH")
     parser.add_argument("--receipt", type=Path, default=None, help="write Markdown receipt to PATH")
     parser.add_argument("--json", action="store_true", dest="as_json", help="print JSON receipt")
+    parser.add_argument("--json-out", type=Path, default=None, help="write JSON report to PATH")
     parser.add_argument("--no-repo-guard", action="store_true", help="skip optional repo-guard check")
     parser.add_argument("--strict-batch", action="store_true", help="fail when diff exceeds 400 code LOC")
     parser.add_argument("--_run-junit", nargs=2, metavar=("TESTS_DIR", "JUNIT_OUT"), help=argparse.SUPPRESS)
@@ -568,6 +573,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     report = build_verification_report(
         resolve_project_root(options.root),
         diff_base=options.diff_base,
+        repo_guard_diff=options.repo_guard_diff,
         junit_path=options.junit,
         no_repo_guard=options.no_repo_guard,
         strict_batch=options.strict_batch,
@@ -576,6 +582,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if options.receipt is not None:
         options.receipt.parent.mkdir(parents=True, exist_ok=True)
         options.receipt.write_text(markdown, encoding="utf-8")
+    if options.json_out is not None:
+        options.json_out.parent.mkdir(parents=True, exist_ok=True)
+        options.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if options.as_json:
         print(json.dumps(report, indent=2))
     else:

@@ -15,7 +15,6 @@ Supports Antigravity (`--format antigravity`), Claude Code / Codex CLI
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -25,7 +24,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import shell_safety
+from agent_os import hook_hazards, shell_safety
+from agent_os.hook_hazards import (
+    JS_BLANKET_IGNORE_RE,
+    JS_TEST_SKIP_RE,
+    JS_TOKEN_RE,
+    PY_BLANKET_IGNORE_RE,
+    TROJAN_UNICODE_RE,
+    scan_file_hazards,
+)
 from agent_os.paths import resolve_project_root
 
 SUPPORTED_FORMATS = ("antigravity", "claude", "cursor", "gemini")
@@ -77,13 +84,41 @@ VERIFY_COMMAND_RE = re.compile(
     r"|(?:^|[\s;&|(])(?:\./|bash\s+|sh\s+)?verify\.sh\b)",
     re.IGNORECASE,
 )
-TROJAN_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\u061c\U000e0000-\U000e007f]")
-JS_TEST_SKIP_RE = re.compile(r"\b(?:it|test|describe)\.(?:skip|only)\s*\(|\b(?:xit|xdescribe)\s*\(")
+REPO_GUARD_POST_HOOK_RE = re.compile(r"\b(?:repo-guard|ai-repo)\s+hook\s+post-tool\b")
+REPO_GUARD_ENGINE_ARG_RE = re.compile(r"--mode(?:=|\s+)engine\b")
+REPO_HOOK_CONFIG_RELS = (
+    Path(".claude") / "settings.json",
+    Path(".cursor") / "hooks.json",
+    Path(".codex") / "hooks.json",
+)
 
 ALWAYS_PROTECTED_PREFIXES = (".github/workflows/",)
 ALWAYS_PROTECTED_FILES = frozenset({".ai/policies/main-branch-ruleset.json", ".github/CODEOWNERS"})
 PROD_CODE_PREFIXES = ("src/", "tools/", "app/", "lib/", "pkg/")
 DEPENDENCY_FILES = frozenset({"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml", "go.mod"})
+
+__all__ = [
+    "JS_BLANKET_IGNORE_RE",
+    "JS_TEST_SKIP_RE",
+    "JS_TOKEN_RE",
+    "PY_BLANKET_IGNORE_RE",
+    "SUPPORTED_FORMATS",
+    "TROJAN_UNICODE_RE",
+    "build_hook_parser",
+    "detect_active_role",
+    "detect_repo_guard_engine_hook",
+    "evaluate_pre_tool",
+    "evaluate_role_write",
+    "extract_tool_info",
+    "handle_post_tool",
+    "handle_pre_invocation",
+    "handle_stop",
+    "main",
+    "read_stdin_payload",
+    "resolve_repo_root",
+    "run_hook",
+    "scan_file_hazards",
+]
 
 
 def read_stdin_payload() -> dict[str, Any]:
@@ -292,65 +327,49 @@ def _save_state(path: Path, state: dict[str, Any]) -> None:
     path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
-def _is_silent_broad_except(node: ast.ExceptHandler) -> bool:
-    """Return True if an except handler silently swallows broad exceptions with `pass`."""
-    is_broad = node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
-    return is_broad and len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
-
-
-def _find_skip_decorators(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> list[str]:
-    """Return hazard messages for any unittest/pytest skip decorators on a test node."""
-    hits: list[str] = []
-    for dec in node.decorator_list:
-        dec_text = ast.unparse(dec)
-        if "unittest.skip" in dec_text or "pytest.mark.skip" in dec_text:
-            hits.append(f"line {dec.lineno}: test weakening decorator `@{dec_text}`")
-    return hits
-
-
-def _scan_python_ast_hazards(text: str, is_test_file: bool) -> list[str]:
-    """Scan Python AST for silent `except: pass` and test skip decorators."""
+def _antigravity_rg_engine_active(home: Path, env_engine: bool) -> bool:
+    """Return True if Antigravity's repo-guard plugin hooks.json runs in engine mode."""
+    hooks_path = home / ".gemini" / "config" / "plugins" / "repo-guard" / "hooks.json"
+    if not hooks_path.is_file():
+        return False
     try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return []
-    hazards: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler) and _is_silent_broad_except(node):
-            hazards.append(f"line {node.lineno}: silent broad `except: pass` swallows errors")
-        elif is_test_file and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            hazards.extend(_find_skip_decorators(node))
-    return hazards
+        raw = hooks_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict) or "antigravity_hook.py" not in raw or "post-tool" not in raw:
+        return False
+    if "REPO_GUARD_HOOK_MODE=engine" in raw or env_engine:
+        return True
+    has_stop = any(isinstance(grp, dict) and bool(grp.get("Stop")) for grp in parsed.values())
+    return not has_stop
 
 
-def _is_test_filename(name: str) -> bool:
-    """Return True if a filename follows standard Python/JS test naming conventions."""
-    lower = name.lower()
-    return lower.startswith("test_") or ".test." in lower or ".spec." in lower
+def _repo_rg_engine_active(repo_root: Path, env_engine: bool) -> bool:
+    """Return True if repo-level Claude/Cursor/Codex hooks invoke repo-guard in engine mode."""
+    for rel in REPO_HOOK_CONFIG_RELS:
+        cfg_path = repo_root / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if REPO_GUARD_POST_HOOK_RE.search(text) and (env_engine or REPO_GUARD_ENGINE_ARG_RE.search(text)):
+            return True
+    return False
 
 
-def scan_file_hazards(file_path: Path) -> list[str]:
-    """Run a fast single-file hazard scan for Unicode Trojan Source, secrets, and anti-patterns."""
-    if not file_path.is_file() or file_path.stat().st_size > 512_000:
-        return []
-    try:
-        text = file_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return []
-
-    hazards: list[str] = []
-    if TROJAN_UNICODE_RE.search(text) or ("\ufeff" in text[1:]):
-        hazards.append("hidden Trojan Source / zero-width Unicode character detected")
-    secret_label = shell_safety.find_live_secret(text)
-    if secret_label:
-        hazards.append(f"live secret material detected ({secret_label})")
-
-    is_test = _is_test_filename(file_path.name)
-    if file_path.suffix == ".py":
-        hazards.extend(_scan_python_ast_hazards(text, is_test))
-    elif is_test and file_path.suffix in (".js", ".ts", ".jsx", ".tsx") and JS_TEST_SKIP_RE.search(text):
-        hazards.append("test weakening `.skip`/`.only` detected")
-    return hazards
+def detect_repo_guard_engine_hook(repo_root: Path, *, home: Path | None = None) -> bool:
+    """Fast zero-subprocess detection of a co-installed repo-guard PostToolUse hook in engine mode."""
+    override = os.environ.get("AGENT_OS_DEDUPE_REPO_GUARD", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    eff_home = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    env_engine = os.environ.get("REPO_GUARD_HOOK_MODE", "").strip().lower() == "engine"
+    return _antigravity_rg_engine_active(eff_home, env_engine) or _repo_rg_engine_active(repo_root, env_engine)
 
 
 def _has_tool_error(payload: dict[str, Any]) -> bool:
@@ -362,7 +381,9 @@ def _has_tool_error(payload: dict[str, Any]) -> bool:
     return isinstance(response, dict) and bool(response.get("is_error"))
 
 
-def _record_written_file(state: dict[str, Any], target: str, repo_root: Path) -> list[str]:
+def _record_written_file(
+    state: dict[str, Any], target: str, repo_root: Path, *, dedupe_repo_guard: bool = False
+) -> list[str]:
     """Record a written file as dirty (if code) and append any detected hazards."""
     candidate = Path(target)
     resolved = candidate.resolve() if candidate.is_absolute() else (repo_root / candidate).resolve()
@@ -373,7 +394,8 @@ def _record_written_file(state: dict[str, Any], target: str, repo_root: Path) ->
         state["needs_verify"] = True
         state["stop_prompted"] = False
 
-    new_alerts = [f"{resolved.name}: {hazard}" for hazard in scan_file_hazards(resolved)]
+    hazards = hook_hazards.scan_file_hazards(resolved, skip_secret_and_unicode=dedupe_repo_guard)
+    new_alerts = [f"{resolved.name}: {hazard}" for hazard in hazards]
     for alert in new_alerts:
         if alert not in state["pending_alerts"]:
             state["pending_alerts"].append(alert)
@@ -381,7 +403,9 @@ def _record_written_file(state: dict[str, Any], target: str, repo_root: Path) ->
     return new_alerts
 
 
-def handle_post_tool(payload: dict[str, Any], repo_root: Path) -> list[str]:
+def handle_post_tool(
+    payload: dict[str, Any], repo_root: Path, *, home: Path | None = None
+) -> list[str]:
     """Update dirty-file state and scan newly written files; return new hazard alerts."""
     state_path = _session_state_path(payload, repo_root)
     state = _load_state(state_path)
@@ -390,8 +414,9 @@ def handle_post_tool(payload: dict[str, Any], repo_root: Path) -> list[str]:
 
     if not _has_tool_error(payload):
         if tool_name in WRITE_TOOLS:
+            dedupe = detect_repo_guard_engine_hook(repo_root, home=home)
             for target in _extract_target_paths(tool_name, args):
-                new_alerts.extend(_record_written_file(state, target, repo_root))
+                new_alerts.extend(_record_written_file(state, target, repo_root, dedupe_repo_guard=dedupe))
         elif tool_name in SHELL_TOOLS and VERIFY_COMMAND_RE.search(_first_string_arg(args, COMMAND_ARG_KEYS)):
             state["dirty_files"] = []
             state["needs_verify"] = False
@@ -424,7 +449,12 @@ def _verify_recommendation(repo_root: Path) -> str:
 def handle_stop(payload: dict[str, Any], repo_root: Path) -> str | None:
     """Return a one-shot continuation reason if dirty code has not been verified."""
     loop_count = payload.get("loop_count")
-    if payload.get("continuationActive") or payload.get("stop_hook_active") or (isinstance(loop_count, int) and loop_count > 0):
+    if (
+        payload.get("continuationActive")
+        or payload.get("stop_hook_active")
+        or payload.get("fullyIdle") is False
+        or (isinstance(loop_count, int) and loop_count > 0)
+    ):
         return None
     term_reason = str(payload.get("terminationReason") or "").strip()
     if term_reason and term_reason != "NO_TOOL_CALL":

@@ -8,6 +8,7 @@ from agent_os import (
     check_pull_request,
     coordinator,
     generate_review_packet,
+    pattern_buffer,
     validate_card,
     watchdog,
 )
@@ -23,6 +24,7 @@ WORKFLOW_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "card": _run_card,
     "pr": check_pull_request.main,
     "packet": generate_review_packet.main,
+    "patterns": pattern_buffer.main,
     "watchdog": watchdog.main,
     "claim": lambda rest: coordinator.main(["claim", *rest]),
     "worktree": lambda rest: coordinator.main(["worktree", *rest]),

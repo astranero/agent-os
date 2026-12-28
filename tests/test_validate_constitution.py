@@ -264,13 +264,14 @@ class RealControlTreeTests(unittest.TestCase):
         errors = validator.validate_control_tree(PROJECT_ROOT / ".ai")
         self.assertEqual(errors, [], "\n" + textwrap.indent("\n".join(errors), "  "))
 
-    def test_project_ships_eleven_canonical_workflows_and_all_templates(self):
+    def test_project_ships_twelve_canonical_workflows_and_all_templates(self):
         workflow_names = sorted(p.stem for p in (PROJECT_ROOT / ".ai" / "workflows").glob("*.md"))
         self.assertEqual(
             workflow_names,
             [
                 "code-review",
                 "documentation-and-adrs",
+                "harness-hardening",
                 "review-sweep",
                 "skill-creator",
                 "skill-security-audit",

@@ -52,6 +52,7 @@ TOOL_SHIM_SPECS: tuple[tuple[str, str, bool], ...] = (
     ("generate_review_packet", "generate_review_packet", True),
     ("github_evidence", "github_evidence", False),
     ("hook_runtime", "hook_runtime", True),
+    ("pattern_buffer", "pattern_buffer", True),
     ("plugin_bundle", "plugin_bundle", False),
     ("shell_safety", "shell_safety", False),
     ("validate_card", "validate_card", True),

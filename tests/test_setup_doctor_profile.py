@@ -77,7 +77,7 @@ class HarnessAdapterAndSetupTests(unittest.TestCase):
             self.assertEqual((agy_cfg / "hooks.json").read_text(encoding="utf-8"), '{"legacy": true}\n')
             self.assertTrue((agy_cfg / "skills" / "personal-note" / "SKILL.md").is_file())
             self.assertTrue((agy_cfg / "plugins" / "agent-os" / "plugin.json").is_file())
-            self.assertEqual(len(list((agy_cfg / "plugins" / "agent-os" / "skills").glob("*/SKILL.md"))), 11)
+            self.assertEqual(len(list((agy_cfg / "plugins" / "agent-os" / "skills").glob("*/SKILL.md"))), 12)
 
             # Claude merged non-destructively with .bak backup, preserved user keys/hooks, synced skills & agents
             self.assertTrue((claude_dir / "settings.json.bak").is_file())
@@ -87,7 +87,7 @@ class HarnessAdapterAndSetupTests(unittest.TestCase):
             pre_hooks = merged_claude["hooks"]["PreToolUse"]
             self.assertEqual(len(pre_hooks), 2)
             self.assertEqual(pre_hooks[0]["hooks"][0]["command"], "custom-user-hook.sh")
-            self.assertEqual(len(list((claude_dir / "skills").glob("*/SKILL.md"))), 11)
+            self.assertEqual(len(list((claude_dir / "skills").glob("*/SKILL.md"))), 12)
             self.assertEqual(len(list((claude_dir / "agents").glob("*.md"))), 7)
             claude_md = (claude_dir / "CLAUDE.md").read_text(encoding="utf-8")
             self.assertIn("# My Personal Claude Rules", claude_md)
@@ -97,10 +97,10 @@ class HarnessAdapterAndSetupTests(unittest.TestCase):
             self.assertTrue((home / ".codex" / "hooks.json").is_file())
             self.assertTrue((home / ".codex" / "AGENTS.md").is_file())
             self.assertTrue((home / ".cursor" / "hooks.json").is_file())
-            self.assertEqual(len(list((home / ".cursor" / "skills").glob("*/SKILL.md"))), 11)
+            self.assertEqual(len(list((home / ".cursor" / "skills").glob("*/SKILL.md"))), 12)
             self.assertTrue((home / ".gemini" / "settings.json").is_file())
             self.assertTrue((home / ".gemini" / "GEMINI.md").is_file())
-            self.assertEqual(len(list((home / ".copilot" / "skills").glob("*/SKILL.md"))), 11)
+            self.assertEqual(len(list((home / ".copilot" / "skills").glob("*/SKILL.md"))), 12)
 
             # Re-running setup is 100% idempotent (zero changes, zero duplicate hooks)
             second = setup_cli.run_setup(harness="all", scope="user", home=home)

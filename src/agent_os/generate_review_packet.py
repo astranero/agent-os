@@ -2,6 +2,7 @@
 """Generate a deterministic local review packet from a PR body and card."""
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 from agent_os import (
     check_pull_request,
     github_evidence,
+    repo_guard_bridge,
     validate_card,
     validate_traceability_report,
 )
@@ -92,11 +94,57 @@ def _append_flow_metrics(
     )
 
 
+def _append_repo_guard_sections(
+    lines: list[str],
+    repo_guard_report: dict[str, Any] | None,
+    value_stream_report: dict[str, Any] | None,
+) -> None:
+    """Append normalized repo-guard gate and local value-stream sections when provided."""
+    embedded_vs: dict[str, Any] | None = None
+    if repo_guard_report is not None:
+        normalized_rg = repo_guard_bridge.normalize_repo_guard_payload(repo_guard_report)
+        if normalized_rg is None:
+            raise ValueError("repo-guard JSON report is missing expected fields")
+        lines.extend(
+            (
+                "",
+                repo_guard_bridge.render_repo_guard_markdown(
+                    normalized_rg,
+                    heading="## Static analysis & security gate (repo-guard)",
+                    include_value_stream=False,
+                ),
+            )
+        )
+        raw_embedded = normalized_rg.get("value_stream")
+        if isinstance(raw_embedded, dict) and raw_embedded:
+            embedded_vs = raw_embedded
+
+    if value_stream_report is not None:
+        normalized_vs = repo_guard_bridge.normalize_value_stream_payload(value_stream_report)
+        if normalized_vs is None:
+            raise ValueError("value-stream JSON report is missing expected fields")
+    else:
+        normalized_vs = embedded_vs
+
+    if normalized_vs is not None:
+        lines.extend(
+            (
+                "",
+                repo_guard_bridge.render_value_stream_markdown(
+                    normalized_vs, heading="## Local value-stream & DORA telemetry"
+                ),
+            )
+        )
+
+
 def build_packet(
     pr_body: str,
     card_text: str,
     report_text: str | None = None,
     verification_receipt: str | None = None,
+    *,
+    repo_guard_report: dict[str, Any] | None = None,
+    value_stream_report: dict[str, Any] | None = None,
 ) -> str:
     """Validate inputs and return a stable review packet string."""
     errors = check_pull_request.check_pull_request(pr_body, card_text, draft=False)
@@ -128,6 +176,7 @@ def build_packet(
         _append_verified_report(lines, card_text, report_text)
     if verification_receipt is not None:
         _append_verification_receipt(lines, verification_receipt)
+    _append_repo_guard_sections(lines, repo_guard_report, value_stream_report)
 
     lines.append("")
     return "\n".join(lines)
@@ -137,6 +186,9 @@ def build_live_packet(
     review_inputs: dict[str, Any],
     report_text: str | None = None,
     verification_receipt: str | None = None,
+    *,
+    repo_guard_report: dict[str, Any] | None = None,
+    value_stream_report: dict[str, Any] | None = None,
 ) -> str:
     """Build a packet from collected inputs, live checks, and delivery flow metrics."""
     packet = build_packet(
@@ -144,6 +196,8 @@ def build_live_packet(
         review_inputs["card"],
         report_text,
         verification_receipt=verification_receipt,
+        repo_guard_report=repo_guard_report,
+        value_stream_report=value_stream_report,
     )
     lines = packet.rstrip("\n").splitlines()
     if review_inputs.get("flow_metrics"):
@@ -170,6 +224,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pr", type=int)
     parser.add_argument("--junit-xml", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--repo-guard-json", type=Path)
+    parser.add_argument("--value-stream-json", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     return parser
 
@@ -179,12 +235,27 @@ def _read_optional_text(path: Path | None) -> str | None:
     return path.read_text(encoding="utf-8") if path is not None else None
 
 
+def _read_optional_json(path: Path | None, label: str) -> dict[str, Any] | None:
+    """Read and parse an optional JSON object file, raising `ValueError` on bad JSON."""
+    if path is None:
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid JSON in {label} ({path}): {error}") from error
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} ({path}) must contain a JSON object")
+    return parsed
+
+
 def main(arguments: Sequence[str]) -> int:
     """CLI entrypoint for offline or live GitHub review-packet generation."""
     options = build_argument_parser().parse_args(list(arguments))
     try:
         report_text = _read_optional_text(options.junit_xml)
         receipt_text = _read_optional_text(options.receipt)
+        rg_report = _read_optional_json(options.repo_guard_json, "--repo-guard-json")
+        vs_report = _read_optional_json(options.value_stream_json, "--value-stream-json")
         if options.repo:
             if options.pr is None or options.card is not None:
                 raise ValueError("live mode requires --repo and --pr, without --card")
@@ -192,6 +263,8 @@ def main(arguments: Sequence[str]) -> int:
                 github_evidence.collect_review_inputs(options.repo, options.pr),
                 report_text,
                 verification_receipt=receipt_text,
+                repo_guard_report=rg_report,
+                value_stream_report=vs_report,
             )
         else:
             if options.card is None or options.pr is not None:
@@ -201,6 +274,8 @@ def main(arguments: Sequence[str]) -> int:
                 options.card.read_text(encoding="utf-8"),
                 report_text,
                 verification_receipt=receipt_text,
+                repo_guard_report=rg_report,
+                value_stream_report=vs_report,
             )
     except (OSError, ValueError, github_evidence.GitHubEvidenceError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

@@ -54,6 +54,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "card": "Validate implementation card readiness or review state",
     "pr": "Run pull-request linked-card, description, and small-batch gate",
     "packet": "Generate deterministic review packet with flow metrics and receipt",
+    "patterns": "Buffer recurring antipatterns, cluster root causes, and mine transcript corrections",
     "hook": "Execute lifecycle hook event (pre-tool/post-tool/pre-invocation/stop)",
     "claim": "Claim a Ready card for a permitted role with optional worktree",
     "worktree": "Create, list, or cleanly remove isolated git worktrees",

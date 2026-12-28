@@ -46,7 +46,7 @@ class BootstrapProjectTests(unittest.TestCase):
             self.assertTrue((target / "CLAUDE.md").is_symlink())
             self.assertEqual(os.readlink(target / "CLAUDE.md"), "AGENTS.md")
             self.assertTrue((target / ".agents" / "hooks.json").is_file())
-            self.assertEqual(len(list((target / ".agents" / "skills").glob("*/SKILL.md"))), 11)
+            self.assertEqual(len(list((target / ".agents" / "skills").glob("*/SKILL.md"))), 12)
             self.assertTrue((target / ".github" / "copilot-instructions.md").is_file())
             self.assertTrue((target / ".cursor" / "rules" / "00-constitution.mdc").is_file())
 

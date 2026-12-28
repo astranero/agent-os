@@ -16,11 +16,15 @@ Verifies:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -29,12 +33,16 @@ from typing import Any
 from agent_os import (
     __version__,
     audit_agent_surface,
+    companion_setup,
     compile_providers,
     harness_adapters,
     resources,
 )
 from agent_os import validate_constitution as constitution
 from agent_os.paths import resolve_project_root
+
+FRESHNESS_STALE_SECONDS = 7 * 24 * 3600
+HARDCODED_USER_PATH_RE = re.compile(r"(?:/Users/[^/\s\"']+|/home/[^/\s\"']+)/")
 
 
 @dataclass(frozen=True)
@@ -170,8 +178,137 @@ def _check_antigravity_plugin_valid(agy_bin: str, plugin_dir: Path) -> DoctorChe
     return DoctorCheck("antigravity-plugin-validate", "PASS" if proc.returncode == 0 else "FAIL", detail)
 
 
+def _check_repo_guard_hook_overlap(home: Path) -> DoctorCheck:
+    """Detect overlapping Stop gates or hardcoded user paths in repo-guard's Antigravity plugin."""
+    plugins_dir = home / ".gemini" / "config" / "plugins"
+    rg_hooks = plugins_dir / "repo-guard" / "hooks.json"
+    if not rg_hooks.is_file():
+        return DoctorCheck("repo-guard:hook-overlap", "SKIP", "repo-guard Antigravity plugin hooks.json not installed")
+    try:
+        raw = rg_hooks.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as error:
+        return DoctorCheck("repo-guard:hook-overlap", "WARN", f"cannot parse repo-guard hooks.json: {error}")
+
+    issues: list[str] = []
+    if HARDCODED_USER_PATH_RE.search(raw):
+        issues.append("hardcoded user path in hooks.json")
+    aos_hooks = plugins_dir / "agent-os" / "hooks.json"
+    if aos_hooks.is_file() and isinstance(parsed, dict):
+        has_active_stop = any(
+            isinstance(grp, dict) and bool(grp.get("Stop")) and "REPO_GUARD_HOOK_MODE=engine" not in json.dumps(grp.get("Stop"))
+            for grp in parsed.values()
+        )
+        if has_active_stop:
+            issues.append("both agent-os and repo-guard Stop gates are active")
+    if issues:
+        return DoctorCheck(
+            "repo-guard:hook-overlap",
+            "WARN",
+            "; ".join(issues),
+            guidance="Run `repo-guard install-plugin --target antigravity --mode engine` or `agent-os setup --harness antigravity --with-repo-guard`",
+        )
+    return DoctorCheck("repo-guard:hook-overlap", "PASS", "repo-guard plugin runs in non-overlapping engine mode with portable hooks")
+
+
+def _check_repo_guard_mcp(home: Path) -> DoctorCheck:
+    """Check whether `repo-guard` is registered in Antigravity `mcp_config.json` (keys only)."""
+    cfg_dir = home / ".gemini" / "config"
+    mcp_path = cfg_dir / "mcp_config.json"
+    if mcp_path.is_file():
+        try:
+            parsed = json.loads(mcp_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            return DoctorCheck("repo-guard:mcp", "WARN", f"cannot parse Antigravity mcp_config.json: {error}")
+        servers = parsed.get("mcpServers") if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict) else {}
+        if "repo-guard" in servers:
+            return DoctorCheck("repo-guard:mcp", "PASS", "repo-guard registered in Antigravity mcp_config.json")
+    if shutil.which("repo-guard") and cfg_dir.is_dir():
+        return DoctorCheck(
+            "repo-guard:mcp",
+            "WARN",
+            "repo-guard is installed but not registered in Antigravity mcp_config.json",
+            guidance="Run `repo-guard install-mcp --target antigravity` or `agent-os setup --harness antigravity --with-repo-guard`",
+        )
+    return DoctorCheck("repo-guard:mcp", "SKIP", "Antigravity config or repo-guard binary not present")
+
+
+def _stale_age_days(raw_ts: Any, now: float) -> int | None:
+    """Return age in whole days if ISO timestamp `raw_ts` exceeds freshness SLA, else None."""
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    ts = (dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.timezone.utc)).timestamp()
+    return int((now - ts) // 86400) if (now - ts) > FRESHNESS_STALE_SECONDS else None
+
+
+def _stale_feed_issue(data: dict[str, Any], now: float, schedule: str) -> DoctorCheck | None:
+    """Return a `WARN` check if `update-state.json` records an error or stale feed, else None."""
+    last_status = str(data.get("last_status") or "")
+    if last_status in ("error", "failed"):
+        return DoctorCheck(
+            "repo-guard:freshness",
+            "WARN",
+            f"last repo-guard security update status is '{last_status}' (schedule={schedule})",
+            guidance="Run `repo-guard update` to refresh threat-intel feeds",
+        )
+    run_age = _stale_age_days(data.get("last_run_at"), now)
+    if run_age is not None:
+        return DoctorCheck(
+            "repo-guard:freshness",
+            "WARN",
+            f"security feeds were last updated {run_age}d ago (schedule={schedule})",
+            guidance="Run `repo-guard update` to refresh threat-intel feeds",
+        )
+    feeds = data.get("feeds") if isinstance(data.get("feeds"), dict) else {}
+    for name, info in feeds.items():
+        feed_age = _stale_age_days(info.get("updated_at"), now) if isinstance(info, dict) else None
+        if feed_age is not None:
+            return DoctorCheck(
+                "repo-guard:freshness",
+                "WARN",
+                f"security feed '{name}' is {feed_age}d old (schedule={schedule})",
+                guidance="Run `repo-guard update --feeds-only`",
+            )
+    return None
+
+
+def _check_repo_guard_freshness(home: Path) -> DoctorCheck:
+    """Zero-network check of `~/.cache/repo-guard/update-state.json` and update schedule."""
+    override = os.environ.get("REPO_GUARD_CACHE_DIR", "").strip()
+    cache_dir = Path(override).expanduser().resolve() if override else (home / ".cache" / "repo-guard")
+    state_file = cache_dir / "update-state.json"
+    schedule = companion_setup.inspect_repo_guard_export_state(home)["schedule"]
+    has_rg = bool(shutil.which("repo-guard")) or (home / ".gemini" / "config" / "plugins" / "repo-guard").is_dir()
+
+    if not state_file.is_file():
+        if not has_rg:
+            return DoctorCheck("repo-guard:freshness", "SKIP", "repo-guard not installed")
+        return DoctorCheck(
+            "repo-guard:freshness",
+            "WARN",
+            f"no update-state.json found under {cache_dir} (schedule={schedule})",
+            guidance="Run `repo-guard update --feeds-only && repo-guard update --schedule daily`",
+        )
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return DoctorCheck("repo-guard:freshness", "WARN", f"cannot parse update-state.json: {error}")
+    if not isinstance(data, dict):
+        return DoctorCheck("repo-guard:freshness", "WARN", "update-state.json is malformed")
+
+    issue = _stale_feed_issue(data, time.time(), schedule)
+    if issue is not None:
+        return issue
+    last_run = str(data.get("last_run_at") or "unknown")
+    return DoctorCheck("repo-guard:freshness", "PASS", f"security feeds fresh (last_run={last_run}, schedule={schedule})")
+
+
 def _check_companion_tools(home: Path) -> list[DoctorCheck]:
-    """Check `repo-guard` and `agy` CLI availability and validate installed Antigravity plugin."""
+    """Check `repo-guard` and `agy` availability, plugin validation, hook overlap, MCP, and freshness."""
     rg_bin = shutil.which("repo-guard")
     agy_bin = shutil.which("agy")
     checks = [
@@ -179,7 +316,7 @@ def _check_companion_tools(home: Path) -> list[DoctorCheck]:
             "tool:repo-guard",
             "PASS" if rg_bin else "WARN",
             f"installed at {rg_bin}" if rg_bin else "repo-guard not found on PATH",
-            guidance=None if rg_bin else "Install repo-guard for static quality/security gates",
+            guidance=None if rg_bin else "Run `agent-os setup --with-repo-guard` to provision repo-guard",
         ),
         DoctorCheck(
             "tool:agy",
@@ -187,6 +324,9 @@ def _check_companion_tools(home: Path) -> list[DoctorCheck]:
             f"installed at {agy_bin}" if agy_bin else "agy CLI not found on PATH",
             guidance=None if agy_bin else "Install Antigravity CLI (`agy`) to validate plugin bundles",
         ),
+        _check_repo_guard_hook_overlap(home),
+        _check_repo_guard_mcp(home),
+        _check_repo_guard_freshness(home),
     ]
     plugin_dir = home / ".gemini" / "config" / "plugins" / "agent-os"
     if agy_bin and (plugin_dir / "plugin.json").is_file():
@@ -210,28 +350,62 @@ def _installed_user_surfaces(home: Path) -> list[Path]:
     return [path for path in candidates if path.exists()]
 
 
+def _core_skill_names() -> set[str]:
+    """Return canonical Agent OS workflow skill names from bundled `.ai/`."""
+    try:
+        with resources.bundled_ai_root() as ai_root:
+            return {wf["name"] for wf in compile_providers.load_workflows(ai_root)}
+    except (OSError, FileNotFoundError, compile_providers.CompilationError):
+        return set()
+
+
+def _is_third_party_skill_budget_warning(
+    home: Path, surface: Path, finding: dict[str, Any], core_skills: set[str]
+) -> bool:
+    """Return True if a finding is a third-party `SKILL.md` line/byte budget overrun."""
+    if finding.get("category") != "skill-compliance" or finding.get("severity") != "MEDIUM":
+        return False
+    if "exceeds budget" not in str(finding.get("message") or ""):
+        return False
+    agent_os_plugin = (home / ".gemini" / "config" / "plugins" / "agent-os").resolve()
+    if surface.resolve() == agent_os_plugin:
+        return False
+    parts = Path(str(finding.get("path") or "")).parts
+    skill_name = parts[0] if len(parts) >= 2 else ""
+    return bool(skill_name) and skill_name not in core_skills
+
+
 def _check_user_surface_audit(home: Path) -> DoctorCheck:
     """Run offline OWASP ASI01-ASI10 and `SKILL.md` audit over installed user surfaces."""
     surfaces = _installed_user_surfaces(home)
     if not surfaces:
         return DoctorCheck("user-surface-audit", "SKIP", f"no installed harness surfaces under {home}")
+    core_skills = _core_skill_names()
     total_files = 0
     blocking_details: list[str] = []
+    warning_details: list[str] = []
     for surface in surfaces:
         report = audit_agent_surface.audit_surface_directory(surface, include_mcp=False)
         total_files += int(report["files_scanned"])
-        if report["status"] != "PASS":
-            for finding in report["findings"]:
-                if finding["severity"] in ("CRITICAL", "HIGH") or finding["category"] == "skill-compliance":
-                    blocking_details.append(
-                        f"{surface.name}/{finding['path']}:{finding['line']} [{finding['category']}] {finding['message']}"
-                    )
+        for finding in report["findings"]:
+            detail = f"{surface.name}/{finding['path']}:{finding['line']} [{finding['category']}] {finding['message']}"
+            if _is_third_party_skill_budget_warning(home, surface, finding, core_skills):
+                warning_details.append(detail)
+            elif finding["severity"] in ("CRITICAL", "HIGH") or finding["category"] == "skill-compliance":
+                blocking_details.append(detail)
     if blocking_details:
         return DoctorCheck(
             "user-surface-audit",
             "FAIL",
             f"{len(blocking_details)} blocking finding(s) across {total_files} file(s): {blocking_details[0]}",
             guidance="Inspect and remediate blocking findings or re-run `agent-os setup`",
+        )
+    if warning_details:
+        return DoctorCheck(
+            "user-surface-audit",
+            "WARN",
+            f"0 security blockers; {len(warning_details)} third-party skill budget warning(s) across {total_files} file(s): {warning_details[0]}",
+            guidance="Third-party SKILL.md files over 250 lines / 24 KB are reported as WARN; trim if desired",
         )
     return DoctorCheck(
         "user-surface-audit",

@@ -75,6 +75,47 @@ class ShellSafetyTests(unittest.TestCase):
         self.assertIsNotNone(shell_safety.evaluate_command(f"export TOKEN={synthetic_gh_token}"))
         self.assertIsNotNone(shell_safety.evaluate_command(f"echo {synthetic_aws_key}"))
 
+    def test_blocks_irreversible_rm_and_find_wipes_while_allowing_scoped_cleanups(self) -> None:
+        blocked = [
+            "rm -rf .git",
+            "rm -rf ./.git/",
+            "rm -r repo/.git",
+            "rm .git/HEAD",
+            "rm -rf .",
+            "rm -rf ./",
+            "rm -rf ..",
+            "rm -rf *",
+            "rm -rf /",
+            "rm -rf ~",
+            "rm -rf $HOME",
+            "sudo rm -rf /etc",
+            "sh -c 'rm -rf .git'",
+            "find . -delete",
+            "find . -mindepth 1 -maxdepth 1 ! -name .git -delete",
+            "find . -exec rm -rf {} +",
+            "find .git -delete",
+        ]
+        for command in blocked:
+            with self.subTest(blocked=command):
+                reason = shell_safety.evaluate_command(command)
+                self.assertIsNotNone(reason, f"expected deny for: {command}")
+                self.assertIn("ask the user", reason.lower())
+
+        allowed = [
+            "rm -rf dist",
+            "rm -rf build/ node_modules/",
+            "rm -rf /tmp/rg-ui-build",
+            "rm -f .agents/pattern-buffer.md",
+            "rm -rf ./dist",
+            "find . -name '*.pyc' -delete",
+            "find . -path '*/.git' -prune -o -name '*.pyc' -delete",
+            "find . -type d -name '__pycache__' -exec rm -rf {} +",
+            "find . -maxdepth 2 -type f",
+        ]
+        for command in allowed:
+            with self.subTest(allowed=command):
+                self.assertIsNone(shell_safety.evaluate_command(command), f"unexpected deny for: {command}")
+
 
 class HookRuntimeLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -228,6 +269,69 @@ class HookRuntimeLifecycleTests(unittest.TestCase):
             "stop", "antigravity", {**base_meta, "terminationReason": "NO_TOOL_CALL"}
         )
         self.assertEqual(json.loads(clean_stop.stdout)["decision"], "allow")
+
+    def test_detects_tautologies_blanket_ignores_skips_strings_and_requires_passing_shell_verify(self) -> None:
+        clean_literals_py = self.root / "src" / "literals.py"
+        clean_literals_py.parent.mkdir(parents=True, exist_ok=True)
+        clean_literals_py.write_text('DOC = """\n# noqa\n# type: ignore\n"""\n', encoding="utf-8")
+        clean_literals_ts = self.root / "src" / "literals.ts"
+        clean_literals_ts.write_text('export const doc = "// @ts-ignore /* eslint-disable */";\n', encoding="utf-8")
+        self.assertEqual(hook_runtime.scan_file_hazards(clean_literals_py), [])
+        self.assertEqual(hook_runtime.scan_file_hazards(clean_literals_ts), [])
+
+        taut_file = self.root / "tests" / "foo_test.py"
+        taut_file.parent.mkdir(parents=True, exist_ok=True)
+        taut_file.write_text(
+            "def test_bad(self):\n    x = 1  # NOQA\n    self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        base_meta = {"conversationId": "conv-2", "artifactDirectoryPath": str(self.artifacts)}
+        self._run_cli(
+            "post-tool",
+            "antigravity",
+            {**base_meta, "toolCall": {"name": "write_file", "args": {"Path": str(taut_file)}}},
+        )
+        pre = self._run_cli("pre-invocation", "antigravity", {**base_meta, "invocationNum": 1})
+        injected = json.loads(pre.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("tautological assertion", injected)
+        self.assertIn("blanket lint/type suppression", injected)
+
+        # fullyIdle=False never interrupts running tasks
+        busy = self._run_cli(
+            "stop", "antigravity", {**base_meta, "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}
+        )
+        self.assertEqual(json.loads(busy.stdout)["decision"], "allow")
+
+        # Launching a subagent or unverified MCP tool MUST NOT clear Tier A dirty state
+        self._run_cli(
+            "post-tool",
+            "antigravity",
+            {**base_meta, "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "research"}}},
+        )
+        self._run_cli(
+            "post-tool",
+            "antigravity",
+            {
+                **base_meta,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "repo-guard", "ToolName": "rg_check_diff"},
+                },
+            },
+        )
+        still_blocked = self._run_cli(
+            "stop", "antigravity", {**base_meta, "terminationReason": "NO_TOOL_CALL"}
+        )
+        self.assertEqual(json.loads(still_blocked.stdout)["decision"], "continue")
+
+
+    def test_split_modules_preserve_public_exports(self) -> None:
+        from agent_os import hook_hazards, shell_safety_rules
+
+        self.assertIs(shell_safety.find_live_secret, shell_safety_rules.find_live_secret)
+        self.assertIs(hook_runtime.scan_file_hazards, hook_hazards.scan_file_hazards)
+        self.assertEqual(shell_safety.SECRET_PATTERNS, shell_safety_rules.SECRET_PATTERNS)
+        self.assertEqual(hook_runtime.TROJAN_UNICODE_RE, hook_hazards.TROJAN_UNICODE_RE)
 
 
 if __name__ == "__main__":
