@@ -220,6 +220,51 @@ class TestReassessmentV2Regressions(unittest.TestCase):
         opts = verify_harness.build_verify_parser().parse_args(["--jittest", "--no-repo-guard"])
         self.assertTrue(opts.jittest)
 
+    def test_p14_thin_compiler_profile_hardening_and_bootstrap_atomicity(self) -> None:
+        import yaml
+        from agent_os import bootstrap_project, compile_providers, profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Thin-mode bootstrap compiles AGENTS.md & copilot-instructions with `agent-os verify`, NOT `tools/verify_harness.py`
+            thin_repo = root / "thin"
+            thin_repo.mkdir()
+            bootstrap_project.bootstrap_project(
+                None, thin_repo, project_name="thin", repository="org/thin",
+                options=bootstrap_project.BootstrapOptions(owner="@alice", vendor_tools=False),
+            )
+            agents_md = (thin_repo / "AGENTS.md").read_text(encoding="utf-8")
+            copilot_md = (thin_repo / ".github" / "copilot-instructions.md").read_text(encoding="utf-8")
+            self.assertIn("agent-os verify", agents_md)
+            self.assertNotIn("tools/verify_harness.py", agents_md)
+            self.assertIn("agent-os verify", copilot_md)
+            self.assertNotIn("tools/verify_harness.py", copilot_md)
+
+            # 2. --adopt validates malformed AGENTS.md markers BEFORE mutating target directory
+            bad_repo = root / "bad_adopt"
+            bad_repo.mkdir()
+            (bad_repo / "AGENTS.md").write_text("# Custom\n<!-- agent-os:start -->\nunclosed\n", encoding="utf-8")
+            with self.assertRaises(bootstrap_project.BootstrapError):
+                bootstrap_project.bootstrap_project(
+                    None, bad_repo, project_name="bad", repository="org/bad",
+                    options=bootstrap_project.BootstrapOptions(owner="@alice", adopt=True, vendor_tools=False),
+                )
+            self.assertFalse((bad_repo / ".ai").exists(), "Failed --adopt must not leave partial .ai/ writes")
+
+            # 3. profile rejects unknown top-level keys and literal credentials in mcp_servers.url
+            p_unknown = root / "unknown.yaml"
+            p_unknown.write_text(yaml.safe_dump({"schema_version": 1, "bogus_key": True}), encoding="utf-8")
+            with self.assertRaises(profile.ProfileError):
+                profile.apply_profile(p_unknown, home=root / "h1", dry_run=True)
+
+            p_url_cred = root / "urlcred.yaml"
+            p_url_cred.write_text(
+                yaml.safe_dump({"schema_version": 1, "mcp_servers": [{"name": "api", "url": "https://user:pass@api.example.com/mcp"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(profile.ProfileSecurityError):
+                profile.apply_profile(p_url_cred, home=root / "h2", dry_run=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -147,11 +147,29 @@ def _validate_required_env(server_name: str, raw_req: Any) -> list[str]:
     return valid_vars
 
 
+_ALLOWED_TOP_KEYS = frozenset({"schema_version", "name", "description", "harnesses", "repo_guard", "companion_tools", "extra_skills", "extra_plugins", "mcp_servers"})
+_URL_CRED_RE = re.compile(r"://[^/\s@]+:[^/\s@]+@|[?&](?:api[_-]?key|token|secret|password|key)=([^&\s]+)", re.I)
+
+
+def _validate_mcp_url_and_cmd(server_name: str, entry: dict[str, Any]) -> None:
+    for field in ("url", "command"):
+        val = entry.get(field)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        if shell_safety.find_live_secret(val):
+            raise ProfileSecurityError(f"mcp_servers '{server_name}' {field} contains a live secret")
+        if field == "url" and (m := _URL_CRED_RE.search(val)):
+            qval = (m.group(1) or "").strip()
+            if not qval or not ENV_PLACEHOLDER_RE.match(qval):
+                raise ProfileSecurityError(f"mcp_servers '{server_name}' url embeds literal credentials")
+
+
 def _validate_single_mcp_server(entry: Any) -> dict[str, Any]:
     """Validate one `mcp_servers` entry and return its non-secret environment checklist."""
     if not isinstance(entry, dict) or not str(entry.get("name") or "").strip():
         raise ProfileError("each mcp_servers entry must be a mapping with a non-empty 'name'")
     name = str(entry["name"]).strip()
+    _validate_mcp_url_and_cmd(name, entry)
     _validate_mcp_env(name, entry.get("env"))
     _validate_mcp_headers(name, entry.get("headers"))
     _validate_mcp_args(name, entry.get("args"))
@@ -315,6 +333,8 @@ def _load_profile_manifest(manifest_path: Path) -> dict[str, Any]:
         raise ProfileError(f"invalid YAML in '{manifest_path}': {error}") from error
     if not isinstance(parsed, dict):
         raise ProfileError("profile manifest root must be a YAML mapping")
+    if unknown := sorted(set(parsed) - _ALLOWED_TOP_KEYS):
+        raise ProfileError(f"unknown top-level profile key(s): {', '.join(unknown)}")
     return parsed
 
 

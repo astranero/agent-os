@@ -254,8 +254,28 @@ def render_agents_managed_block(
     return "\n".join(lines)
 
 
+THIN_VERIFY_COMMANDS = (
+    "PYTHONDONTWRITEBYTECODE=1 agent-os verify",
+    "PYTHONDONTWRITEBYTECODE=1 agent-os compile --check",
+    "PYTHONDONTWRITEBYTECODE=1 agent-os audit",
+    "PYTHONDONTWRITEBYTECODE=1 python3 -m agent_os.validate_repository_rules",
+)
+
+
+def _verify_commands_for_root(root: Path | None) -> tuple[str, ...]:
+    if root is not None and not (Path(root) / "tools" / "verify_harness.py").is_file():
+        return THIN_VERIFY_COMMANDS
+    return VERIFY_COMMANDS
+
+
+def _compile_hint_for_root(root: Path | None) -> str:
+    if root is not None and not (Path(root) / "tools" / "compile_providers.py").is_file():
+        return "PYTHONDONTWRITEBYTECODE=1 agent-os compile"
+    return "PYTHONDONTWRITEBYTECODE=1 python3 tools/compile_providers.py"
+
+
 def render_agents_md(
-    ai_root: Path, roles: list[dict[str, Any]], workflows: list[dict[str, Any]]
+    ai_root: Path, roles: list[dict[str, Any]], workflows: list[dict[str, Any]], *, root: Path | None = None
 ) -> str:
     """Compile concise root `AGENTS.md` (<= 120 lines, < 8 KB) from `.ai/`."""
     const_path = ai_root / "principles" / "constitution.md"
@@ -266,12 +286,13 @@ def render_agents_md(
         f"- `{wf['name']}` (`.agents/skills/{wf['name']}/SKILL.md`) — {_positive_summary(wf['description'])}"
         for wf in workflows
     ]
+    vcmds, compile_cmd = _verify_commands_for_root(root), _compile_hint_for_root(root)
     lines = [
         generated_comment(".ai/"), "", f"# AGENTS.md — Agent OS (v{version})", "",
         "Canonical governance lives in `.ai/`. Never edit compiled provider files by hand;",
-        "update `.ai/` and run `PYTHONDONTWRITEBYTECODE=1 python3 tools/compile_providers.py`.", "",
+        f"update `.ai/` and run `{compile_cmd}`.", "",
         "## Verify & Test Commands", "", "Run all deterministic gates after the final edit before handoff:", "",
-        "```bash", *VERIFY_COMMANDS, "```", "", "## Core Invariants", "",
+        "```bash", *vcmds, "```", "", "## Core Invariants", "",
         *_agents_md_invariants(len(rules)), "", "## Layout & Roles", "",
         f"- `.ai/` — Canonical principles (`v{version}`), roles, policies, templates, and workflows (do NOT delete).",
         "- `.agents/` — Compiled progressive-disclosure skills and Antigravity lifecycle hooks.",
@@ -315,7 +336,7 @@ def render_hooks_json(root: Path | None = None) -> str:
 
 
 def render_copilot_instructions(
-    ai_root: Path, roles: list[dict[str, Any]], workflows: list[dict[str, Any]]
+    ai_root: Path, roles: list[dict[str, Any]], workflows: list[dict[str, Any]], *, root: Path | None = None
 ) -> str:
     """Compile concise `.github/copilot-instructions.md` from `.ai/`."""
     rules = _extract_core_rule_titles(
@@ -326,7 +347,7 @@ def render_copilot_instructions(
         "# GitHub Copilot Repository Instructions", "",
         "Canonical rules live in `.ai/` (never hand-edit compiled files under `.agents/`, `.cursor/rules/`, or `.github/agents/`).", "",
         "## Core engineering rules", "", *(f"- {title}" for title in rules), "",
-        "## Required local verification", "", "```bash", *VERIFY_COMMANDS, "```", "",
+        "## Required local verification", "", "```bash", *_verify_commands_for_root(root), "```", "",
         "## Available roles and workflow playbooks", "",
         f"- **Roles:** {', '.join(role['name'] for role in roles)} (see `.github/agents/<role>.md`)",
         f"- **Workflows:** {', '.join(wf['name'] for wf in workflows)} (see `.agents/skills/<name>/SKILL.md`)", "",
@@ -416,7 +437,7 @@ def _resolve_agents_md_output(
                 return merge_agents_md(existing, render_agents_managed_block(ai_root, roles, workflows))
             except MarkerError as error:
                 raise CompilationError(str(error)) from error
-    return render_agents_md(ai_root, roles, workflows)
+    return render_agents_md(ai_root, roles, workflows, root=root)
 
 
 def _add_optional_harness_outputs(
@@ -461,7 +482,7 @@ def expected_outputs(
         files[".agents/hooks.json"] = render_hooks_json(root)
         files[hook_ir.HOOK_IR_REL] = hook_ir.render_hook_ir_json(roles, constitution.NEVER_GRANTABLE_CAPABILITIES)
     if "github" in selected:
-        files[".github/copilot-instructions.md"] = render_copilot_instructions(ai_root, roles, workflows)
+        files[".github/copilot-instructions.md"] = render_copilot_instructions(ai_root, roles, workflows, root=root)
         for role in roles:
             files[f".github/agents/{role['name']}.md"] = render_github_agent(role)
     if "cursor" in selected:
@@ -500,14 +521,16 @@ def _managed_stale_paths(
 
 def write_all(root: Path, targets: Sequence[str] = ALL_TARGETS) -> list[str]:
     """Write all selected compiled artifacts and symlinks, removing orphaned outputs."""
-    root = Path(root)
+    root = Path(root).resolve()
     files, symlinks = expected_outputs(root, targets)
     written: list[str] = []
     for relative_path, content in sorted(files.items()):
         target = root / relative_path
-        target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_symlink():
             target.unlink()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.parent.resolve().is_relative_to(root):
+            raise CompilationError(f"refused symlink-escaped write target: {relative_path}")
         target.write_text(content, encoding="utf-8")
         written.append(relative_path)
 

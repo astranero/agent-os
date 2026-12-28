@@ -307,6 +307,10 @@ def _materialize_tool_shims(dst: Path, overwrite: bool) -> None:
 def _merge_gitignore(target: Path, overwrite: bool) -> None:
     """Create or merge clean Agent OS ignore patterns into `target/.gitignore`."""
     gitignore = target / ".gitignore"
+    if gitignore.is_symlink():
+        if not overwrite:
+            return
+        gitignore.unlink()
     if not gitignore.exists() or overwrite:
         gitignore.write_text("\n".join(DEFAULT_GITIGNORE_LINES) + "\n", encoding="utf-8")
         return
@@ -346,8 +350,12 @@ def _validate_bootstrap_paths(
 
 
 def _write_if_allowed(path: Path, content: str, overwrite: bool) -> None:
-    """Write UTF-8 text to `path` unless it exists and `overwrite` is False."""
-    if path.exists() and not overwrite:
+    """Write UTF-8 text to `path` unless it exists and `overwrite` is False (never following symlinks)."""
+    if path.is_symlink():
+        if not overwrite:
+            return
+        path.unlink()
+    elif path.exists() and not overwrite:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -359,7 +367,11 @@ def _materialize_thin_bundled_assets(dst: Path, overwrite: bool) -> None:
         if not (rel_path.startswith(".ai/") or rel_path == ".github/dependabot.yml"):
             continue
         dest = dst / rel_path
-        if dest.exists() and not overwrite:
+        if dest.is_symlink():
+            if not overwrite:
+                continue
+            dest.unlink()
+        elif dest.exists() and not overwrite:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw_bytes)
@@ -417,6 +429,25 @@ def _prepare_adopted_agents_md(dst: Path, opts: BootstrapOptions) -> None:
     agents_path.write_text(merged, encoding="utf-8")
 
 
+def _prevalidate_adopted_agents_md(dst: Path, opts: BootstrapOptions) -> None:
+    """Validate existing `AGENTS.md` markers BEFORE mutating any files during `--adopt`."""
+    if not opts.adopt or opts.force:
+        return
+    agents_path = dst / "AGENTS.md"
+    if not agents_path.is_file() or agents_path.is_symlink():
+        return
+    existing = agents_path.read_text(encoding="utf-8")
+    if existing.startswith("<!-- Generated from .ai/ by ") and not harness_templates.has_agents_markers(existing):
+        return
+    try:
+        harness_templates.inject_agents_managed_block(
+            existing,
+            f"{harness_templates.AGENTS_START_MARKER}\n{harness_templates.AGENTS_END_MARKER}",
+        )
+    except harness_templates.MarkerError as error:
+        raise BootstrapError(f"existing AGENTS.md has malformed Agent OS markers: {error}") from error
+
+
 def bootstrap_project(
     source_root: Path | str | None,
     target: Path | str,
@@ -429,6 +460,7 @@ def bootstrap_project(
     src = Path(source_root).resolve() if source_root is not None else None
     dst = Path(target).resolve()
     _validate_bootstrap_paths(src, dst, adopt=opts.adopt, vendor_tools=opts.vendor_tools)
+    _prevalidate_adopted_agents_md(dst, opts)
 
     resolved_owner = resolve_owner(opts.owner, repository, dst)
     resolved_name = project_name or dst.name

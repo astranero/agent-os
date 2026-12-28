@@ -38,8 +38,17 @@ class ProviderCompilerTests(unittest.TestCase):
         self.assertLessEqual(len(agents_md.splitlines()), compiler.AGENTS_MD_MAX_LINES)
         self.assertLess(len(agents_md.encode("utf-8")), compiler.AGENTS_MD_MAX_BYTES)
         self.assertNotIn("TODO", agents_md)
-        self.assertIn("tools/compile_providers.py --check", agents_md)
+        self.assertIn("agent-os compile --check", agents_md)
+        self.assertNotIn("tools/verify_harness.py", agents_md)
         self.assertNotIn("--no-repo-guard", agents_md)
+
+        # Vendored-tools repo emits tools/compile_providers.py --check
+        (self.root / "tools").mkdir(parents=True, exist_ok=True)
+        (self.root / "tools" / "verify_harness.py").write_text("# shim\n", encoding="utf-8")
+        (self.root / "tools" / "compile_providers.py").write_text("# shim\n", encoding="utf-8")
+        compiler.write_all(self.root, targets=("agents-md",))
+        vendored_agents = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("tools/compile_providers.py --check", vendored_agents)
 
         claude_md = self.root / "CLAUDE.md"
         self.assertTrue(claude_md.is_symlink())
@@ -88,7 +97,8 @@ class ProviderCompilerTests(unittest.TestCase):
         compiler.write_all(self.root, targets=("github",))
         copilot_path = self.root / ".github" / "copilot-instructions.md"
         self.assertTrue(copilot_path.is_file())
-        self.assertIn("validate_constitution.py", copilot_path.read_text(encoding="utf-8"))
+        self.assertIn("agent-os verify", copilot_path.read_text(encoding="utf-8"))
+        self.assertNotIn("validate_constitution.py", copilot_path.read_text(encoding="utf-8"))
 
         architect_text = (self.root / ".github" / "agents" / "architect.md").read_text(
             encoding="utf-8"
