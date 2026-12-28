@@ -276,20 +276,41 @@ def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | N
     return None
 
 
+def _evaluate_ifc_if_active(
+    payload: dict[str, Any],
+    tool_name: str,
+    args: dict[str, Any],
+    repo_root: Path,
+) -> str | None:
+    """Run APPA prospective Rule-of-Two IFC check when airlock/IFC mode is active."""
+    session_id = os.environ.get("AGENT_OS_AIRLOCK_SESSION", "").strip()
+    ifc_enabled = os.environ.get("AGENT_OS_IFC", "").strip().lower() in ("1", "true", "yes")
+    if not session_id and not ifc_enabled:
+        return None
+    from agent_os import ifc_store
+
+    sid = session_id or str(
+        payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "default"
+    )
+    decision = ifc_store.evaluate_prospective(sid, repo_root, tool_name, args)
+    return None if decision.allowed else decision.reason
+
+
 def evaluate_pre_tool(payload: dict[str, Any], repo_root: Path) -> str | None:
     """Evaluate PreToolUse payload and return a denial reason, or None to allow."""
     tool_name, args = extract_tool_info(payload)
     if tool_name in SHELL_TOOLS:
-        return shell_safety.evaluate_command(_first_string_arg(args, COMMAND_ARG_KEYS))
+        reason = shell_safety.evaluate_command(_first_string_arg(args, COMMAND_ARG_KEYS))
+        if reason:
+            return reason
     if tool_name in WRITE_TOOLS:
         role = detect_active_role(repo_root)
-        if not role:
-            return None
-        for target_path in _extract_target_paths(tool_name, args):
-            reason = evaluate_role_write(role, target_path, repo_root)
-            if reason:
-                return reason
-    return None
+        if role:
+            for target_path in _extract_target_paths(tool_name, args):
+                reason = evaluate_role_write(role, target_path, repo_root)
+                if reason:
+                    return reason
+    return _evaluate_ifc_if_active(payload, tool_name, args, repo_root) if tool_name else None
 
 
 def _session_state_path(payload: dict[str, Any], repo_root: Path) -> Path:

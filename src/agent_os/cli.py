@@ -45,6 +45,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "packet": "Generate deterministic review packet with flow metrics and receipt",
     "patterns": "Buffer recurring antipatterns, cluster root causes, and mine transcript corrections",
     "hook": "Execute lifecycle hook event (pre-tool/post-tool/pre-invocation/stop)",
+    "airlock": "Run harnesses inside kernel capability sandbox with brokered secrets and session IFC",
     "claim": "Claim a Ready card for a permitted role with optional worktree",
     "worktree": "Create, list, or cleanly remove isolated git worktrees",
     "watchdog": "Classify active run health and emit escalation packets",
@@ -119,6 +120,11 @@ def _dispatch_hook(rest: list[str]) -> int:
     return int(hook_runtime.main(rest))
 
 
+def _dispatch_airlock(rest: list[str]) -> int:
+    from agent_os import airlock_cli
+    return int(airlock_cli.main(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -136,6 +142,7 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "verify": _dispatch_verify,
     "audit": _dispatch_audit,
     "hook": _dispatch_hook,
+    "airlock": _dispatch_airlock,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),
