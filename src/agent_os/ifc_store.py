@@ -19,12 +19,13 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_IFC_DB = Path("/tmp/agent-os-airlock/ifc-state.sqlite")
+DEFAULT_IFC_DB = Path(tempfile.gettempdir()) / "agent-os-airlock" / "ifc-state.sqlite"
 _INITIALIZED_DBS: set[str] = set()
 
 _SCHEMA_SQL = """
@@ -59,31 +60,33 @@ CREATE TABLE IF NOT EXISTS declassifications (
 """
 
 _PRIVATE_PATH_RE = re.compile(
-    r"(?:~/\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc)|"
+    r"(?:(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s'\"]+|/home/[^/\s'\"]+)/\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials|config/gh|config/gcloud|azure|terraform\.d)|"
+    r"(?:^|[/\s'\"=])\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials)(?=$|[/\s'\"])|"
     r"/etc/(?:shadow|master\.passwd)|"
-    r"(?:^|[/\s'\"])\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"])|"
-    r"\b(?:id_rsa|id_ed25519|credentials\.json|\.aws/credentials|keychain)\b|"
-    r"\b(?:printenv|env\s*\|)\b[^\n]*(?:key|secret|token|pass))",
-    re.IGNORECASE,
+    r"/Library/Keychains|"
+    r"(?:^|[/\s'\"=;|&<>])\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"=;|&<>])|"
+    r"(?:^|[/\s'\"])(?:id_rsa|id_ed25519|credentials\.json|keychain)(?=$|[/\s'\"])|"
+    r"\b(?:printenv|env\s*\|)\b.*(?:key|secret|token|pass))",
+    re.IGNORECASE | re.DOTALL,
 )
 _UNTRUSTED_TOOL_TOKENS = (
     "web_fetch", "webfetch", "search_web", "websearch", "read_url",
     "fetch_issue", "get_issue", "read_email", "scrape", "browse",
 )
 _UNTRUSTED_CMD_RE = re.compile(
-    r"(?:\bgh\s+(?:issue|pr)\s+view\b|\b(?:curl|wget|fetch)\b\s+[^\n]*https?://)",
-    re.IGNORECASE,
+    r"(?:\bgh\s+(?:issue|pr)\s+view\b|\b(?:curl|wget|fetch)\b.*https?://)",
+    re.IGNORECASE | re.DOTALL,
 )
 _EGRESS_TOOL_TOKENS = (
     "send_email", "post_message", "create_comment", "webhook", "slack",
     "http_post", "upload", "publish",
 )
 _EGRESS_CMD_RE = re.compile(
-    r"(?:\b(?:curl|wget)\b[^\n]*(?:-X\s*POST|-d\b|--data|-F\b|-T\b|--upload-file)|"
-    r"\b(?:urllib\.request|requests\.post|httpx\.post|fetch\s*\()|"
+    r"(?:\b(?:curl|wget)\b.*(?:-X\s*POST|--request\s+POST|-d\b|--data|--json|--post-file|-F\b|-T\b|--upload-file|\?[^\s'\"]+=)|"
+    r"\b(?:urllib\.request|requests\.(?:post|put|patch|get)|httpx\.(?:post|put|patch|get)|fetch\s*\()|"
     r"\b(?:nc|ncat|netcat|scp|rsync|sftp)\b|"
     r"\bgit\s+push\b|\bgh\s+(?:pr\s+create|issue\s+comment|pr\s+comment)\b)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -122,18 +125,27 @@ def _utc_iso(dt: datetime.datetime | None = None) -> str:
 
 
 @contextlib.contextmanager
-def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+def _connect(db_path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    existed = db_path.exists() and db_path.stat().st_size > 0
     key = str(db_path.resolve())
-    conn = sqlite3.connect(key, timeout=2.0)
+    conn = sqlite3.connect(key, timeout=5.0, isolation_level=None)
     try:
-        if key not in _INITIALIZED_DBS or not db_path.exists():
+        if key not in _INITIALIZED_DBS or not existed:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA_SQL)
             _INITIALIZED_DBS.add(key)
+        if write:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        if write:
+            conn.execute("COMMIT")
+    except Exception:
+        if write:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 
@@ -240,7 +252,7 @@ def record_workspace_taint(
 ) -> None:
     """Persist workspace-scoped provenance surviving across session resets."""
     ws_hash = workspace_hash(workspace_root)
-    with _connect(resolve_ifc_db_path(db_path)) as conn:
+    with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
         conn.execute(
             "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -260,7 +272,7 @@ def grant_declassification(
     """Record a time-bounded human declassification approval for one session."""
     ws_hash = workspace_hash(workspace_root)
     expires = _utc_iso(_utc_now() + datetime.timedelta(seconds=max(10, int(ttl_seconds))))
-    with _connect(resolve_ifc_db_path(db_path)) as conn:
+    with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
         conn.execute(
             "INSERT INTO declassifications (session_id, workspace_hash, reason, approved_by, expires_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -348,10 +360,10 @@ def evaluate_prospective(
     legs = classify_tool_legs(tool_name, args)
     call_priv, call_untrusted, call_egress, label = legs
     ws_hash = workspace_hash(workspace_root)
-    with _connect(resolve_ifc_db_path(db_path)) as conn:
+    with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
         state = _compute_post_state(_load_session_row(conn, session_id), _load_workspace_untrusted(conn, ws_hash), legs)
         is_trifecta = bool(state["private"] and state["untrusted"] and state["egress"])
-        if is_trifecta and (call_egress or call_priv) and not _has_active_declassification(conn, session_id, ws_hash):
+        if is_trifecta and (call_egress or call_priv or call_untrusted) and not _has_active_declassification(conn, session_id, ws_hash):
             reason = (
                 "Blocked by APPA prospective Rule of Two IFC gate: session combines "
                 f"untrusted input ({', '.join(state['untrusted_sources'][:3])}) + "

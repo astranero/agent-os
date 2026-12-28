@@ -13,7 +13,12 @@ Commands:
     card      Validate implementation cards (`card validate <file>` or `card <file>`)
     pr        Run pull-request and linked-card quality gate
     packet    Generate a review packet with DORA flow and verification receipt
+    patterns  Buffer recurring antipatterns, cluster root causes & audit FP rules
     hook      Run lifecycle hook runtime (`pre-tool`, `post-tool`, `pre-invocation`, `stop`)
+    airlock   Run harnesses inside kernel capability sandbox with brokered secrets & IFC
+    jittest   Run ACH diff-scoped mutation gate, shortcut detector & trajectory audit
+    attest    Emit offline-verifiable DSSE / in-toto v1 / SLSA v1.2 Verification Receipt
+    verify-receipt  Verify a signed DSSE / in-toto / SLSA v1.2 receipt offline
     claim     Claim a Ready card under role-permissions and optional git worktree
     worktree  Create, list, or safely clean isolated git worktrees
     watchdog  Evaluate run liveness and emit Kill-and-Recover escalation packets

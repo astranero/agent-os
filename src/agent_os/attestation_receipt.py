@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -110,6 +111,8 @@ def generate_ecdsa_keypair(out_dir: Path | str) -> tuple[Path, Path]:
     dest.mkdir(parents=True, exist_ok=True)
     priv = dest / "agent-os-receipt-private.pem"
     pub = dest / "agent-os-receipt-public.pem"
+    fd = os.open(str(priv), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
     subprocess.run([openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)], check=True, capture_output=True)
     os.chmod(priv, 0o600)
     subprocess.run([openssl, "ec", "-in", str(priv), "-pubout", "-out", str(pub)], check=True, capture_output=True)
@@ -141,6 +144,8 @@ def sign_dsse_ecdsa(statement: dict[str, Any], private_key_path: Path | str, *, 
 
 def sign_dsse_hmac(statement: dict[str, Any], secret: str, *, keyid: str = "hmac-sha256") -> dict[str, Any]:
     """Sign an in-toto Statement into a DSSE envelope using HMAC-SHA256 over canonical PAE."""
+    if not secret or not secret.strip():
+        raise ValueError("HMAC signing secret must be non-empty")
     payload = _canonical_json(statement)
     pae = dsse_pae(DSSE_PAYLOAD_TYPE, payload)
     mac = hmac.new(secret.encode("utf-8"), pae, hashlib.sha256).digest()
@@ -174,26 +179,53 @@ def _verify_single_signature(
     except ValueError:
         return {"ok": False, "alg": "invalid_base64"}
     alg = str(sig_entry.get("alg") or "")
-    if public_key_path is not None and alg in ("", "ecdsa-p256-sha256"):
+    if public_key_path is not None:
+        if alg != "ecdsa-p256-sha256":
+            return {"ok": False, "alg": alg or "missing_alg"}
         return {"ok": _verify_ecdsa_sig(pae, sig_bytes, public_key_path), "alg": "ecdsa-p256-sha256"}
-    if hmac_secret is not None and alg in ("", "hmac-sha256"):
+    if hmac_secret:
+        if alg != "hmac-sha256":
+            return {"ok": False, "alg": alg or "missing_alg"}
         expected = hmac.new(hmac_secret.encode("utf-8"), pae, hashlib.sha256).digest()
         return {"ok": hmac.compare_digest(sig_bytes, expected), "alg": "hmac-sha256"}
-    return {"ok": False, "alg": alg or "unsupported"}
+    return {"ok": False, "alg": alg or "no_verifier_key"}
 
 
-def _evaluate_receipt_policy(statement: dict[str, Any]) -> dict[str, Any]:
+def _check_subject_binding(
+    statement: dict[str, Any], expected_subject: str, expected_commit: str,
+) -> str | None:
+    subjects = statement.get("subject")
+    if not isinstance(subjects, list) or not subjects or not isinstance(subjects[0], dict):
+        return "Missing or invalid in-toto subject list"
+    subj = subjects[0]
+    digest = subj.get("digest") if isinstance(subj.get("digest"), dict) else {}
+    if expected_subject and str(subj.get("name") or "") != expected_subject:
+        return f"Receipt subject '{subj.get('name')}' does not match expected '{expected_subject}'"
+    if expected_commit and str(digest.get("gitCommit") or "") != expected_commit:
+        return f"Receipt gitCommit '{digest.get('gitCommit')}' does not match expected '{expected_commit}'"
+    return None
+
+
+def _evaluate_receipt_policy(
+    statement: dict[str, Any], *, expected_subject: str = "", expected_commit: str = "",
+) -> dict[str, Any]:
     if statement.get("_type") != INTOTO_STATEMENT_TYPE:
         return {"ok": False, "overall": "UNKNOWN", "reason": "Invalid in-toto statement _type"}
     if statement.get("predicateType") != SLSA_PROVENANCE_V12:
         return {"ok": False, "overall": "UNKNOWN", "reason": "Unexpected SLSA predicateType"}
+    subj_err = _check_subject_binding(statement, expected_subject, expected_commit)
+    if subj_err:
+        return {"ok": False, "overall": "FAIL", "reason": subj_err}
     ver_block = (statement.get("predicate") or {}).get("agentOsVerification") or {}
     overall = str(ver_block.get("overall_status") or "FAIL")
     hazards = list(((ver_block.get("diff_audit") or {}).get("hazards")) or [])
+    jit = ver_block.get("jittest")
     if overall != "PASS":
         return {"ok": False, "overall": overall, "reason": f"Verification receipt overall_status is {overall} (expected PASS)"}
     if hazards:
         return {"ok": False, "overall": overall, "reason": f"Receipt contains {len(hazards)} blocking diff hazard(s)"}
+    if isinstance(jit, dict) and not bool(jit.get("passed", False)):
+        return {"ok": False, "overall": overall, "reason": "Receipt embedded JiTTest mutation gate failed"}
     return {"ok": True, "overall": overall, "reason": "ok"}
 
 
@@ -216,6 +248,8 @@ def verify_dsse_receipt(
     public_key_path: Path | str | None = None,
     hmac_secret: str | None = None,
     enforce_policy: bool = True,
+    expected_subject: str = "",
+    expected_commit: str = "",
 ) -> dict[str, Any]:
     """Offline-verify a DSSE in-toto/SLSA v1.2 Verification Receipt envelope."""
     decoded = _decode_envelope_payload(envelope)
@@ -224,15 +258,16 @@ def verify_dsse_receipt(
     sigs = envelope.get("signatures") if isinstance(envelope.get("signatures"), list) else []
     pae = dsse_pae(decoded["ptype"], decoded["payload"])
     pub_path = Path(public_key_path) if public_key_path is not None else None
+    eff_hmac = None if pub_path is not None else (hmac_secret if hmac_secret else None)
     crypto_ok, used_alg = False, ""
     for entry in sigs:
         if isinstance(entry, dict):
-            chk = _verify_single_signature(pae, entry, pub_path, hmac_secret)
+            chk = _verify_single_signature(pae, entry, pub_path, eff_hmac)
             used_alg = str(chk["alg"])
             if chk["ok"]:
                 crypto_ok = True
                 break
-    pol = _evaluate_receipt_policy(decoded["stmt"])
+    pol = _evaluate_receipt_policy(decoded["stmt"], expected_subject=expected_subject, expected_commit=expected_commit)
     if not crypto_ok:
         return {"verified": False, "crypto_verified": False, "algorithm": used_alg, "overall_status": pol["overall"], "reason": "DSSE signature verification failed"}
     verified = bool(pol["ok"]) if enforce_policy else True
@@ -318,13 +353,21 @@ def main_verify_receipt(arguments: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agent-os verify-receipt", description="Offline-verify a DSSE SLSA v1.2 receipt")
     p.add_argument("receipt", type=Path, help="Path to DSSE envelope JSON")
     p.add_argument("--public-key", type=Path, default=None, help="ECDSA P-256 public key PEM path")
+    p.add_argument("--expected-subject", default="", help="Require receipt subject name to match")
+    p.add_argument("--expected-commit", default="", help="Require receipt gitCommit digest to match")
     p.add_argument("--json", action="store_true", dest="as_json")
     opts = p.parse_args(list(arguments) if arguments is not None else None)
+    env_hmac = None if opts.public_key is not None else (os.environ.get("AGENT_OS_RECEIPT_KEY") or None)
+    if opts.public_key is None and not env_hmac:
+        print("ERROR: provide --public-key <pub.pem> or set AGENT_OS_RECEIPT_KEY", file=sys.stderr)
+        return 2
     envelope = json.loads(opts.receipt.read_text(encoding="utf-8"))
     res = verify_dsse_receipt(
         envelope,
         public_key_path=opts.public_key,
-        hmac_secret=os.environ.get("AGENT_OS_RECEIPT_KEY") or None,
+        hmac_secret=env_hmac,
+        expected_subject=opts.expected_subject,
+        expected_commit=opts.expected_commit,
     )
     if opts.as_json:
         print(json.dumps({k: v for k, v in res.items() if k != "statement"}, indent=2))

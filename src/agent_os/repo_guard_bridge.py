@@ -176,7 +176,8 @@ def normalize_value_stream_payload(raw: Any) -> dict[str, Any] | None:
     caps = _as_dict(vs.get("capabilities"))
     friction = _as_dict(vs.get("friction"))
     signals = [str(s).strip() for s in (friction.get("signals") or ()) if str(s).strip()][:5]
-    return {
+    dx4 = _as_dict(vs.get("dx_core4"))
+    out: dict[str, Any] = {
         "flow_score": _to_float(vs.get("flow_score")),
         "primary_bottleneck": _normalize_bottleneck(vs.get("primary_bottleneck")),
         "secondary_bottlenecks": _normalize_secondary_bottlenecks(vs.get("secondary_bottlenecks")),
@@ -189,6 +190,14 @@ def normalize_value_stream_payload(raw: Any) -> dict[str, Any] | None:
         },
         "friction": {"level": str(friction.get("level") or "unknown"), "signals": signals},
     }
+    if dx4:
+        out["dx_core4"] = {
+            "balanced_pairs": _to_int(dx4.get("balanced_pairs"), 0),
+            "total_pairs": _to_int(dx4.get("total_pairs"), 4),
+            "goodhart_warning": bool(dx4.get("goodhart_warning", False)),
+            "alerts": [str(a) for a in (dx4.get("alerts") or ())][:4],
+        }
+    return out
 
 
 def _normalize_finding(item: dict[str, Any]) -> dict[str, Any]:
@@ -209,7 +218,7 @@ def _summarize_findings(
     """Extract severity counts, total count, and top-10 sorted compact findings."""
     raw_list = raw_src.get("findings")
     if isinstance(raw_list, list):
-        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
         normalized = [_normalize_finding(f) for f in raw_list if isinstance(f, dict)]
         for f in normalized:
             if f["severity"] in counts:
@@ -220,7 +229,7 @@ def _summarize_findings(
         return counts, len(normalized), normalized[:TOP_FINDINGS_LIMIT]
 
     raw_counts = _as_dict(raw_src.get("severity_counts"))
-    counts = {k: _to_int(raw_counts.get(k), 0) for k in ("critical", "high", "medium", "low")}
+    counts = {k: _to_int(raw_counts.get(k), 0) for k in ("critical", "high", "medium", "low", "info")}
     top_raw = raw_src.get("top_findings") if isinstance(raw_src.get("top_findings"), list) else []
     top = [_normalize_finding(f) for f in top_raw if isinstance(f, dict)][:TOP_FINDINGS_LIMIT]
     total = _to_int(raw_src.get("total_findings"), sum(counts.values()))
@@ -291,14 +300,16 @@ def format_repo_guard_summary(summary: dict[str, Any]) -> str:
     if summary.get("status") == "skipped":
         return f"skipped ({summary.get('reason', 'not run')})"
     counts = _as_dict(summary.get("severity_counts"))
-    high_total = _to_int(counts.get("critical")) + _to_int(counts.get("high"))
+    crit = _to_int(counts.get("critical"))
+    high = _to_int(counts.get("high"))
     total = _to_int(summary.get("total_findings"), sum(_to_int(v) for v in counts.values()))
 
     segments = ["PASSED" if summary.get("passed") else "FAILED"]
     score_seg = _score_summary_segment(_as_dict(summary.get("scores")))
     if score_seg:
         segments.append(score_seg)
-    segments.append(f"findings={total} ({high_total} high)")
+    sev_tag = f"{crit} critical, {high} high" if crit else f"{high} high"
+    segments.append(f"findings={total} ({sev_tag})")
     bn = _as_dict(_as_dict(summary.get("value_stream")).get("primary_bottleneck"))
     if bn.get("id"):
         segments.append(f"bottleneck={bn['id']}")

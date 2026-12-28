@@ -17,5 +17,13 @@ target/
 
 # Local runtime state & OS/vault-only files
 .agent-os/
+.repo-guard/
+.env
+.env.*
+*.pem
+*.key
+.coverage
+coverage.xml
+htmlcov/
 .DS_Store
 HANDOFF.md

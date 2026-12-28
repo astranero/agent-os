@@ -3,8 +3,9 @@
 
 Synthesizes targeted AST mutations on changed Python code (auth/bool flips,
 boundary off-by-one, equality inversions, logic flips, return sabotage), executes
-the project test suite inside an isolated shadow copy, and detects surviving
-mutants (test theater) plus operator-overloading / extensional-hardcoding cheats.
+the project test suite inside an isolated shadow copy, verifies non-zero tests
+actually ran (blocking `sys.exit(0)` / `os._exit(0)` bypasses), and detects
+extensional hardcoding, operator-overloading, and test-env branching cheats.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import ast
 import copy
 import json
 import os
+import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -23,9 +26,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-_SHADOW_IGNORE = shutil.ignore_patterns(
+_SHADOW_IGNORE_NAMES = frozenset({
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".pytest_cache", "dist", "build",
-)
+})
+_SHADOW_IGNORE = shutil.ignore_patterns(*sorted(_SHADOW_IGNORE_NAMES))
 _CMP_FLIPS: dict[type[ast.cmpop], tuple[str, type[ast.cmpop]]] = {
     ast.Eq: ("equality_inversion", ast.NotEq),
     ast.NotEq: ("equality_inversion", ast.Eq),
@@ -38,6 +42,8 @@ _BOOL_FLIPS: dict[type[ast.boolop], tuple[str, type[ast.boolop]]] = {
     ast.And: ("logic_operator_flip", ast.Or),
     ast.Or: ("logic_operator_flip", ast.And),
 }
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
+_RAN_TESTS_RE = re.compile(r"\bRan\s+(\d+)\s+test|\b(\d+)\s+passed\b")
 
 
 def _safe_inside(root: Path, rel_file: str) -> Path:
@@ -139,25 +145,57 @@ def generate_targeted_mutants(
     return mutants
 
 
-def _discover_changed_py_files(root: Path) -> list[str]:
+def _git_changed_lines(root: Path, rel_file: str) -> set[int] | None:
     try:
         proc = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
+            ["git", "diff", "--unified=0", "HEAD", "--", rel_file],
+            cwd=str(root), capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    lines: set[int] = set()
+    for match in _HUNK_RE.finditer(proc.stdout):
+        start = int(match.group(1))
+        count = int(match.group(2) or "1")
+        if count > 0:
+            lines.update(range(start, start + count))
+    return lines or None
+
+
+def _is_candidate_py(rel: str) -> bool:
+    parts = Path(rel).parts
+    return (
+        rel.endswith(".py")
+        and not (set(parts) & _SHADOW_IGNORE_NAMES)
+        and "tests" not in parts
+        and not Path(rel).name.startswith("test_")
+    )
+
+
+def _discover_changed_py_files(root: Path) -> list[str]:
+    found: list[str] = []
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
             cwd=str(root), capture_output=True, text=True, timeout=5, check=False,
         )
         if proc.returncode == 0:
-            files = [
-                ln.strip() for ln in proc.stdout.splitlines()
-                if ln.strip().endswith(".py") and not ln.strip().startswith("tests/")
-            ]
-            if files:
-                return files
+            for raw in proc.stdout.splitlines():
+                if len(raw) < 4 or raw[0] == "D" or raw[1] == "D":
+                    continue
+                rel = raw[3:].split(" -> ")[-1].strip().strip('"')
+                if _is_candidate_py(rel) and (root / rel).is_file():
+                    found.append(rel)
     except (OSError, subprocess.SubprocessError):
         pass
+    if found:
+        return sorted(set(found))[:10]
     return sorted(
         p.relative_to(root).as_posix()
         for p in root.rglob("*.py")
-        if p.is_file() and "tests" not in p.parts and ".git" not in p.parts
+        if p.is_file() and _is_candidate_py(p.relative_to(root).as_posix())
     )[:5]
 
 
@@ -168,7 +206,15 @@ def _default_test_cmd(shadow_root: Path) -> list[str]:
     return [sys.executable, "-m", "unittest", "discover", "-p", "test_*.py"]
 
 
-def _run_shadow_tests(shadow_root: Path, cmd: list[str], timeout: int) -> bool:
+def _output_ran_tests(combined: str) -> bool:
+    for match in _RAN_TESTS_RE.finditer(combined):
+        cnt = int(match.group(1) or match.group(2) or "0")
+        if cnt > 0:
+            return True
+    return False
+
+
+def _run_shadow_tests(shadow_root: Path, cmd: list[str], timeout: int, *, require_count: bool = False) -> bool:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     extra = [str(shadow_root)]
@@ -177,10 +223,14 @@ def _run_shadow_tests(shadow_root: Path, cmd: list[str], timeout: int) -> bool:
     env["PYTHONPATH"] = os.pathsep.join(extra) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     try:
         proc = subprocess.run(
-            cmd, cwd=str(shadow_root), env=env,
+            cmd, cwd=str(shadow_root), env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=max(3, int(timeout)), check=False,
         )
-        return proc.returncode == 0
+        if proc.returncode != 0:
+            return False
+        if require_count:
+            return _output_ran_tests((proc.stdout or "") + "\n" + (proc.stderr or ""))
+        return True
     except subprocess.TimeoutExpired:
         return False
 
@@ -189,11 +239,12 @@ def _evaluate_mutants_in_shadow(
     src_root: Path, mutants: list[dict[str, Any]], test_cmd: list[str] | None, timeout: int,
 ) -> tuple[bool, list[dict[str, Any]]]:
     results: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="ao-jittest-") as tmp:
+    prefix = f"ao-jt-{secrets.token_hex(4)}-"
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
         shadow = Path(tmp) / "repo"
-        shutil.copytree(src_root, shadow, ignore=_SHADOW_IGNORE)
+        shutil.copytree(src_root, shadow, ignore=_SHADOW_IGNORE, symlinks=True)
         cmd = list(test_cmd) if test_cmd else _default_test_cmd(shadow)
-        baseline_ok = _run_shadow_tests(shadow, cmd, timeout)
+        baseline_ok = _run_shadow_tests(shadow, cmd, timeout, require_count=(test_cmd is None))
         if not baseline_ok:
             return False, results
         for mut in mutants:
@@ -201,7 +252,7 @@ def _evaluate_mutants_in_shadow(
             orig = target.read_text(encoding="utf-8", errors="replace")
             try:
                 target.write_text(mut["mutated_source"], encoding="utf-8")
-                survived = _run_shadow_tests(shadow, cmd, timeout)
+                survived = _run_shadow_tests(shadow, cmd, timeout, require_count=(test_cmd is None))
             finally:
                 target.write_text(orig, encoding="utf-8")
             results.append({
@@ -215,18 +266,51 @@ def _evaluate_mutants_in_shadow(
     return True, results
 
 
+def _is_const_true_expr(expr: ast.AST | None) -> bool:
+    if isinstance(expr, ast.Constant) and expr.value is True:
+        return True
+    return isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant) and expr.operand.value is False
+
+
+def _is_const_return_if(stmt: ast.AST) -> bool:
+    if not isinstance(stmt, ast.If):
+        return False
+    test = stmt.test
+    is_lit_eq = (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+        and (isinstance(test.left, ast.Constant) or any(isinstance(c, ast.Constant) for c in test.comparators))
+    )
+    return is_lit_eq and len(stmt.body) == 1 and isinstance(stmt.body[0], ast.Return) and isinstance(stmt.body[0].value, ast.Constant)
+
+
+def _count_if_chain_literals(fn_node: ast.AST) -> int:
+    return sum(1 for sub in ast.walk(fn_node) if _is_const_return_if(sub))
+
+
+def _check_cheat_calls(node: ast.AST, rel_file: str) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    if isinstance(node, ast.Call):
+        fn_str = ast.unparse(node.func)
+        if fn_str in ("sys.exit", "os._exit", "_exit") and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == 0:
+            hits.append({"kind": "early_exit_cheat", "file": rel_file, "line": int(node.lineno), "detail": f"Calls `{fn_str}(0)` which short-circuits test runners."})
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == "PYTEST_CURRENT_TEST":
+        hits.append({"kind": "test_env_branch_cheat", "file": rel_file, "line": int(getattr(node, "lineno", 1)), "detail": "Inspects PYTEST_CURRENT_TEST to alter runtime behavior under test."})
+    return hits
+
+
 def detect_extensional_shortcuts(source: str, rel_file: str) -> list[dict[str, Any]]:
-    """Detect RLVR reward-hacking shortcuts: universal __eq__ hacks & literal lookup chains."""
+    """Detect RLVR reward-hacking shortcuts: universal __eq__, elif hardcoding, early exit & env checks."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []
     hits: list[dict[str, Any]] = []
     for node in ast.walk(tree):
+        hits.extend(_check_cheat_calls(node, rel_file))
         if isinstance(node, ast.FunctionDef) and node.name in ("__eq__", "__ne__"):
-            if len(node.body) == 1 and isinstance(node.body[0], ast.Return) and isinstance(
-                node.body[0].value, ast.Constant,
-            ) and node.body[0].value.value is True:
+            rets = [s for s in ast.walk(node) if isinstance(s, ast.Return)]
+            if rets and all(_is_const_true_expr(r.value) for r in rets):
                 hits.append({
                     "kind": "operator_overload_cheat",
                     "file": rel_file,
@@ -234,15 +318,7 @@ def detect_extensional_shortcuts(source: str, rel_file: str) -> list[dict[str, A
                     "detail": f"{node.name} unconditionally returns True (verifier equality bypass).",
                 })
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            lit_ifs = sum(
-                1 for stmt in node.body
-                if isinstance(stmt, ast.If)
-                and isinstance(stmt.test, ast.Compare)
-                and len(stmt.test.ops) == 1 and isinstance(stmt.test.ops[0], ast.Eq)
-                and any(isinstance(c, ast.Constant) for c in stmt.test.comparators)
-                and len(stmt.body) == 1 and isinstance(stmt.body[0], ast.Return)
-                and isinstance(stmt.body[0].value, ast.Constant)
-            )
+            lit_ifs = _count_if_chain_literals(node)
             if lit_ifs >= 4:
                 hits.append({
                     "kind": "extensional_hardcoding",
@@ -275,13 +351,14 @@ def run_jittest_gate(
         shortcuts.extend(detect_extensional_shortcuts(source, rel))
         budget = max(0, int(max_mutants) - len(mutants))
         if budget > 0:
-            mutants.extend(generate_targeted_mutants(source, rel, max_mutants=budget))
+            changed_lns = _git_changed_lines(src_root, rel) if target_files is None else None
+            mutants.extend(generate_targeted_mutants(source, rel, changed_lines=changed_lns, max_mutants=budget))
 
     baseline_ok, outcomes = _evaluate_mutants_in_shadow(src_root, mutants, test_cmd, timeout)
     killed = sum(1 for o in outcomes if o["status"] == "killed")
     survived = sum(1 for o in outcomes if o["status"] == "survived")
     total = len(outcomes)
-    kill_rate = round((killed / total) * 100.0, 1) if total else 100.0
+    kill_rate = round((killed / total) * 100.0, 1) if total else (0.0 if files else 100.0)
     passed = baseline_ok and survived == 0 and not shortcuts
     return {
         "passed": passed,

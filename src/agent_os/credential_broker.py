@@ -3,18 +3,22 @@
 
 Runs strictly outside the sandboxed child process on `127.0.0.1:<ephemeral_port>`:
   - Requires a per-session 256-bit bearer token (`X-Airlock-Token`) checked via `hmac.compare_digest`.
-  - Substitutes opaque placeholders (`__AIRLOCK_SECRET_*__`) with real secret material
-    ONLY when the outbound destination host is explicitly allowlisted for that binding.
-  - Rejects unauthorized hosts with HTTP 403 (`Blocked credential exfiltration`).
-  - Scrubs any echoed real secret values from upstream responses before returning them.
+  - Enforces HTTPS-only (unless explicitly opted in), blocks userinfo `@` host spoofing,
+    blocks 3xx redirects, strips caller-supplied `Host`/hop-by-hop headers, blocks SSRF to
+    loopback/link-local/private/reserved IPv4 & IPv6 targets, and requires destination host
+    allowlisting on EVERY `/proxy` call.
+  - Substitutes opaque placeholders (`__AIRLOCK_SECRET_*__`) strictly for allowlisted hosts
+    and scrubs echoed real secret values from upstream responses.
 """
 
 from __future__ import annotations
 
 import hmac
 import http.server
+import ipaddress
 import json
 import secrets
+import socket
 import ssl
 import threading
 import urllib.parse
@@ -27,10 +31,37 @@ from agent_os.airlock_sandbox import SecretBinding
 TransportFn = Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, str], bytes]]
 MAX_BROKER_BODY = 4 * 1024 * 1024
 REDACTION_MARKER = "[REDACTED:AIRLOCK_SECRET]"
+_STRIPPED_HEADERS = frozenset({
+    "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length",
+})
 
 
 class BrokerPolicyError(PermissionError):
-    """Raised when an outbound request violates URL scheme or host-allowlist policy."""
+    """Raised when an outbound request violates URL scheme, SSRF, redirect, or host-allowlist policy."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so secrets cannot be bounced to an unallowlisted host."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Reject any HTTP 3xx redirect attempt."""
+        raise BrokerPolicyError("Blocked outbound HTTP redirect inside credential broker")
+
+
+def _assert_public_host(host: str, port: int) -> None:
+    """Resolve `host` and reject loopback, link-local, private, multicast, or reserved IPs."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise BrokerPolicyError(f"DNS resolution failed for host '{host}': {exc}") from exc
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if getattr(ip_obj, "ipv4_mapped", None) is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if not ip_obj.is_global:
+            raise BrokerPolicyError(f"Blocked SSRF to non-public address '{ip_obj}' for host '{host}'")
 
 
 def _default_http_transport(
@@ -39,13 +70,19 @@ def _default_http_transport(
     headers: dict[str, str],
     body: bytes,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Perform an outbound HTTPS/HTTP request via an opener restricted strictly to HTTP(S)."""
+    """Perform an outbound HTTPS/HTTP request blocking SSRF and 3xx redirects."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise BrokerPolicyError("Unsupported outbound URL scheme")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise BrokerPolicyError("URL userinfo is forbidden in credential broker")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    _assert_public_host(parsed.hostname.lower(), port)
+
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.HTTPHandler())
     opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener.add_handler(_NoRedirectHandler())
     req = urllib.request.Request(url, data=body or None, headers=headers, method=method.upper())
     with opener.open(req, timeout=15.0) as resp:
         raw = resp.read(MAX_BROKER_BODY + 1)[:MAX_BROKER_BODY]
@@ -81,21 +118,46 @@ def _scrub_secrets(text: str, bindings: Mapping[str, SecretBinding]) -> tuple[st
     return out, hits
 
 
+def _validate_target_url(
+    raw_url: str, bindings: Mapping[str, SecretBinding], *, allow_http: bool = False,
+) -> tuple[urllib.parse.ParseResult, str]:
+    parsed = urllib.parse.urlparse(raw_url)
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if parsed.scheme not in allowed_schemes or not parsed.hostname:
+        raise BrokerPolicyError(f"Disallowed or invalid outbound URL scheme '{parsed.scheme}'")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise BrokerPolicyError("URL userinfo '@' is forbidden in credential broker")
+    if any(ph in parsed.netloc for ph in bindings):
+        raise BrokerPolicyError("Secret placeholders are forbidden inside URL host/netloc")
+    host = parsed.hostname.lower()
+    all_hosts = {h for b in bindings.values() for h in b.allowed_hosts}
+    if host not in all_hosts:
+        raise BrokerPolicyError(f"Destination host '{host}' is not allowlisted by any active broker binding")
+    return parsed, host
+
+
 def _prepare_outbound_request(
     payload: dict[str, Any],
     bindings: Mapping[str, SecretBinding],
+    *,
+    allow_http: bool = False,
 ) -> tuple[str, str, dict[str, str], bytes]:
-    """Validate URL scheme and substitute placeholders strictly for allowlisted hosts."""
+    """Validate URL, enforce global host allowlist, strip Host headers, and swap placeholders."""
     method = str(payload.get("method") or "GET").upper()
     raw_url = str(payload.get("url") or "").strip()
-    parsed = urllib.parse.urlparse(raw_url)
-    if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        raise BrokerPolicyError("Invalid or unsupported outbound URL scheme")
-    host = parsed.hostname.lower()
+    parsed, host = _validate_target_url(raw_url, bindings, allow_http=allow_http)
 
-    url = _substitute_placeholders(raw_url, host, bindings)
+    safe_path = _substitute_placeholders(parsed.path, host, bindings)
+    safe_query = _substitute_placeholders(parsed.query, host, bindings)
+    url = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, safe_path, parsed.params, safe_query, ""))
+
     raw_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
-    headers = {str(k): _substitute_placeholders(str(v), host, bindings) for k, v in raw_headers.items()}
+    headers: dict[str, str] = {}
+    for k, v in raw_headers.items():
+        hk = str(k).strip()
+        if hk.lower() in _STRIPPED_HEADERS:
+            continue
+        headers[hk] = _substitute_placeholders(str(v), host, bindings)
     body_text = _substitute_placeholders(str(payload.get("body") or ""), host, bindings)
     return method, url, headers, body_text.encode("utf-8")
 
@@ -104,6 +166,7 @@ class _BrokerRequestHandler(http.server.BaseHTTPRequestHandler):
     """Top-level HTTP handler bound to a `CredentialBroker` instance on `server.broker`."""
 
     def log_message(self, _fmt: str, *_args: object) -> None:
+        """Suppress default stderr HTTP request logging."""
         return
 
     def _write_json(self, code: int, obj: dict[str, Any]) -> None:
@@ -123,6 +186,7 @@ class _BrokerRequestHandler(http.server.BaseHTTPRequestHandler):
         return payload if isinstance(payload, dict) else None
 
     def do_POST(self) -> None:
+        """Authenticate and proxy one `/proxy` JSON request."""
         broker: CredentialBroker = self.server.broker  # type: ignore[attr-defined]
         if self.path != "/proxy":
             self._write_json(404, {"error": "not found"})
@@ -161,8 +225,10 @@ class CredentialBroker:
         bindings: Mapping[str, SecretBinding],
         *,
         transport: TransportFn | None = None,
+        allow_http: bool = False,
     ) -> None:
         self.bindings = dict(bindings)
+        self.allow_http = allow_http
         self.token = secrets.token_hex(32)
         self._transport = transport or _default_http_transport
         self.stats: dict[str, int] = {"allowed": 0, "blocked": 0, "redacted": 0}
@@ -171,13 +237,14 @@ class CredentialBroker:
 
     @property
     def port(self) -> int:
+        """Return the ephemeral localhost TCP port bound by the running broker."""
         if self._server is None:
             raise RuntimeError("CredentialBroker is not running")
         return int(self._server.server_address[1])
 
     def handle_proxy_payload(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Process one authenticated `/proxy` request payload and return `(http_status, json_body)`."""
-        method, url, headers, body = _prepare_outbound_request(payload, self.bindings)
+        method, url, headers, body = _prepare_outbound_request(payload, self.bindings, allow_http=self.allow_http)
         status, resp_headers, raw_body = self._transport(method, url, headers, body)
         clean_body, body_hits = _scrub_secrets(raw_body.decode("utf-8", errors="replace"), self.bindings)
         clean_hdrs: dict[str, str] = {}

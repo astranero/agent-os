@@ -99,15 +99,16 @@ def _resolve_venv_python() -> str | None:
         return None
     if not first_line.startswith("#!"):
         return None
-    interp = first_line[2:].strip().split()[0]
-    if "python" in Path(interp).name.lower() and os.path.isfile(interp) and os.access(interp, os.X_OK):
+    parts = first_line[2:].strip().split()
+    interp = parts[0] if parts else ""
+    if interp and "python" in Path(interp).name.lower() and os.path.isfile(interp) and os.access(interp, os.X_OK):
         return interp
     return None
 
 
 def _try_exec_venv_hook(argv: list[str]) -> None:
-    """Replace current process with `venv-python -m agent_os.hook_runtime` (zero subprocess overhead)."""
-    if os.environ.get("_AGENT_OS_HOOK_REEXEC") == "1":
+    """Replace current process with `venv-python -m agent_os.hook_runtime` (POSIX only)."""
+    if os.name == "nt" or os.environ.get("_AGENT_OS_HOOK_REEXEC") == "1":
         return
     interp = _resolve_venv_python()
     if not interp or os.path.realpath(interp) == os.path.realpath(sys.executable):
@@ -398,13 +399,21 @@ def _fallback_deny_reason(command: str, depth: int = 0) -> str | None:
     """Return a denial reason for destructive or forbidden shell commands, else None."""
     if not command:
         return None
-    static_hit = _check_static_hazards(command)
-    if static_hit:
-        return static_hit
-    for part in re.split(r"&&|\|\||;|\||\n", command):
-        reason = _deny_segment(part.strip(), depth)
-        if reason:
-            return reason
+    if hit := _check_static_hazards(command):
+        return hit
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";|&\n")
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        toks = command.split()
+    segs, cur = [], []
+    for tok in toks:
+        if tok in ("&&", "||", ";", "|", "&", "\n"):
+            if cur: segs.append(" ".join(cur)); cur = []
+        else: cur.append(tok)
+    for seg in (*segs, *([" ".join(cur)] if cur else [])):
+        if reason := _deny_segment(seg, depth): return reason
     return _check_subshells(command, depth)
 
 

@@ -3,14 +3,13 @@
 
 Enforces irrevocable OS-level containment outside the agent's address space:
   - macOS: native `/usr/bin/sandbox-exec` (Seatbelt SBPL) blocking reads of host
-    credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, Keychains, etc.),
-    denying writes outside the workspace and session scratch dir, and optional
-    network lockdown.
+    credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gh`,
+    Keychains + SecurityServer/secd/pasteboard Mach IPC), denying writes outside
+    the workspace and session scratch dir, and optional network lockdown.
   - Linux: prefers `nono` (explicitly denying per-user systemd/D-Bus Unix sockets
-    per CVE-2026-47128) with `bwrap` (bubblewrap) fallback.
+    per CVE-2026-47128) with hardened `bwrap` (bubblewrap) fallback.
   - Environment sanitization: strips `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASSWORD*`
-    variables from child memory and replaces allowlisted credentials with opaque
-    session placeholders bound to `credential_broker`.
+    variables from child memory and preserves opaque broker placeholders.
 """
 
 from __future__ import annotations
@@ -30,19 +29,28 @@ SENSITIVE_ENV_RE = re.compile(
     r"(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|API_KEY)",
     re.IGNORECASE,
 )
+_PLACEHOLDER_RE = re.compile(r"^__AIRLOCK_SECRET_[A-Za-z0-9_]+_[0-9a-f]{12}__$")
 SAFE_ENV_EXACT = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TMPDIR",
     "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "VIRTUAL_ENV", "PWD",
+    "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP",
+    "AGENT_OS_AIRLOCK_SESSION", "AGENT_OS_IFC_DB", "AGENT_OS_IFC",
+    "AGENT_OS_AIRLOCK_BROKER_URL", "AGENT_OS_AIRLOCK_BROKER_TOKEN",
 })
 DEFAULT_DENY_HOME_RELS: tuple[str, ...] = (
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".npmrc", ".pypirc",
-    ".netrc", "Library/Keychains",
+    ".netrc", ".git-credentials", ".config/gh", ".config/gcloud",
+    ".azure", ".terraform.d", "Library/Keychains",
 )
-DEFAULT_DENY_ABS_PATHS: tuple[str, ...] = ("/etc/shadow", "/etc/master.passwd")
-LINUX_DENY_UNIX_SOCKETS: tuple[str, ...] = (
-    "/run/user/*/bus",
-    "/run/dbus/system_bus_socket",
-    "/var/run/docker.sock",
+DEFAULT_DENY_ABS_PATHS: tuple[str, ...] = (
+    "/etc/shadow", "/etc/master.passwd", "/Library/Keychains",
+)
+MACOS_DENY_MACH_SERVICES: tuple[str, ...] = (
+    "com.apple.SecurityServer",
+    "com.apple.securityd",
+    "com.apple.securityd.xpc",
+    "com.apple.secd",
+    "com.apple.pasteboard.1",
 )
 
 
@@ -92,7 +100,11 @@ def resolve_backend(requested: str = "auto") -> str | None:
 
 
 def _is_safe_env_key(key: str) -> bool:
-    return key in SAFE_ENV_EXACT or key.startswith(("LC_", "AGENT_OS_", "XDG_"))
+    if key in SAFE_ENV_EXACT:
+        return True
+    if key.startswith(("LC_", "XDG_")) and not SENSITIVE_ENV_RE.search(key):
+        return True
+    return False
 
 
 def sanitize_environment(
@@ -106,15 +118,44 @@ def sanitize_environment(
     bindings: dict[str, SecretBinding] = {}
     for key, val in env.items():
         if key in allow and val:
+            if _PLACEHOLDER_RE.match(val):
+                clean[key] = val
+                continue
             ph = f"__AIRLOCK_SECRET_{key}_{secrets.token_hex(6)}__"
             hosts = tuple(h.strip().lower() for h in allow[key] if h.strip())
             clean[key] = ph
             bindings[ph] = SecretBinding(env_name=key, placeholder=ph, real_value=val, allowed_hosts=hosts)
             continue
+        if _PLACEHOLDER_RE.match(val):
+            clean[key] = val
+            continue
         if not _is_safe_env_key(key) and SENSITIVE_ENV_RE.search(key):
             continue
         clean[key] = val
     return clean, bindings
+
+
+def _user_home_dirs() -> list[Path]:
+    homes: list[Path] = [Path.home()]
+    if os.name == "posix":
+        try:
+            import pwd
+            pw_dir = Path(pwd.getpwuid(os.getuid()).pw_dir)
+            if pw_dir not in homes:
+                homes.append(pw_dir)
+        except (ImportError, KeyError, OSError):
+            pass
+    return homes
+
+
+def _linux_deny_unix_sockets() -> tuple[str, ...]:
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    return (
+        f"/run/user/{uid}/bus",
+        f"/run/user/{uid}/systemd/private",
+        "/run/dbus/system_bus_socket",
+        "/var/run/docker.sock",
+    )
 
 
 def _sbpl_quote(path: Path | str) -> str:
@@ -131,6 +172,15 @@ def _path_variants(paths: Sequence[Path | str]) -> list[str]:
     return out
 
 
+def _all_deny_paths(extra_deny_reads: Sequence[Path | str] = ()) -> list[str]:
+    raw: list[Path | str] = []
+    for home in _user_home_dirs():
+        raw.extend(home / rel for rel in DEFAULT_DENY_HOME_RELS)
+    raw.extend(DEFAULT_DENY_ABS_PATHS)
+    raw.extend(extra_deny_reads)
+    return _path_variants(raw)
+
+
 def render_seatbelt_profile(
     workspace: Path,
     tmp_dir: Path,
@@ -140,19 +190,16 @@ def render_seatbelt_profile(
     broker_port: int | None = None,
 ) -> str:
     """Generate a strict macOS Seatbelt SBPL capability profile."""
-    home = Path.home()
-    deny_paths: list[Path | str] = [
-        *(home / rel for rel in DEFAULT_DENY_HOME_RELS),
-        *DEFAULT_DENY_ABS_PATHS,
-        *extra_deny_reads,
-    ]
     lines = [
         "(version 1)",
         "(allow default)",
         ";; Deny host credential and secret-store reads",
     ]
-    for pstr in _path_variants(deny_paths):
+    for pstr in _all_deny_paths(extra_deny_reads):
         lines.append(f'(deny file-read* (subpath "{_sbpl_quote(pstr)}"))')
+    lines.append(";; Deny Keychain & clipboard Mach IPC services")
+    for svc in MACOS_DENY_MACH_SERVICES:
+        lines.append(f'(deny mach-lookup (global-name "{svc}"))')
 
     lines.append(";; Deny all filesystem writes outside workspace, session tmp, and standard devices")
     lines.append("(deny file-write*)")
@@ -162,34 +209,50 @@ def render_seatbelt_profile(
         lines.append(f'(allow file-write* (literal "{dev}"))')
 
     if no_network:
-        lines.append(";; Block outbound network egress")
+        lines.append(";; Block outbound & inbound network sockets")
         lines.append("(deny network-outbound)")
+        lines.append("(deny network-inbound)")
+        lines.append("(deny network-bind)")
         if broker_port is not None:
             lines.append(f'(allow network-outbound (remote ip "localhost:{int(broker_port)}"))')
     return "\n".join(lines) + "\n"
 
 
 def _build_nono_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
-    home = Path.home()
     cmd = ["nono", "run", "--allow-write", str(opts.workspace.resolve()), "--allow-write", str(opts.tmp_dir.resolve())]
-    for rel in DEFAULT_DENY_HOME_RELS:
-        cmd.extend(["--deny-read", str(home / rel)])
-    for sock in LINUX_DENY_UNIX_SOCKETS:
+    for pstr in _all_deny_paths(opts.extra_deny_reads):
+        cmd.extend(["--deny-read", pstr])
+    for sock in _linux_deny_unix_sockets():
         cmd.extend(["--deny-unix-socket", sock])
     if opts.no_network:
         cmd.append("--no-network")
     return [*cmd, "--", *command]
 
 
+def _append_bwrap_mask(cmd: list[str], pstr: str) -> None:
+    target = Path(pstr)
+    if not target.exists():
+        return
+    if target.is_dir():
+        cmd.extend(["--tmpfs", pstr])
+    else:
+        cmd.extend(["--ro-bind", "/dev/null", pstr])
+
+
 def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
-    home = Path.home()
     ws = str(opts.workspace.resolve())
     td = str(opts.tmp_dir.resolve())
-    cmd = ["bwrap", "--ro-bind", "/", "/", "--bind", ws, ws, "--bind", td, td, "--dev", "/dev", "--proc", "/proc"]
-    for rel in (".ssh", ".aws", ".gnupg", ".kube"):
-        target = home / rel
-        if target.exists():
-            cmd.extend(["--tmpfs", str(target)])
+    cmd = [
+        "bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp",
+        "--bind", ws, ws, "--bind", td, td, "--dev", "/dev", "--proc", "/proc",
+    ]
+    for mask_dir in ("/run/dbus", "/run/user"):
+        if Path(mask_dir).exists():
+            cmd.extend(["--tmpfs", mask_dir])
+    for sock in _linux_deny_unix_sockets():
+        _append_bwrap_mask(cmd, sock)
+    for pstr in _all_deny_paths(opts.extra_deny_reads):
+        _append_bwrap_mask(cmd, pstr)
     if opts.no_network:
         cmd.append("--unshare-net")
     return [*cmd, "--", *command]
@@ -202,20 +265,41 @@ def build_sandbox_command(
     tmp_dir: Path,
     backend: str = "auto",
     profile_path: Path | None = None,
-    no_network: bool = False,
+    **extra: object,
 ) -> list[str]:
     """Construct list-form argv wrapping `command` inside the selected OS kernel sandbox."""
-    opts = SandboxOptions(workspace=workspace, tmp_dir=tmp_dir, backend=backend, no_network=no_network)
-    if backend == "seatbelt":
+    resolved = resolve_backend(backend) if backend == "auto" else backend
+    no_network = bool(extra.get("no_network", False))
+    deny_tuple = tuple(Path(p) for p in (extra.get("extra_deny_reads") or ()))  # type: ignore[arg-type]
+    opts = SandboxOptions(
+        workspace=workspace, tmp_dir=tmp_dir, backend=resolved or backend,
+        no_network=no_network, extra_deny_reads=deny_tuple,
+    )
+    if resolved == "seatbelt":
         exe = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
         if profile_path is None:
             raise ValueError("seatbelt backend requires a written profile_path")
         return [exe, "-f", str(profile_path), *command]
-    if backend == "nono":
+    if resolved == "nono":
         return _build_nono_cmd(command, opts)
-    if backend == "bwrap":
+    if resolved == "bwrap":
         return _build_bwrap_cmd(command, opts)
     raise AirlockUnavailableError(f"Unsupported or unavailable sandbox backend: {backend}")
+
+
+def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[str, object]) -> Path:
+    broker_port = options.get("broker_port")
+    extra_deny = tuple(options.get("extra_deny_reads") or ())  # type: ignore[arg-type]
+    sbpl = render_seatbelt_profile(
+        workspace, tmp_dir,
+        extra_deny_reads=extra_deny,
+        no_network=bool(options.get("no_network", False)),
+        broker_port=int(broker_port) if broker_port is not None else None,
+    )
+    fd, raw_path = tempfile.mkstemp(prefix="airlock-", suffix=".sb", dir=tempfile.gettempdir())
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(sbpl)
+    return Path(raw_path)
 
 
 def run_in_sandbox(
@@ -229,11 +313,14 @@ def run_in_sandbox(
     """Execute `command` inside a kernel sandbox with sanitized environment and fail-closed defaults."""
     req_backend = str(options.get("backend") or "auto")
     no_network = bool(options.get("no_network", False))
-    broker_port = options.get("broker_port")
     extra_deny = tuple(options.get("extra_deny_reads") or ())  # type: ignore[arg-type]
     allow_unsafe = bool(options.get("allow_unsafe_fallback", False))
     secret_allowlist = options.get("secret_allowlist")  # type: ignore[arg-type]
+    pre_sanitized = bool(options.get("pre_sanitized", False))
     timeout = float(options.get("timeout") or 120.0)
+
+    raw_env = env if env is not None else os.environ
+    clean_env = dict(raw_env) if pre_sanitized else sanitize_environment(raw_env, secret_allowlist=secret_allowlist)[0]
 
     backend = resolve_backend(req_backend)
     if backend is None:
@@ -241,29 +328,17 @@ def run_in_sandbox(
             raise AirlockUnavailableError(
                 f"No kernel sandbox backend available for requested='{req_backend}'. Refusing unsandboxed execution."
             )
-        clean_env, _ = sanitize_environment(env if env is not None else os.environ, secret_allowlist=secret_allowlist)
         return subprocess.run(list(command), cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    clean_env, _ = sanitize_environment(env if env is not None else os.environ, secret_allowlist=secret_allowlist)
     clean_env["TMPDIR"] = str(tmp_dir.resolve())
-
     profile_file: Path | None = None
     try:
         if backend == "seatbelt":
-            sbpl = render_seatbelt_profile(
-                workspace, tmp_dir,
-                extra_deny_reads=extra_deny,
-                no_network=no_network,
-                broker_port=int(broker_port) if broker_port is not None else None,
-            )
-            fd, raw_path = tempfile.mkstemp(prefix="airlock-", suffix=".sb", dir="/tmp")
-            os.close(fd)
-            profile_file = Path(raw_path)
-            profile_file.write_text(sbpl, encoding="utf-8")
+            profile_file = _write_seatbelt_tempfile(workspace, tmp_dir, options)
         argv = build_sandbox_command(
             command, workspace=workspace, tmp_dir=tmp_dir, backend=backend,
-            profile_path=profile_file, no_network=no_network,
+            profile_path=profile_file, no_network=no_network, extra_deny_reads=extra_deny,
         )
         return subprocess.run(argv, cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
     finally:

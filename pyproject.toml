@@ -7,6 +7,7 @@ name = "agent-os"
 version = "0.4.0"
 description = "Controlled AI engineering operating system with canonical .ai/ governance, multi-provider compilation, and deterministic verification."
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML==6.0.3",

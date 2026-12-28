@@ -325,7 +325,8 @@ def _session_state_path(payload: dict[str, Any], repo_root: Path) -> Path:
         or repo_root.as_posix()
     )
     digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
-    return Path("/tmp/agent-os-hooks") / f"session-{digest}.json"
+    import tempfile
+    return Path(tempfile.gettempdir()) / "agent-os-hooks" / f"session-{digest}.json"
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -535,7 +536,11 @@ def _format_pre_invocation(fmt: str, message: str | None) -> tuple[int, dict[str
 def run_hook(event: str, fmt: str, payload: dict[str, Any], repo_root: Path) -> tuple[int, dict[str, Any] | None, str]:
     """Execute one lifecycle event and return `(exit_code, stdout_json, stderr_text)`."""
     if event == "pre-tool":
-        return _format_pre_tool_decision(fmt, evaluate_pre_tool(payload, repo_root))
+        try:
+            decision = evaluate_pre_tool(payload, repo_root)
+        except Exception as exc:
+            decision = f"Blocked (fail-closed PreToolUse error): {exc}"
+        return _format_pre_tool_decision(fmt, decision)
     if event == "post-tool":
         alerts = handle_post_tool(payload, repo_root)
         out = {"systemMessage": "Agent OS hazard alert: " + "; ".join(alerts)} if (fmt in ("claude", "gemini") and alerts) else {}

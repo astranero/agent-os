@@ -14,12 +14,27 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
+import shutil
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 from agent_os import airlock_sandbox, credential_broker, ifc_store
+
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _airlock_tmp_root() -> Path:
+    return Path(tempfile.gettempdir()) / "agent-os-airlock-tmp"
+
+
+def _validate_session_id(raw: str) -> str | None:
+    if not raw or ".." in raw or "/" in raw or "\\" in raw or not _SAFE_SESSION_RE.match(raw):
+        return None
+    return raw
 
 
 def _parse_secret_specs(specs: Sequence[str]) -> dict[str, tuple[str, ...]]:
@@ -37,7 +52,7 @@ def _parse_secret_specs(specs: Sequence[str]) -> dict[str, tuple[str, ...]]:
 
 def _cmd_profile(args: argparse.Namespace) -> int:
     ws = Path(args.workspace).expanduser().resolve()
-    tmp_dir = Path("/tmp/agent-os-airlock-tmp") / "preview"
+    tmp_dir = _airlock_tmp_root() / "preview"
     print(airlock_sandbox.render_seatbelt_profile(ws, tmp_dir, no_network=args.no_network), end="")
     return 0
 
@@ -85,10 +100,13 @@ def _exec_airlock_child(
             cmd, workspace=ws, tmp_dir=tmp_dir, env=child_env,
             backend=args.backend, no_network=args.no_network,
             broker_port=broker_port, allow_unsafe_fallback=args.unsafe_no_sandbox,
+            pre_sanitized=True,
         )
     except airlock_sandbox.AirlockUnavailableError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     if proc.stdout:
         sys.stdout.write(proc.stdout)
     if proc.stderr:
@@ -105,8 +123,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     ws = Path(args.workspace).expanduser().resolve()
-    session_id = args.session_id or f"airlock-{secrets.token_hex(6)}"
-    tmp_dir = Path("/tmp/agent-os-airlock-tmp") / session_id
+    raw_sid = args.session_id or f"airlock-{secrets.token_hex(6)}"
+    session_id = _validate_session_id(raw_sid)
+    if session_id is None:
+        print(f"ERROR: invalid --session-id '{raw_sid}' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ without '..')", file=sys.stderr)
+        return 2
+    tmp_root = _airlock_tmp_root().resolve()
+    tmp_dir = (tmp_root / session_id).resolve()
+    if not tmp_dir.is_relative_to(tmp_root):
+        print("ERROR: resolved session scratch path escapes airlock tmp root", file=sys.stderr)
+        return 2
     ifc_db = ifc_store.resolve_ifc_db_path(args.ifc_db)
     allowlist = _parse_secret_specs(args.secret_env or ())
     clean_env, bindings = airlock_sandbox.sanitize_environment(os.environ, secret_allowlist=allowlist)

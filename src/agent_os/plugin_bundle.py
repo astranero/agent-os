@@ -129,15 +129,16 @@ def _resolve_venv_python() -> str | None:
         return None
     if not first_line.startswith("#!"):
         return None
-    interp = first_line[2:].strip().split()[0]
-    if "python" in Path(interp).name.lower() and os.path.isfile(interp) and os.access(interp, os.X_OK):
+    parts = first_line[2:].strip().split()
+    interp = parts[0] if parts else ""
+    if interp and "python" in Path(interp).name.lower() and os.path.isfile(interp) and os.access(interp, os.X_OK):
         return interp
     return None
 
 
 def _try_exec_venv_hook(argv: list[str]) -> None:
-    """Replace current process with `venv-python -m agent_os.hook_runtime` (zero subprocess overhead)."""
-    if os.environ.get("_AGENT_OS_HOOK_REEXEC") == "1":
+    """Replace current process with `venv-python -m agent_os.hook_runtime` (POSIX only)."""
+    if os.name == "nt" or os.environ.get("_AGENT_OS_HOOK_REEXEC") == "1":
         return
     interp = _resolve_venv_python()
     if not interp or os.path.realpath(interp) == os.path.realpath(sys.executable):
@@ -428,13 +429,21 @@ def _fallback_deny_reason(command: str, depth: int = 0) -> str | None:
     """Return a denial reason for destructive or forbidden shell commands, else None."""
     if not command:
         return None
-    static_hit = _check_static_hazards(command)
-    if static_hit:
-        return static_hit
-    for part in re.split(r"&&|\\|\\||;|\\||\\n", command):
-        reason = _deny_segment(part.strip(), depth)
-        if reason:
-            return reason
+    if hit := _check_static_hazards(command):
+        return hit
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";|&\\n")
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        toks = command.split()
+    segs, cur = [], []
+    for tok in toks:
+        if tok in ("&&", "||", ";", "|", "&", "\\n"):
+            if cur: segs.append(" ".join(cur)); cur = []
+        else: cur.append(tok)
+    for seg in (*segs, *([" ".join(cur)] if cur else [])):
+        if reason := _deny_segment(seg, depth): return reason
     return _check_subshells(command, depth)
 
 
@@ -541,14 +550,8 @@ def render_global_rules_md(
 def _plugin_manifest_json() -> str:
     """Return the Antigravity `plugins/agent-os/plugin.json` manifest content."""
     payload = {
-        "name": "agent-os",
-        "displayName": "Agent OS",
-        "version": __version__,
-        "description": (
-            "Controlled AI engineering operating system with canonical .ai/ principles, "
-            "role permissions, progressive-disclosure workflow skills, multi-provider "
-            "compilation, and deterministic verification gates."
-        ),
+        "name": "agent-os", "displayName": "Agent OS", "version": __version__,
+        "description": "Controlled AI engineering operating system with canonical .ai/ principles, role permissions, progressive-disclosure workflow skills, multi-provider compilation, and deterministic verification gates.",
         "logo": "assets/logo.svg",
         "author": {"name": "astranero", "url": "https://github.com/astranero"},
         "repository": {"type": "git", "url": "https://github.com/astranero/agent-os"},
@@ -564,28 +567,18 @@ def _plugin_manifest_json() -> str:
 def build_hooks_json(script_path: str, tool_matcher: str) -> str:
     """Render strict Antigravity camelCase protojson `hooks.json` for `script_path`."""
     def handler(event_arg: str, timeout: int) -> dict[str, object]:
-        return {
-            "type": "command",
-            "command": f"PYTHONDONTWRITEBYTECODE=1 python3 {script_path} {event_arg} --format antigravity",
-            "timeout": timeout,
-        }
-
+        return {"type": "command", "command": f"PYTHONDONTWRITEBYTECODE=1 python3 {script_path} {event_arg} --format antigravity", "timeout": timeout}
     payload = {
         "agent-os-guardrails": {
             "PreToolUse": [{"matcher": tool_matcher, "hooks": [handler("pre-tool", 10)]}],
             "PostToolUse": [{"matcher": tool_matcher, "hooks": [handler("post-tool", 15)]}],
-            "PreInvocation": [handler("pre-invocation", 5)],
-            "Stop": [handler("stop", 5)],
+            "PreInvocation": [handler("pre-invocation", 5)], "Stop": [handler("stop", 5)],
         }
     }
     return json.dumps(payload, indent=2) + "\n"
 
 
-def render_plugin_files(
-    global_rules_md: str,
-    skill_files: dict[str, str],
-    tool_matcher: str,
-) -> dict[str, str]:
+def render_plugin_files(global_rules_md: str, skill_files: dict[str, str], tool_matcher: str) -> dict[str, str]:
     """Build the complete relative-path mapping for `plugins/agent-os/`."""
     files: dict[str, str] = {
         f"{PLUGIN_PREFIX}/plugin.json": _plugin_manifest_json(),
@@ -594,6 +587,5 @@ def render_plugin_files(
         f"{PLUGIN_PREFIX}/hooks.json": build_hooks_json("hooks/run_hook.py", tool_matcher),
         f"{PLUGIN_PREFIX}/hooks/run_hook.py": RUN_HOOK_SHIM,
     }
-    for skill_name, skill_md in sorted(skill_files.items()):
-        files[f"{PLUGIN_PREFIX}/skills/{skill_name}/SKILL.md"] = skill_md
+    files.update({f"{PLUGIN_PREFIX}/skills/{k}/SKILL.md": v for k, v in sorted(skill_files.items())})
     return files
