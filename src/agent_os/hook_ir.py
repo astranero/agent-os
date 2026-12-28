@@ -65,9 +65,17 @@ def render_hook_ir_json(
     return json.dumps(build_hook_ir(roles, never_grantables), indent=2, sort_keys=True) + "\n"
 
 
+def _is_str_list(value: Any) -> bool:
+    """Return True if `value` is a list containing only strings."""
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def _validate_envelope(data: Any) -> str | None:
-    """Validate Hook IR top-level schema version and canonical SHA-256 digest."""
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+    """Validate Hook IR top-level schema version, never_grantable list, and canonical SHA-256 digest."""
+    if not isinstance(data, dict):
+        return "schema_version mismatch"
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != SCHEMA_VERSION:
         return "schema_version mismatch"
     expected_digest = data.get("digest")
     if not isinstance(expected_digest, str) or len(expected_digest) != 64:
@@ -75,6 +83,8 @@ def _validate_envelope(data: Any) -> str | None:
     body = {k: v for k, v in data.items() if k != "digest"}
     if _canonical_digest(body) != expected_digest:
         return "digest mismatch"
+    if not _is_str_list(data.get("never_grantable")):
+        return "invalid never_grantable list"
     return None if isinstance(data.get("roles"), dict) else "missing roles map"
 
 
@@ -85,10 +95,9 @@ def _parse_role_spec(role_name: str, spec: Any) -> dict[str, set[str]]:
     can, cannot = spec.get("can"), spec.get("cannot")
     if not isinstance(can, list) or not isinstance(cannot, list):
         raise ValueError(f"invalid capabilities for '{role_name}'")
-    return {
-        "can": {str(item) for item in can},
-        "cannot": {str(item) for item in cannot},
-    }
+    if not all(isinstance(item, str) for item in can) or not all(isinstance(item, str) for item in cannot):
+        raise ValueError(f"non-string capability for '{role_name}'")
+    return {"can": set(can), "cannot": set(cannot)}
 
 
 def _parse_verified_roles(data: Any) -> HookIrResult:
@@ -104,13 +113,17 @@ def _parse_verified_roles(data: Any) -> HookIrResult:
 
 
 def load_hook_ir(repo_root: Path) -> HookIrResult:
-    """Load and verify `.agents/hook-policy.json` if present (fail-closed on corruption)."""
+    """Load and verify `.agents/hook-policy.json` if present (fail-closed on corruption or broken symlink)."""
     ir_path = repo_root / HOOK_IR_REL
-    if not ir_path.is_file():
+    if not ir_path.exists() and not ir_path.is_symlink():
         return HookIrResult()
+    if not ir_path.is_file():
+        return HookIrResult(
+            error=f"Blocked write: {HOOK_IR_REL} is not a regular file (broken symlink or directory). Run `agent-os compile`."
+        )
     try:
         parsed = json.loads(ir_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return HookIrResult(
             error=(
                 f"Blocked write: failed to read compiled {HOOK_IR_REL} ({exc}). "

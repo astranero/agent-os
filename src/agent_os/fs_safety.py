@@ -10,6 +10,7 @@ Blocks catastrophic deletions (`.git` history destruction, recursive wipes of
 from __future__ import annotations
 
 import os
+import posixpath
 from pathlib import Path
 
 SYSTEM_ROOTS = frozenset({
@@ -30,12 +31,17 @@ FIND_NEGATORS = frozenset({"!", "-not"})
 
 
 def _normalize_target(raw: str) -> str:
-    """Normalize a shell path operand while preserving root `/` and dotfiles."""
+    """Normalize a shell path operand while preserving root `/`, variables, and dotfiles."""
     cleaned = raw.strip().strip("'\"")
     if not cleaned:
         return ""
     if cleaned.startswith("/") and cleaned.rstrip("/") == "":
         return "/"
+    if not cleaned.startswith(("$", "~")):
+        normed = posixpath.normpath(cleaned.replace("\\", "/"))
+        if normed == "/":
+            return "/"
+        cleaned = normed
     stripped = cleaned.rstrip("/")
     while stripped.startswith("./") and len(stripped) > 2:
         stripped = stripped[2:]
@@ -120,24 +126,28 @@ def _split_find_paths_and_expr(args: list[str]) -> tuple[list[str], list[str]]:
 
 
 def _find_deletes_files(expr: list[str]) -> bool:
-    """Return True if a `find` expression executes `-delete` or `-exec`/`-execdir rm`."""
+    """Return True if a `find` expression executes `-delete`, `-exec rm`, or shell wrapper calling `rm`."""
     for idx, tok in enumerate(expr):
         if tok == "-delete":
             return True
         if tok in ("-exec", "-execdir") and idx + 1 < len(expr):
-            if os.path.basename(expr[idx + 1]).lower() == "rm":
+            cmd = os.path.basename(expr[idx + 1]).lower()
+            if cmd == "rm":
+                return True
+            if cmd in ("sh", "bash", "zsh", "dash", "ksh") and any("rm" in a for a in expr[idx + 2 : idx + 6]):
                 return True
     return False
 
 
 def _has_positive_include_filter(expr: list[str]) -> bool:
-    """Return True if `find` has at least one non-negated, non-pruned inclusion filter."""
+    """Return True if `find` has at least one restrictive non-negated, non-pruned inclusion filter."""
     for idx, tok in enumerate(expr):
         if tok not in FIND_INCLUDE_FLAGS:
             continue
         prev = expr[idx - 1] if idx > 0 else ""
         next_op = expr[idx + 2] if idx + 2 < len(expr) else ""
-        if prev not in FIND_NEGATORS and next_op != "-prune":
+        val = expr[idx + 1].strip("'\"") if idx + 1 < len(expr) else ""
+        if prev not in FIND_NEGATORS and next_op != "-prune" and val not in ("*", ".*", "**"):
             return True
     return False
 

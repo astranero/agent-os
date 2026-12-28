@@ -1,9 +1,9 @@
 ---
-version: 0.3.0
+version: 0.4.0
 status: accepted
 owner: project-manager
 approved_by: Kozheen Taher Esa (project manager)
-approved_on: 2026-12-26
+approved_on: 2026-12-28
 ---
 
 # Project constitution
@@ -133,3 +133,4 @@ move to `accepted` only when the project manager records `approved_by` and
 | 0.1.0 | 2026-11-20 | Initial constitution | Kozheen Taher Esa |
 | 0.2.0 | 2026-11-20 | Rule 13: reuse first, open source before building, paid last | Kozheen Taher Esa |
 | 0.3.0 | 2026-12-26 | Rules 14–16: provider compilation, Generator ≠ Verifier, 3-strike cap, active runtime hooks | Kozheen Taher Esa |
+| 0.4.0 | 2026-12-28 | Multi-harness portability, compiled JSON Hook IR, kernel airlock IFC, ACH JiTTest & DSSE/SLSA v1.2 receipts | Kozheen Taher Esa |

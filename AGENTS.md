@@ -1,6 +1,6 @@
 <!-- Generated from .ai/ by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->
 
-# AGENTS.md — Agent OS (v0.3.0)
+# AGENTS.md — Agent OS (v0.4.0)
 
 Canonical governance lives in `.ai/`. Never edit compiled provider files by hand;
 update `.ai/` and run `PYTHONDONTWRITEBYTECODE=1 python3 tools/compile_providers.py`.
@@ -30,7 +30,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 
 ## Layout & Roles
 
-- `.ai/` — Canonical principles (`v0.3.0`), roles, policies, templates, and workflows (do NOT delete).
+- `.ai/` — Canonical principles (`v0.4.0`), roles, policies, templates, and workflows (do NOT delete).
 - `.agents/` — Compiled progressive-disclosure skills and Antigravity lifecycle hooks.
 - `tools/` & `tests/` — Validators, compilers, review-packet generators, and `unittest` suite.
 - **Roles (`.github/agents/*.md`):** `project-manager`, `architect`, `backend-developer`, `frontend-developer`, `test-engineer`, `reviewer`, `security-reviewer`.

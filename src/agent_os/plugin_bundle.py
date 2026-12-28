@@ -564,10 +564,11 @@ def _plugin_manifest_json() -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def build_hooks_json(script_path: str, tool_matcher: str) -> str:
+def build_hooks_json(script_path: str, tool_matcher: str, *, command_prefix: str | None = None) -> str:
     """Render strict Antigravity camelCase protojson `hooks.json` for `script_path`."""
+    prefix = command_prefix or f"PYTHONDONTWRITEBYTECODE=1 python3 {script_path}"
     def handler(event_arg: str, timeout: int) -> dict[str, object]:
-        return {"type": "command", "command": f"PYTHONDONTWRITEBYTECODE=1 python3 {script_path} {event_arg} --format antigravity", "timeout": timeout}
+        return {"type": "command", "command": f"{prefix} {event_arg} --format antigravity", "timeout": timeout}
     payload = {
         "agent-os-guardrails": {
             "PreToolUse": [{"matcher": tool_matcher, "hooks": [handler("pre-tool", 10)]}],

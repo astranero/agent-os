@@ -28,7 +28,7 @@ from agent_os.shell_safety_rules import (
     find_live_secret,
 )
 
-LIST_SEPARATORS = frozenset({";", "&&", "||", "\n", "&", "(", ")"})
+LIST_SEPARATORS = frozenset({";", "&&", "||", "\n", "&", "(", ")", "{", "}"})
 PIPE_SEPARATORS = frozenset({"|", "|&"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 REMOTE_FETCHERS = frozenset({"curl", "wget", "fetch"})
@@ -37,8 +37,8 @@ SIMPLE_WRAPPERS = frozenset({"command", "time", "nohup", "builtin", "exec"})
 STDIN_FEEDERS = frozenset({"echo", "printf"})
 
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-PURE_OPERATOR_RE = re.compile(r"^[;&|()\n]+$")
-SPLIT_OPERATOR_RE = re.compile(r"&&|\|\||\|\&|<<-?|<<<|[;&|()\n]")
+PURE_OPERATOR_RE = re.compile(r"^[;&|(){}\n]+$")
+SPLIT_OPERATOR_RE = re.compile(r"&&|\|\||\|\&|<<-?|<<<|[;&|(){}\n]")
 REMOTE_SUBST_RE = re.compile(r"(?:\$\(|`)\s*(?:curl|wget|fetch)\b", re.IGNORECASE)
 
 TIMEOUT_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
@@ -105,8 +105,11 @@ def _parse_heredoc_delim(line: str, pos: int) -> tuple[str, int]:
 
 
 def _try_parse_heredoc(line: str, idx: int) -> tuple[int, int, str, bool] | None:
-    """Parse a `<<`/`<<-` heredoc header at `idx` (excluding `<<<`)."""
+    """Parse a `<<`/`<<-` heredoc header at `idx` (excluding `<<<` and arithmetic `$(())` shifts)."""
     if line[idx : idx + 2] != "<<" or line[idx : idx + 3] == "<<<":
+        return None
+    prefix = line[:idx]
+    if prefix.count("((") > prefix.count("))"):
         return None
     pos = idx + 2
     strip_tabs = pos < len(line) and line[pos] == "-"
@@ -321,6 +324,11 @@ def _unwrap_once(tokens: list[str]) -> list[str] | None:
     base = os.path.basename(head).lower()
     if base in SIMPLE_WRAPPERS:
         return tokens[1:]
+    if base == "env" and len(tokens) >= 3 and tokens[1] in ("-S", "--split-string"):
+        try:
+            return [*shlex.split(tokens[2]), *tokens[3:]]
+        except ValueError:
+            return tokens[2:]
     if base in WRAPPER_VALUE_OPTS:
         return _strip_opt_prefix(tokens[1:], WRAPPER_VALUE_OPTS[base])
     if base in ("timeout", "gtimeout"):
@@ -353,16 +361,24 @@ def _check_pipe_to_shell(stages: list[list[str]]) -> str | None:
     return None
 
 
+def _c_flag_payload(unwrapped: list[str], idx: int, tok: str) -> str | None:
+    """Return attached `-c<cmd>` or following positional command argument."""
+    after_c = tok[1:].split("c", 1)[1]
+    if after_c and not after_c.isalpha():
+        return after_c
+    cmd_idx = idx + 1 + int(idx + 1 < len(unwrapped) and unwrapped[idx + 1] == "--")
+    return unwrapped[cmd_idx] if cmd_idx < len(unwrapped) else None
+
+
 def _extract_nested_shell_cmd(unwrapped: list[str]) -> str | None:
-    """Extract command string from `sh -c '...'` / `bash -lc -- '...'` invocations."""
+    """Extract command string from `sh -c '...'`, `bash -lc -- '...'`, or attached `-c<cmd>`."""
     if not unwrapped or os.path.basename(unwrapped[0]).lower() not in SHELL_BINARIES:
         return None
     for idx, tok in enumerate(unwrapped[1:], start=1):
         if tok == "--":
             break
         if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
-            cmd_idx = idx + 1 + int(idx + 1 < len(unwrapped) and unwrapped[idx + 1] == "--")
-            return unwrapped[cmd_idx] if cmd_idx < len(unwrapped) else None
+            return _c_flag_payload(unwrapped, idx, tok)
     return None
 
 
@@ -386,21 +402,26 @@ def _check_shell_stdin(stages: list[list[str]], heredocs: dict[str, str], depth:
     return None
 
 
+_STAGE_CHECKERS = {
+    "git": shell_safety_rules.check_git_stage,
+    "gh": shell_safety_rules.check_gh_stage,
+    "rm": fs_safety.check_rm_stage,
+    "find": fs_safety.check_find_stage,
+}
+
+
 def _check_single_stage(stage: list[str], depth: int) -> str | None:
     """Check one unwrapped stage for git, gh, rm/find wipes, remote eval, or nested shell `-c`."""
     if not stage:
         return None
     base = os.path.basename(stage[0]).lower()
-    if base == "git":
-        return shell_safety_rules.check_git_stage(stage[1:])
-    if base == "gh":
-        return shell_safety_rules.check_gh_stage(stage[1:])
-    if base == "rm":
-        return fs_safety.check_rm_stage(stage[1:])
-    if base == "find":
-        return fs_safety.check_find_stage(stage[1:])
+    checker = _STAGE_CHECKERS.get(base)
+    if checker is not None:
+        return checker(stage[1:])
     if base in (SHELL_BINARIES | {"eval"}) and REMOTE_SUBST_RE.search(" ".join(stage[1:])):
         return f"Blocked remote code execution via `{base}` with embedded curl/wget substitution."
+    if base == "eval" and len(stage) > 1 and depth < 3:
+        return evaluate_command(" ".join(stage[1:]), depth=depth + 1)
     nested = _extract_nested_shell_cmd(stage) if depth < 3 else None
     return evaluate_command(nested, depth=depth + 1) if nested else None
 
@@ -421,7 +442,8 @@ def evaluate_command(command: str, depth: int = 0) -> str | None:
     secret_label = find_live_secret(command)
     if secret_label:
         return f"Blocked command containing live secret material ({secret_label})."
-    stripped, heredocs = _extract_heredocs(command)
+    joined_cmd = re.sub(r"\\\r?\n", "", command)
+    stripped, heredocs = _extract_heredocs(joined_cmd)
     no_comments = _strip_shell_comments(stripped)
     for list_chunk in _split_by_separators(_tokenize_shell(no_comments), LIST_SEPARATORS):
         reason = _check_pipeline(_split_by_separators(list_chunk, PIPE_SEPARATORS), heredocs, depth)

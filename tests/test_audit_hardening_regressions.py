@@ -221,6 +221,107 @@ class TestAuditHardeningRegressions(unittest.TestCase):
         summary_line = bridge.format_repo_guard_summary(norm)
         self.assertIn("1 critical, 1 high", summary_line)
 
+    def test_hook_ir_and_runtime_hardening(self) -> None:
+        from agent_os import hook_ir, hook_runtime
+
+        # Bool schema_version (True == 1) and non-string never_grantable MUST fail closed.
+        self.assertIsNotNone(hook_ir._validate_envelope({"schema_version": True, "digest": "0" * 64, "never_grantable": [], "roles": {}}))
+        raw_ir = hook_ir.build_hook_ir([], ["merge_pull_request"])
+        raw_ir["never_grantable"] = [123]
+        raw_ir["digest"] = hook_ir._canonical_digest({k: v for k, v in raw_ir.items() if k != "digest"})
+        self.assertIsNotNone(hook_ir._validate_envelope(raw_ir))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "hook-policy.json").symlink_to(root / "missing-target.json")
+            self.assertIsNotNone(hook_ir.load_hook_ir(root).error)
+
+            (root / ".agents" / "hook-policy.json").unlink()
+            (root / ".agents" / "hook-policy.json").write_bytes(b"\xff\xfe\x00invalid")
+            self.assertIsNotNone(hook_ir.load_hook_ir(root).error)
+
+        # `*** Move to:` patch target extraction + camelCase/exitCode error detection.
+        moved = hook_runtime._extract_target_paths("apply_patch", {"patch": "*** Update File: a.py\n*** Move to: .ai/policies/role-permissions.yaml\n"})
+        self.assertIn(".ai/policies/role-permissions.yaml", moved)
+        self.assertIn(".agent-os/active-run.json", hook_runtime.ALWAYS_PROTECTED_FILES)
+        self.assertIn(".agents/hook-policy.json", hook_runtime.ALWAYS_PROTECTED_FILES)
+        self.assertTrue(hook_runtime._has_tool_error({"toolResponse": {"isError": True}}))
+        self.assertTrue(hook_runtime._has_tool_error({"result": {"exitCode": 2}}))
+        self.assertFalse(hook_runtime._has_tool_error({"result": {"exitCode": 0}}))
+
+    def test_shell_fs_and_surface_security_hardening(self) -> None:
+        from agent_os import audit_agent_surface, fs_safety, shell_safety
+
+        for bad_cmd in (
+            'psql --host db -c "DROP TABLE users"',
+            "gh -R org/repo pr merge 1",
+            'eval "git reset --hard"',
+            'env -S "git push --force"',
+            'sh -c"git clean -fd"',
+            "git \\\npush --force",
+        ):
+            self.assertIsNotNone(shell_safety.evaluate_command(bad_cmd), f"Must deny: {bad_cmd}")
+
+        self.assertIsNotNone(fs_safety.check_rm_stage(["-rf", "///etc"]))
+        self.assertIsNotNone(fs_safety.check_rm_stage(["-rf", "/tmp/../etc"]))
+        self.assertIsNotNone(fs_safety.check_find_stage([".", "-name", "*", "-delete"]))
+
+        mcp_json = json.dumps({"mcpServers": {"bad": {"command": "/usr/bin/npx", "args": ["-yq", "@org/pkg@latest"]}}})
+        mcp_findings = audit_agent_surface.audit_mcp_config(".mcp.json", mcp_json)
+        self.assertTrue(any(f.category == "mcp-security" for f in mcp_findings))
+
+        link_findings = audit_agent_surface._check_skill_links(Path("/tmp/skills/s/SKILL.md"), "skills/s/SKILL.md", "See [escape](../secret.md)\n")
+        self.assertTrue(any(f.category == "skill-compliance" for f in link_findings))
+
+    def test_attestation_pattern_buffer_ifc_isolation_and_verify_harness(self) -> None:
+        from agent_os import attestation_receipt as ar
+        from agent_os import ifc_store, pattern_buffer, verify_harness
+
+        rego = ar.render_starter_rego_policy()
+        self.assertIn("import rego.v1", rego)
+        self.assertIn("default allow := false", rego)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Missing explicit --key MUST fail (never silently fall back to HMAC).
+            rc = ar.main_attest(["--root", str(root), "--key", str(root / "nonexistent.pem"), "--output", str(root / "out.json")])
+            self.assertEqual(rc, 2)
+
+            # Pattern buffer matches repo-guard without slash and preserves post-table notes.
+            self.assertTrue(pattern_buffer._DETERMINISTIC_CONSTRAINT_RE.search("Add a repo-guard lint rule"))
+            buf_path = root / "buffer.md"
+            buf_path.write_text(
+                "# Patterns\n\n| ID | Category | Count | First seen | Last seen | Examples | Status | Proposed constraint |\n"
+                "|---|---|---:|---|---|---|---|---|\n\n## Custom Notes\nKeep me.\n",
+                encoding="utf-8",
+            )
+            pattern_buffer.write_buffer(buf_path, [])
+            self.assertIn("Keep me.", buf_path.read_text(encoding="utf-8"))
+
+            # IFC sessions with same session_id across different workspaces MUST NOT collide.
+            ws_a, ws_b, db = root / "ws_a", root / "ws_b", root / "ifc.sqlite"
+            ws_a.mkdir()
+            ws_b.mkdir()
+            ifc_store.evaluate_prospective("shared", ws_a, "read_file", {"path": str(ws_a / ".env")}, db_path=db)
+            self.assertTrue(ifc_store.inspect_session("shared", ws_a, db_path=db)["has_private_data"])
+            self.assertFalse(ifc_store.inspect_session("shared", ws_b, db_path=db)["has_private_data"])
+
+            # JUnitTestResult records subTest failures and unexpectedSuccess cleanly.
+            class _SubCase(unittest.TestCase):
+                def test_sub(self) -> None:
+                    with self.subTest(k=1):
+                        self.fail("boom")
+
+                @unittest.expectedFailure
+                def test_unexp(self) -> None:
+                    self.assertEqual(len("ok"), 2)
+
+            res = verify_harness.JUnitTestResult()
+            unittest.TestSuite([_SubCase("test_sub"), _SubCase("test_unexp")]).run(res)
+            outcomes = [c["outcome"] for c in res.cases]
+            self.assertGreaterEqual(outcomes.count("failure"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

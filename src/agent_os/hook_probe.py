@@ -82,7 +82,10 @@ def extract_pretool_command(
 
 def _split_command_and_env(command: str) -> tuple[dict[str, str], list[str]]:
     """Split leading `KEY=VALUE` assignments from a hook command without `shell=True`."""
-    tokens = shlex.split(command)
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise HookProbeError(f"malformed hook command quoting: {exc}") from exc
     env = dict(os.environ)
     idx = 0
     while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):

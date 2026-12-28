@@ -30,7 +30,7 @@ _INITIALIZED_DBS: set[str] = set()
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     workspace_hash TEXT NOT NULL,
     has_private_data INTEGER NOT NULL DEFAULT 0,
     has_untrusted_input INTEGER NOT NULL DEFAULT 0,
@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     private_sources TEXT NOT NULL DEFAULT '[]',
     untrusted_sources TEXT NOT NULL DEFAULT '[]',
     egress_events TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, workspace_hash)
 );
 CREATE TABLE IF NOT EXISTS workspace_provenance (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -170,11 +171,11 @@ def classify_tool_legs(tool_name: str, args: dict[str, Any]) -> tuple[bool, bool
     return is_private, is_untrusted, is_egress, f"{low}:{text[:60].strip()}" if text.strip() else low
 
 
-def _load_session_row(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
+def _load_session_row(conn: sqlite3.Connection, session_id: str, ws_hash: str) -> dict[str, Any]:
     row = conn.execute(
         "SELECT has_private_data, has_untrusted_input, has_external_egress, "
-        "private_sources, untrusted_sources, egress_events FROM sessions WHERE session_id = ?",
-        (session_id,),
+        "private_sources, untrusted_sources, egress_events FROM sessions WHERE session_id = ? AND workspace_hash = ?",
+        (session_id, ws_hash),
     ).fetchone()
     if row is None:
         return {
@@ -224,8 +225,8 @@ def _upsert_session(
     if state["exists"]:
         conn.execute(
             "UPDATE sessions SET has_private_data=?, has_untrusted_input=?, has_external_egress=?, "
-            "private_sources=?, untrusted_sources=?, egress_events=?, updated_at=? WHERE session_id=?",
-            (*params, session_id),
+            "private_sources=?, untrusted_sources=?, egress_events=?, updated_at=? WHERE session_id=? AND workspace_hash=?",
+            (*params, session_id, ws_hash),
         )
     else:
         conn.execute(
@@ -284,7 +285,7 @@ def inspect_session(session_id: str, workspace_root: Path | str, *, db_path: Pat
     """Return current session taint state and persistent workspace provenance."""
     ws_hash = workspace_hash(workspace_root)
     with _connect(resolve_ifc_db_path(db_path)) as conn:
-        cur = _load_session_row(conn, session_id)
+        cur = _load_session_row(conn, session_id, ws_hash)
         ws_untrusted = _load_workspace_untrusted(conn, ws_hash)
         declassified = _has_active_declassification(conn, session_id, ws_hash)
     return {
@@ -361,7 +362,7 @@ def evaluate_prospective(
     call_priv, call_untrusted, call_egress, label = legs
     ws_hash = workspace_hash(workspace_root)
     with _connect(resolve_ifc_db_path(db_path), write=True) as conn:
-        state = _compute_post_state(_load_session_row(conn, session_id), _load_workspace_untrusted(conn, ws_hash), legs)
+        state = _compute_post_state(_load_session_row(conn, session_id, ws_hash), _load_workspace_untrusted(conn, ws_hash), legs)
         is_trifecta = bool(state["private"] and state["untrusted"] and state["egress"])
         if is_trifecta and (call_egress or call_priv or call_untrusted) and not _has_active_declassification(conn, session_id, ws_hash):
             reason = (

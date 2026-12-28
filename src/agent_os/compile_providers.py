@@ -307,8 +307,10 @@ def render_skill_md(workflow: dict[str, Any]) -> str:
     return rendered
 
 
-def render_hooks_json() -> str:
+def render_hooks_json(root: Path | None = None) -> str:
     """Render Antigravity strict camelCase protojson `.agents/hooks.json`."""
+    if root is not None and not (Path(root) / "tools" / "hook_runtime.py").is_file():
+        return plugin_bundle.build_hooks_json("", TOOL_MATCHER, command_prefix="PYTHONDONTWRITEBYTECODE=1 agent-os hook")
     return plugin_bundle.build_hooks_json("../tools/hook_runtime.py", TOOL_MATCHER)
 
 
@@ -456,7 +458,7 @@ def expected_outputs(
             files[f".agents/skills/{wf['name']}/SKILL.md"] = render_skill_md(wf)
     if "hooks" in selected:
         from agent_os import hook_ir
-        files[".agents/hooks.json"] = render_hooks_json()
+        files[".agents/hooks.json"] = render_hooks_json(root)
         files[hook_ir.HOOK_IR_REL] = hook_ir.render_hook_ir_json(roles, constitution.NEVER_GRANTABLE_CAPABILITIES)
     if "github" in selected:
         files[".github/copilot-instructions.md"] = render_copilot_instructions(ai_root, roles, workflows)
@@ -504,6 +506,8 @@ def write_all(root: Path, targets: Sequence[str] = ALL_TARGETS) -> list[str]:
     for relative_path, content in sorted(files.items()):
         target = root / relative_path
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            target.unlink()
         target.write_text(content, encoding="utf-8")
         written.append(relative_path)
 

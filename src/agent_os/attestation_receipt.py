@@ -284,17 +284,29 @@ def verify_dsse_receipt(
 
 
 def render_starter_rego_policy() -> str:
-    """Return a starter OPA/Witness Rego policy for receipt-backed Merge Queues."""
+    """Return a starter OPA v1.0+ / Witness Rego policy for receipt-backed Merge Queues."""
     return (
         "package agent_os.receipt\n\n"
-        "default allow = false\n\n"
-        "allow {\n"
+        "import rego.v1\n\n"
+        "default allow := false\n\n"
+        "allow if {\n"
         f'    input._type == "{INTOTO_STATEMENT_TYPE}"\n'
         f'    input.predicateType == "{SLSA_PROVENANCE_V12}"\n'
         '    input.predicate.agentOsVerification.overall_status == "PASS"\n'
         "    count(input.predicate.agentOsVerification.diff_audit.hazards) == 0\n"
         "}\n"
     )
+
+
+def _sign_attestation_envelope(stmt: dict[str, Any], key_path: Path | None) -> dict[str, Any]:
+    if key_path is not None:
+        if not key_path.is_file():
+            raise FileNotFoundError(f"Signing key file not found: {key_path}")
+        return sign_dsse_ecdsa(stmt, key_path)
+    hmac_key = os.environ.get("AGENT_OS_RECEIPT_KEY", "")
+    if hmac_key:
+        return sign_dsse_hmac(stmt, hmac_key)
+    raise RuntimeError("Provide `--key <private.pem>` or set `AGENT_OS_RECEIPT_KEY` to sign receipt")
 
 
 def _cmd_attest(opts: argparse.Namespace) -> int:
@@ -317,13 +329,11 @@ def _cmd_attest(opts: argparse.Namespace) -> int:
         jittest=jit,
         airlock_session=os.environ.get("AGENT_OS_AIRLOCK_SESSION", ""),
     )
-    hmac_key = os.environ.get("AGENT_OS_RECEIPT_KEY", "")
-    if opts.key is not None and opts.key.is_file():
-        envelope = sign_dsse_ecdsa(stmt, opts.key)
-    elif hmac_key:
-        envelope = sign_dsse_hmac(stmt, hmac_key)
-    else:
-        raise RuntimeError("Provide `--key <private.pem>` or set `AGENT_OS_RECEIPT_KEY` to sign receipt")
+    try:
+        envelope = _sign_attestation_envelope(stmt, opts.key)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if opts.output is not None:
         opts.output.parent.mkdir(parents=True, exist_ok=True)
         opts.output.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
@@ -331,7 +341,8 @@ def _cmd_attest(opts: argparse.Namespace) -> int:
         print(json.dumps(envelope, indent=2))
     else:
         print(f"Signed DSSE SLSA v1.2 receipt ({report['overall_status']}) -> {opts.output or 'stdout'}")
-    return 0 if report["overall_status"] == "PASS" else 1
+    jit_ok = True if jit is None else bool(jit.get("passed"))
+    return 0 if (report["overall_status"] == "PASS" and jit_ok) else 1
 
 
 def main_attest(arguments: Sequence[str] | None = None) -> int:
@@ -361,7 +372,14 @@ def main_verify_receipt(arguments: Sequence[str] | None = None) -> int:
     if opts.public_key is None and not env_hmac:
         print("ERROR: provide --public-key <pub.pem> or set AGENT_OS_RECEIPT_KEY", file=sys.stderr)
         return 2
-    envelope = json.loads(opts.receipt.read_text(encoding="utf-8"))
+    try:
+        envelope = json.loads(opts.receipt.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"ERROR: failed to read receipt '{opts.receipt}': {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(envelope, dict):
+        print("ERROR: receipt JSON must be an object", file=sys.stderr)
+        return 2
     res = verify_dsse_receipt(
         envelope,
         public_key_path=opts.public_key,

@@ -62,15 +62,24 @@ class ProviderCompilerTests(unittest.TestCase):
                 self.assertLess(len(text.encode("utf-8")), compiler.SKILL_MAX_BYTES)
 
     def test_compiled_hooks_json_follows_antigravity_camel_case_schema(self):
+        # Thin-mode repo (no vendored tools/hook_runtime.py) invokes `agent-os hook`
         compiler.write_all(self.root, targets=("hooks",))
-        hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
-        self.assertIn("agent-os-guardrails", hooks)
-        spec = hooks["agent-os-guardrails"]
-        self.assertEqual(
-            set(spec.keys()), {"PreToolUse", "PostToolUse", "PreInvocation", "Stop"}
-        )
+        thin_hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("agent-os-guardrails", thin_hooks)
+        thin_spec = thin_hooks["agent-os-guardrails"]
+        self.assertEqual(set(thin_spec.keys()), {"PreToolUse", "PostToolUse", "PreInvocation", "Stop"})
         for grouped_event in ("PreToolUse", "PostToolUse"):
-            self.assertIn("matcher", spec[grouped_event][0])
+            self.assertIn("matcher", thin_spec[grouped_event][0])
+            self.assertIn("agent-os hook", thin_spec[grouped_event][0]["hooks"][0]["command"])
+        for flat_event in ("PreInvocation", "Stop"):
+            self.assertIn("agent-os hook", thin_spec[flat_event][0]["command"])
+
+        # Vendored-tools repo invokes `../tools/hook_runtime.py`
+        (self.root / "tools").mkdir(parents=True, exist_ok=True)
+        (self.root / "tools" / "hook_runtime.py").write_text("# shim\n", encoding="utf-8")
+        compiler.write_all(self.root, targets=("hooks",))
+        spec = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))["agent-os-guardrails"]
+        for grouped_event in ("PreToolUse", "PostToolUse"):
             self.assertIn("hook_runtime.py", spec[grouped_event][0]["hooks"][0]["command"])
         for flat_event in ("PreInvocation", "Stop"):
             self.assertIn("hook_runtime.py", spec[flat_event][0]["command"])

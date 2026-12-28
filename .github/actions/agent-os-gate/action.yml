@@ -14,6 +14,10 @@ inputs:
     description: "Run ACH diff-scoped JiTTest mutation gate"
     required: false
     default: "false"
+  emit_receipt:
+    description: "Emit a DSSE / in-toto v1 / SLSA v1.2 Verification Receipt via `agent-os attest`"
+    required: false
+    default: "false"
   receipt_path:
     description: "Optional existing DSSE receipt JSON to verify offline"
     required: false
@@ -27,11 +31,16 @@ inputs:
     required: false
     default: "3.12"
 
+outputs:
+  receipt_out:
+    description: "Path to emitted DSSE receipt JSON when emit_receipt is true"
+    value: ${{ steps.gate.outputs.receipt_out }}
+
 runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python_version }}
 
@@ -42,17 +51,24 @@ runs:
         python3 -m pip install "git+https://github.com/astranero/agent-os.git@main"
 
     - name: Run Agent OS Verification Gate
+      id: gate
       shell: bash
       env:
         PYTHONDONTWRITEBYTECODE: "1"
         AO_ROOT: ${{ inputs.root }}
         AO_JITTEST: ${{ inputs.jittest }}
+        AO_EMIT_RECEIPT: ${{ inputs.emit_receipt }}
         AO_RECEIPT: ${{ inputs.receipt_path }}
         AO_PUBKEY: ${{ inputs.public_key_path }}
       run: |
         agent-os verify --root "$AO_ROOT" --receipt "${RUNNER_TEMP}/verification-receipt.md"
         if [ "$AO_JITTEST" = "true" ]; then
           agent-os jittest --root "$AO_ROOT"
+        fi
+        if [ "$AO_EMIT_RECEIPT" = "true" ]; then
+          OUT="${RUNNER_TEMP}/verification-receipt.dsse.json"
+          agent-os attest --root "$AO_ROOT" --output "$OUT"
+          echo "receipt_out=${OUT}" >> "$GITHUB_OUTPUT"
         fi
         if [ -n "$AO_RECEIPT" ]; then
           if [ -n "$AO_PUBKEY" ]; then

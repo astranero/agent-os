@@ -286,6 +286,8 @@ def _copy_audited_tree(source: Path, dest: Path, base_root: Path, *, dry_run: bo
             continue
         if any(part in SKIP_COPY_NAMES for part in src_file.parts):
             continue
+        if src_file.name == ".env" or src_file.name.startswith(".env."):
+            continue
         rel = src_file.relative_to(source)
         target = dest / rel
         if not paths.is_within_root(target, dest):
@@ -401,7 +403,9 @@ def apply_profile(
     validated_skills = _validate_extra_skills(data.get("extra_skills"), resolved_manifest.parent, harnesses)
     validated_plugins = _validate_extra_plugins(data.get("extra_plugins"), resolved_manifest.parent)
     try:
-        rg_cfg = companion_setup.validate_repo_guard_profile_config(data.get("repo_guard"), harnesses)
+        rg_cfg = companion_setup.validate_repo_guard_profile_config(
+            data.get("repo_guard"), harnesses, require_existing_local=(not dry_run)
+        )
     except companion_setup.CompanionSetupError as error:
         raise ProfileError(str(error)) from error
 

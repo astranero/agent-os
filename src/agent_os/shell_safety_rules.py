@@ -152,9 +152,26 @@ def check_git_stage(args: list[str]) -> str | None:
     return checker(sub_args) if checker else None
 
 
+GH_VALUE_OPTS = frozenset({"-R", "--repo", "-H", "--hostname"})
+
+
+def _gh_non_flag_tokens(args: list[str]) -> list[str]:
+    out: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in GH_VALUE_OPTS:
+            idx += 2
+            continue
+        if not tok.startswith("-"):
+            out.append(tok)
+        idx += 1
+    return out
+
+
 def check_gh_stage(args: list[str]) -> str | None:
     """Block `NEVER_GRANTABLE` GitHub CLI operations (merge, rulesets, workflow disable)."""
-    non_flags = [tok for tok in args if not tok.startswith("-")]
+    non_flags = _gh_non_flag_tokens(args)
     pair = tuple(non_flags[:2])
     if pair == ("pr", "merge"):
         return "Blocked NEVER_GRANTABLE action: `gh pr merge` (`merge_pull_request`) is human-only."
@@ -184,20 +201,27 @@ def find_destructive_sql(text: str) -> str | None:
     return match.group(0).upper() if match else None
 
 
+def _extract_sql_arg_parts(stage: list[str]) -> list[str]:
+    """Extract non-flag arguments and attached `-c`/`-e`/`-q`/`-Q` SQL payloads from a stage."""
+    parts: list[str] = []
+    for tok in stage[1:]:
+        if len(tok) > 2 and tok[0] == "-" and tok[1] in "ceQq" and tok[2] != "-":
+            parts.append(tok[2:])
+        elif not tok.startswith("-"):
+            parts.append(tok)
+    return parts
+
+
 def _scan_stage_sql(stage: list[str], heredocs: dict[str, str]) -> str | None:
-    """Scan one pipeline stage and its heredocs for destructive SQL."""
-    surface = " ".join(
-        tok[2:] if (len(tok) > 2 and tok[0] == "-" and tok[1] in "ceQq" and tok[2] != "-") else tok
-        for tok in stage
-    )
-    hit = find_destructive_sql(surface)
-    if hit:
-        return f"Blocked destructive SQL via shell client (`{hit}`)."
+    """Scan one pipeline stage and its heredocs for destructive SQL without CLI `--flag` comment masking."""
+    sql_parts = _extract_sql_arg_parts(stage)
+    for text in (*sql_parts, " ".join(sql_parts)):
+        if hit := find_destructive_sql(text):
+            return f"Blocked destructive SQL via shell client (`{hit}`)."
     for tok in stage:
-        body = heredocs.get(tok) if HEREDOC_TOKEN_RE.match(tok) else None
-        hhit = find_destructive_sql(body) if body else None
-        if hhit:
-            return f"Blocked destructive SQL heredoc via shell client (`{hhit}`)."
+        if HEREDOC_TOKEN_RE.match(tok) and (body := heredocs.get(tok)):
+            if hhit := find_destructive_sql(body):
+                return f"Blocked destructive SQL heredoc via shell client (`{hhit}`)."
     return None
 
 

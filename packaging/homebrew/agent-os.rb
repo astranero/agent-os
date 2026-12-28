@@ -1,7 +1,7 @@
 class AgentOs < Formula
   include Language::Python::Virtualenv
 
-  desc "Local-first multi-harness AI agent governance, airlock sandbox & SLSA v1.2 receipt CLI"
+  desc "Multi-harness AI agent governance, airlock sandbox & SLSA v1.2 CLI"
   homepage "https://github.com/astranero/agent-os"
   url "https://github.com/astranero/agent-os/archive/refs/tags/v0.4.0.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"

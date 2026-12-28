@@ -166,7 +166,11 @@ agent-os compile [--check] [--targets LIST] [--root DIR]
 # Verification, security audit, cards, PRs, patterns, and coordination
 agent-os verify [--junit /tmp/junit.xml] [--receipt /tmp/receipt.md] [--json-out /tmp/verify.json] [--repo-guard-diff RANGE]
 agent-os audit [--json]
-agent-os patterns <add|list|clusters|resolve|mine-transcripts> [options]
+agent-os patterns <add|list|clusters|resolve|mine-transcripts|audit-fp> [options]
+agent-os airlock <run|check|status|declassify> [options]
+agent-os jittest [--root DIR] [--diff BASE] [--transcript PATH] [--json]
+agent-os attest [--root DIR] [--key PATH] [--output receipt.dsse.json] [--jittest]
+agent-os verify-receipt receipt.dsse.json [--public-key PATH] [--json]
 agent-os card validate .ai/templates/examples/pilot-create-account.md
 agent-os pr check --pr-body pr.md --card card.md --draft false
 agent-os packet --pr-body pr.md --card card.md --receipt /tmp/receipt.md --repo-guard-json /tmp/verify.json --output packet.md

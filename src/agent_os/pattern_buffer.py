@@ -158,27 +158,35 @@ def parse_buffer(path: Path) -> list[BufferEntry]:
     return entries
 
 
-def _existing_preamble(path: Path) -> list[str]:
-    """Preserve any custom prose above the Markdown table if the file exists."""
+def _split_existing_sections(path: Path) -> tuple[list[str], list[str]]:
+    """Preserve custom prose both above and below the Markdown table if the file exists."""
     if not path.exists():
-        return [
-            "# Pattern Buffer",
-            "",
-            "Log recurring antipatterns and agent mistakes here before mass-patching.",
-            "Promote entries once `Count >= 2` (or `Severity` is `high`/`critical`) up the",
-            "Constraint Ladder (`Types/Schema -> Linter/AST -> Script/Hook -> Test -> Prose`).",
-            "",
-        ]
+        return (
+            [
+                "# Pattern Buffer",
+                "",
+                "Log recurring antipatterns and agent mistakes here before mass-patching.",
+                "Promote entries once `Count >= 2` (or `Severity` is `high`/`critical`) up the",
+                "Constraint Ladder (`Types/Schema -> Linter/AST -> Script/Hook -> Test -> Prose`).",
+                "",
+            ],
+            [],
+        )
     lines = path.read_text(encoding="utf-8").splitlines()
     for idx, line in enumerate(lines):
         if line.strip() == HEADER_LINE:
-            return lines[:idx]
-    return [*lines, ""]
+            end = idx + 1
+            while end < len(lines) and (not lines[end].strip() or lines[end].strip().startswith("|")):
+                if not lines[end].strip():
+                    break
+                end += 1
+            return lines[:idx], lines[end:]
+    return [*lines, ""], []
 
 
 def write_buffer(path: Path, entries: list[BufferEntry]) -> None:
-    """Serialize entries back into a clean Markdown table while preserving preamble."""
-    preamble = _existing_preamble(path)
+    """Serialize entries back into a clean Markdown table while preserving preamble and postamble."""
+    preamble, postamble = _split_existing_sections(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [*preamble, HEADER_LINE, SEPARATOR_LINE]
     for entry in entries:
@@ -190,6 +198,8 @@ def write_buffer(path: Path, entries: list[BufferEntry]) -> None:
             f"| {_sanitize_cell(entry.pattern)} | {_sanitize_cell(examples_cell)} "
             f"| {constraint_cell} | {_sanitize_cell(entry.last_seen)} |"
         )
+    if postamble:
+        lines.extend(postamble)
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -363,7 +373,7 @@ def _safe_mtime(path: Path) -> float:
 
 
 _DETERMINISTIC_CONSTRAINT_RE = re.compile(
-    r"\b(?:repo-guard/|linter|ast|type[s]?/schema|hook|script/hook|test|mypy|ruff|semgrep|opengrep)\b",
+    r"\b(?:repo-guard(?:/|\b)|linter|ast|type[s]?/schema|hook|script/hook|test|mypy|ruff|semgrep|opengrep)\b",
     re.IGNORECASE,
 )
 
@@ -386,7 +396,7 @@ def _load_repo_guard_noisy_rules(repo_root: Path) -> list[dict[str, object]]:
         return []
     try:
         data = json.loads(gov_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
     rules = data.get("rules") if isinstance(data, dict) else None
     if not isinstance(rules, dict):

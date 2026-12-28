@@ -68,7 +68,7 @@ WRITE_TOOLS = frozenset(
 COMMAND_ARG_KEYS = ("CommandLine", "commandLine", "command", "cmd")
 PATH_ARG_KEYS = ("Path", "TargetFile", "file_path", "path", "target_file", "filePath", "AbsolutePath")
 PATCH_ARG_KEYS = ("patch", "input", "diff", "content")
-APPLY_PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE)
+APPLY_PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+?)\s*$", re.MULTILINE)
 CODE_EXTENSIONS = frozenset(
     {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".rb", ".sh", ".yml", ".yaml", ".json", ".sql"}
 )
@@ -93,7 +93,17 @@ REPO_HOOK_CONFIG_RELS = (
 )
 
 ALWAYS_PROTECTED_PREFIXES = (".github/workflows/",)
-ALWAYS_PROTECTED_FILES = frozenset({".ai/policies/main-branch-ruleset.json", ".github/CODEOWNERS"})
+ALWAYS_PROTECTED_FILES = frozenset({
+    ".ai/policies/main-branch-ruleset.json",
+    ".ai/policies/role-permissions.yaml",
+    ".agent-os/active-run.json",
+    ".agents/hook-policy.json",
+    ".agents/hooks.json",
+    ".claude/settings.json",
+    ".cursor/hooks.json",
+    ".codex/hooks.json",
+    ".github/CODEOWNERS",
+})
 PROD_CODE_PREFIXES = ("src/", "tools/", "app/", "lib/", "pkg/")
 DEPENDENCY_FILES = frozenset({"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml", "go.mod"})
 
@@ -399,13 +409,21 @@ def detect_repo_guard_engine_hook(repo_root: Path, *, home: Path | None = None) 
     return _antigravity_rg_engine_active(eff_home, env_engine) or _repo_rg_engine_active(repo_root, env_engine)
 
 
+def _resp_has_error(resp: Any) -> bool:
+    """Return True if a tool response dict signals an error or non-zero exit code."""
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("is_error") or resp.get("isError") or resp.get("error"):
+        return True
+    return any(isinstance(resp.get(k), int) and not isinstance(resp.get(k), bool) and resp.get(k) != 0 for k in ("exit_code", "exitCode", "returncode"))
+
+
 def _has_tool_error(payload: dict[str, Any]) -> bool:
     """Return True if the PostToolUse payload indicates the tool call errored."""
     err = payload.get("error")
-    if isinstance(err, str) and err.strip():
+    if (isinstance(err, str) and err.strip()) or (isinstance(err, dict) and bool(err)):
         return True
-    response = payload.get("tool_response")
-    return isinstance(response, dict) and bool(response.get("is_error"))
+    return any(_resp_has_error(payload.get(k)) for k in ("tool_response", "toolResponse", "result"))
 
 
 def _record_written_file(

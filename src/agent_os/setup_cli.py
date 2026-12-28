@@ -182,26 +182,40 @@ def build_setup_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_profile_setup(options: argparse.Namespace) -> dict[str, Any]:
+    """Apply `--profile` in user scope and honor an accompanying `--with-repo-guard` flag."""
+    if options.scope != "user":
+        raise harness_adapters.AdapterError("--profile is only supported with --scope user")
+    eff_home = Path(options.home).expanduser().resolve() if options.home else Path.home().resolve()
+    override = (
+        resolve_harness_selection(options.harness, scope="user", home=eff_home, root=resolve_project_root(options.root))
+        if options.harness.strip().lower() != "auto"
+        else None
+    )
+    prof_report = profile.apply_profile(
+        options.profile, home=options.home, dry_run=options.dry_run, harnesses_override=override
+    )
+    if options.with_repo_guard and not isinstance(prof_report.get("repo_guard"), dict):
+        prof_rg = companion_setup.RepoGuardSetupOptions(
+            source=options.repo_guard_source,
+            workspace=options.workspace,
+            install_plugin=("antigravity" in prof_report["harnesses"]),
+            schedule=options.schedule,
+            upgrade=options.upgrade_repo_guard,
+            dry_run=options.dry_run,
+        )
+        prof_report["repo_guard"] = companion_setup.setup_repo_guard(
+            prof_report["harnesses"], home=eff_home, options=prof_rg
+        )
+    return prof_report
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     """CLI entrypoint for `agent-os setup`."""
     options = build_setup_parser().parse_args(list(arguments) if arguments is not None else None)
     try:
         if options.profile is not None:
-            if options.scope != "user":
-                raise harness_adapters.AdapterError("--profile is only supported with --scope user")
-            override = (
-                resolve_harness_selection(
-                    options.harness,
-                    scope="user",
-                    home=Path(options.home).expanduser().resolve() if options.home else Path.home().resolve(),
-                    root=resolve_project_root(options.root),
-                )
-                if options.harness.strip().lower() != "auto"
-                else None
-            )
-            prof_report = profile.apply_profile(
-                options.profile, home=options.home, dry_run=options.dry_run, harnesses_override=override
-            )
+            prof_report = _run_profile_setup(options)
             print(json.dumps(prof_report, indent=2) if options.as_json else profile.format_apply_report(prof_report))
             return 0
         rg_opts = (

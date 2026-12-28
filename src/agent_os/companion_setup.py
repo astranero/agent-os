@@ -168,7 +168,7 @@ def _require_bool(mapping: dict[str, Any], key: str, default: bool) -> bool:
 
 
 def validate_repo_guard_profile_config(
-    raw: Any, default_harnesses: Sequence[str]
+    raw: Any, default_harnesses: Sequence[str], *, require_existing_local: bool = False
 ) -> dict[str, Any] | None:
     """Validate an optional `repo_guard:` block in `machine-profile.yaml`."""
     if raw is None:
@@ -180,7 +180,10 @@ def validate_repo_guard_profile_config(
         raise CompanionSetupError(f"unknown repo_guard key(s): {', '.join(unknown)}")
 
     enabled = _require_bool(raw, "enabled", True)
-    source = validate_repo_guard_source(str(raw.get("source") or DEFAULT_REPO_GUARD_SOURCE))
+    source = validate_repo_guard_source(
+        str(raw.get("source") or DEFAULT_REPO_GUARD_SOURCE),
+        require_existing_local=(require_existing_local and enabled),
+    )
     workspace = _validate_workspace_value(raw.get("workspace"))
     mcp_targets = _validate_mcp_targets(raw.get("mcp_targets"), default_harnesses)
     install_plugin = _require_bool(raw, "install_plugin", "antigravity" in default_harnesses)

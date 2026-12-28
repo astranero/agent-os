@@ -77,15 +77,7 @@ class JUnitTestResult(unittest.TestResult):
         elapsed = max(0.0, time.monotonic() - self._started_at.pop(test_id, time.monotonic()))
         classname = f"{test.__class__.__module__}.{test.__class__.__name__}"
         method = getattr(test, "_testMethodName", test_id.rsplit(".", 1)[-1])
-        self.cases.append(
-            {
-                "classname": classname,
-                "name": method,
-                "time": f"{elapsed:.6f}",
-                "outcome": outcome,
-                "message": message,
-            }
-        )
+        self.cases.append({"classname": classname, "name": method, "time": f"{elapsed:.6f}", "outcome": outcome, "message": message})
 
     def startTest(self, test: unittest.TestCase) -> None:
         """Record start timestamp for one test."""
@@ -93,24 +85,34 @@ class JUnitTestResult(unittest.TestResult):
         self._started_at[test.id()] = time.monotonic()
 
     def addSuccess(self, test: unittest.TestCase) -> None:
-        """Record a passed test case."""
         super().addSuccess(test)
         self._record(test, "passed")
 
     def addFailure(self, test: unittest.TestCase, err: Any) -> None:
-        """Record a failed assertion test case."""
         super().addFailure(test, err)
         self._record(test, "failure", self._exc_info_to_string(err, test))
 
     def addError(self, test: unittest.TestCase, err: Any) -> None:
-        """Record an errored test case."""
         super().addError(test, err)
         self._record(test, "error", self._exc_info_to_string(err, test))
 
     def addSkip(self, test: unittest.TestCase, reason: str) -> None:
-        """Record a skipped test case."""
         super().addSkip(test, reason)
         self._record(test, "skipped", reason)
+
+    def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
+        super().addExpectedFailure(test, err)
+        self._record(test, "passed")
+
+    def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
+        super().addUnexpectedSuccess(test)
+        self._record(test, "failure", "unexpected success")
+
+    def addSubTest(self, test: unittest.TestCase, subtest: unittest.TestCase, err: Any) -> None:
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            kind = "failure" if issubclass(err[0], test.failureException) else "error"
+            self._record(subtest, kind, self._exc_info_to_string(err, subtest))
 
     def to_junit_xml(self, suite_name: str = "agent-os-unittest") -> str:
         """Serialize collected test cases into clean JUnit XML."""
@@ -118,29 +120,15 @@ class JUnitTestResult(unittest.TestResult):
         errors = sum(1 for c in self.cases if c["outcome"] == "error")
         skipped = sum(1 for c in self.cases if c["outcome"] == "skipped")
         total_time = sum(float(c["time"]) for c in self.cases)
-
         suites = ET.Element("testsuites")
         suite = ET.SubElement(
-            suites,
-            "testsuite",
-            {
-                "name": suite_name,
-                "tests": str(len(self.cases)),
-                "failures": str(failures),
-                "errors": str(errors),
-                "skipped": str(skipped),
-                "time": f"{total_time:.6f}",
-            },
+            suites, "testsuite",
+            {"name": suite_name, "tests": str(len(self.cases)), "failures": str(failures), "errors": str(errors), "skipped": str(skipped), "time": f"{total_time:.6f}"},
         )
         for case in self.cases:
-            node = ET.SubElement(
-                suite,
-                "testcase",
-                {"classname": case["classname"], "name": case["name"], "time": case["time"]},
-            )
+            node = ET.SubElement(suite, "testcase", {"classname": case["classname"], "name": case["name"], "time": case["time"]})
             if case["outcome"] in ("failure", "error", "skipped"):
-                child = ET.SubElement(node, case["outcome"], {"message": case["outcome"]})
-                child.text = case["message"]
+                ET.SubElement(node, case["outcome"], {"message": case["outcome"]}).text = case["message"]
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suites, encoding="unicode") + "\n"
 
 
@@ -395,16 +383,41 @@ def _scan_added_diff_lines(patch_text: str) -> tuple[list[str], list[str]]:
 def _empty_diff_audit(available: bool, range_label: str) -> dict[str, Any]:
     """Return an empty diff-audit result dictionary."""
     return {
-        "available": available,
-        "range": range_label,
-        "files_changed": 0,
-        "code_files_changed": 0,
-        "net_loc": 0,
-        "soft_limit_exceeded": False,
-        "hard_limit_exceeded": False,
-        "hazards": [],
-        "advisories": [],
+        "available": available, "range": range_label, "files_changed": 0, "code_files_changed": 0,
+        "net_loc": 0, "soft_limit_exceeded": False, "hard_limit_exceeded": False, "hazards": [], "advisories": [],
     }
+
+
+def _inspect_untracked_file(root: Path, rel: str) -> tuple[int, int, list[str], list[str]] | None:
+    """Measure one untracked non-symlink file for batch size and JS/TODO hazards."""
+    full = root / rel
+    if not full.is_file() or full.is_symlink():
+        return None
+    try:
+        text = full.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return 0, 0, [], []
+    is_code = not _is_excluded_diff_file(rel)
+    hazards = [f"{rel}: added test skip or debugger statement"] if rel.endswith((".js", ".ts", ".jsx", ".tsx")) and JS_HAZARD_RE.search(text) else []
+    advisories = [f"{rel}: added unresolved TODO/FIXME comment"] if rel.endswith((".py", ".js", ".ts", ".tsx", ".go", ".rs", ".sh")) and TODO_COMMENT_RE.search(text) else []
+    return (1 if is_code else 0), (len(text.splitlines()) if is_code else 0), hazards, advisories
+
+
+def _collect_untracked_worktree(root: Path, existing: set[str]) -> tuple[list[str], int, int, list[str], list[str]]:
+    """Inspect untracked non-ignored files for batch size and JS/TODO hazards."""
+    code, out, _, _ = _run_subprocess(["git", "ls-files", "--others", "--exclude-standard"], root)
+    if code != 0 or not out:
+        return [], 0, 0, [], []
+    added_files, hazards, advisories = [], [], []
+    code_files = net_loc = 0
+    for rel in (line.strip() for line in out.splitlines() if line.strip()):
+        if rel in existing or (info := _inspect_untracked_file(root, rel)) is None:
+            continue
+        added_files.append(rel)
+        code_files, net_loc = code_files + info[0], net_loc + info[1]
+        hazards.extend(info[2])
+        advisories.extend(info[3])
+    return added_files, code_files, net_loc, hazards, advisories
 
 
 def audit_git_diff(root: Path, diff_base: str | None = None) -> dict[str, Any]:
@@ -423,25 +436,29 @@ def audit_git_diff(root: Path, diff_base: str | None = None) -> dict[str, Any]:
 
     _, numstat_out, _, _ = _run_subprocess(["git", "diff", "--numstat", *diff_args], root)
     changed_files, code_files, net_loc = _parse_numstat(numstat_out)
-
     _, patch_out, _, _ = _run_subprocess(["git", "diff", "--unified=0", *diff_args], root)
     patch_hazards, advisories = _scan_added_diff_lines(patch_out)
     hazards.extend(patch_hazards)
+
+    if label.endswith("WORKTREE") or label == "INDEX":
+        un_files, un_code, un_loc, un_haz, un_adv = _collect_untracked_worktree(root, set(changed_files))
+        changed_files.extend(un_files)
+        code_files += un_code
+        net_loc += un_loc
+        hazards.extend(un_haz)
+        advisories.extend(un_adv)
+
     for rel in changed_files:
         full_path = root / rel
         if rel.endswith(".py") and full_path.is_file():
             hazards.extend(_scan_python_file_hazards(full_path, rel))
 
     return {
-        "available": True,
-        "range": label,
-        "files_changed": len(changed_files),
-        "code_files_changed": code_files,
-        "net_loc": net_loc,
+        "available": True, "range": label, "files_changed": len(changed_files),
+        "code_files_changed": code_files, "net_loc": net_loc,
         "soft_limit_exceeded": code_files > SOFT_MAX_FILES or net_loc > SOFT_MAX_LOC,
         "hard_limit_exceeded": net_loc > HARD_MAX_LOC,
-        "hazards": sorted(set(hazards)),
-        "advisories": sorted(set(advisories)),
+        "hazards": sorted(set(hazards)), "advisories": sorted(set(advisories)),
     }
 
 
@@ -497,54 +514,36 @@ def build_verification_report(
     blocking_diff = bool(diff_audit["hazards"]) or (strict_batch and diff_audit["hard_limit_exceeded"])
     overall = "FAIL" if (failed_checks or blocking_diff) else "PASS"
     return {
-        "root": repo_root.as_posix(),
-        "overall_status": overall,
-        "checks": [asdict(c) for c in checks],
-        "tests": test_stats,
-        "diff_audit": diff_audit,
-        "repo_guard": rg_info,
-        "unverified_surface": unverified,
+        "root": repo_root.as_posix(), "overall_status": overall,
+        "checks": [asdict(c) for c in checks], "tests": test_stats,
+        "diff_audit": diff_audit, "repo_guard": rg_info, "unverified_surface": unverified,
     }
 
 
 def render_receipt_markdown(report: dict[str, Any]) -> str:
     """Render a deterministic Markdown Verification Receipt from a report dictionary."""
     lines = [
-        f"### Verification Receipt — `{report['overall_status']}`",
-        "",
-        "| Check | Status | Duration (ms) | Summary |",
-        "|---|---|---:|---|",
+        f"### Verification Receipt — `{report['overall_status']}`", "",
+        "| Check | Status | Duration (ms) | Summary |", "|---|---|---:|---|",
+        *(f"| `{c['name']}` | **{c['status']}** | {c['duration_ms']} | {c['summary']} |" for c in report["checks"]),
     ]
-    for check in report["checks"]:
-        lines.append(
-            f"| `{check['name']}` | **{check['status']}** | {check['duration_ms']} | {check['summary']} |"
-        )
     diff = report["diff_audit"]
-    lines.extend(
-        (
-            "",
-            "### Diff quality audit",
-            "",
-            f"- **Range:** `{diff['range']}`",
-            f"- **Changed files (code / total):** {diff['code_files_changed']} / {diff['files_changed']} (soft limit <= {SOFT_MAX_FILES})",
-            f"- **Net code LOC (excluding lockfiles & generated):** {diff['net_loc']} (soft <= {SOFT_MAX_LOC}, hard <= {HARD_MAX_LOC})",
-            f"- **Blocking hazards:** {len(diff['hazards'])}",
-        )
-    )
-    for hazard in diff["hazards"]:
-        lines.append(f"  - `[HAZARD]` {hazard}")
-    for advisory in diff["advisories"]:
-        lines.append(f"  - `[ADVISORY]` {advisory}")
+    lines.extend((
+        "", "### Diff quality audit", "",
+        f"- **Range:** `{diff['range']}`",
+        f"- **Changed files (code / total):** {diff['code_files_changed']} / {diff['files_changed']} (soft limit <= {SOFT_MAX_FILES})",
+        f"- **Net code LOC (excluding lockfiles & generated):** {diff['net_loc']} (soft <= {SOFT_MAX_LOC}, hard <= {HARD_MAX_LOC})",
+        f"- **Blocking hazards:** {len(diff['hazards'])}",
+        *(f"  - `[HAZARD]` {h}" for h in diff["hazards"]),
+        *(f"  - `[ADVISORY]` {a}" for a in diff["advisories"]),
+    ))
     rg_info = report.get("repo_guard")
     if isinstance(rg_info, dict) and rg_info.get("status") != "skipped":
         rg_md = repo_guard_bridge.render_repo_guard_markdown(
             rg_info, heading="### Static analysis & value stream (repo-guard)", include_value_stream=True
         )
         lines.extend(("", rg_md))
-    lines.extend(("", "### Unverified surface", ""))
-    for item in report["unverified_surface"]:
-        lines.append(f"- {item}")
-    lines.append("")
+    lines.extend(("", "### Unverified surface", "", *(f"- {item}" for item in report["unverified_surface"]), ""))
     return "\n".join(lines)
 
 
@@ -574,7 +573,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         resolve_project_root(options.root),
         diff_base=options.diff_base,
         repo_guard_diff=options.repo_guard_diff,
-        junit_path=options.junit,
+        junit_path=options.junit.expanduser().resolve() if options.junit is not None else None,
         no_repo_guard=options.no_repo_guard,
         strict_batch=options.strict_batch,
     )

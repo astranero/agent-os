@@ -41,7 +41,8 @@ SKILL_MAX_LINES = 250
 SKILL_MAX_BYTES = 24_000
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FRONT_MATTER_RE = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
-REL_LINK_RE = re.compile(r"\[[^\]]+\]\((\./[^)#\s]+)\)")
+REL_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)\)")
+UNPINNED_NPX_RE = re.compile(r"^(?:[^@\s]+|@[^/\s]+/[^@\s]+)(?:@(?:latest|next|canary|beta|alpha))?$", re.IGNORECASE)
 TROJAN_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\u061c\U000e0000-\U000e007f]")
 
 LINE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
@@ -94,7 +95,6 @@ NETWORK_SINK_RE = re.compile(
     r"|\bhttp\.client\b|\bfetch\s*\(\s*['\"]https?://|\bnc\s+|\bnetcat\s+|\bInvoke-WebRequest\b)",
     re.IGNORECASE,
 )
-UNPINNED_NPX_RE = re.compile(r"^[^@\s]+$|^@[^/\s]+/[^@\s]+$")
 
 
 @dataclass(frozen=True)
@@ -116,9 +116,9 @@ def _collect_candidate(
     findings: list[AuditFinding],
 ) -> None:
     """Inspect one path candidate, recording escaping symlinks or unique text files."""
-    if candidate.is_symlink() and not is_within_root(candidate, root):
-        rel = candidate.relative_to(root).as_posix()
-        findings.append(AuditFinding("HIGH", "path-escape", rel, 1, "symlink points outside repository root"))
+    if not is_within_root(candidate, root):
+        rel = candidate.relative_to(root).as_posix() if candidate.is_relative_to(root) else candidate.name
+        findings.append(AuditFinding("HIGH", "path-escape", rel, 1, "symlink or path resolves outside repository root"))
         return
     if not candidate.is_file():
         return
@@ -141,6 +141,9 @@ def discover_surface_files(root: Path) -> tuple[list[Path], list[AuditFinding]]:
         _collect_candidate(resolved_root / rel, resolved_root, seen_real, files, findings)
     for rel_dir in SURFACE_DIRECTORIES:
         directory = resolved_root / rel_dir
+        if directory.is_symlink() and not is_within_root(directory, resolved_root):
+            findings.append(AuditFinding("HIGH", "path-escape", rel_dir, 1, "surface directory symlink points outside repository root"))
+            continue
         if not directory.is_dir():
             continue
         for candidate in sorted(directory.rglob("*")):
@@ -200,18 +203,46 @@ def _audit_mcp_env_secrets(rel_path: str, name: str, env: Any) -> list[AuditFind
     ]
 
 
+def _extract_npx_packages(args: list[str]) -> list[str]:
+    pkgs: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("-p", "--package") and idx + 1 < len(args):
+            pkgs.append(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--package="):
+            pkgs.append(tok.split("=", 1)[1])
+        elif not tok.startswith("-"):
+            pkgs.append(tok)
+            break
+        idx += 1
+    return pkgs
+
+
+def _has_npx_yes_flag(args: list[str]) -> bool:
+    """Return True if `args` enables npx auto-install (`-y`, `--yes`, or combined short flag like `-yq`)."""
+    for arg in args:
+        if arg in ("-y", "--yes"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and "y" in arg[1:]:
+            return True
+    return False
+
+
 def _audit_mcp_runner(rel_path: str, name: str, entry: dict[str, Any]) -> list[AuditFinding]:
     """Flag unpinned `npx -y` package execution in an MCP server definition."""
-    cmd = str(entry.get("command") or "").strip().lower()
+    cmd = Path(str(entry.get("command") or "").strip()).name.lower()
     raw_args = entry.get("args") or []
     args = [str(item) for item in raw_args if isinstance(item, (str, int))]
-    if cmd != "npx" or not any(arg in ("-y", "--yes") for arg in args):
+    if cmd not in ("npx", "npx.cmd") or not _has_npx_yes_flag(args):
         return []
-    pkg_args = [arg for arg in args if not arg.startswith("-")]
-    if pkg_args and UNPINNED_NPX_RE.match(pkg_args[0]):
-        return [
-            AuditFinding("HIGH", "mcp-security", rel_path, 1, f"MCP server '{name}' uses unpinned `npx -y {pkg_args[0]}` (pin exact @version)")
-        ]
+    for pkg in _extract_npx_packages(args):
+        if UNPINNED_NPX_RE.match(pkg):
+            return [
+                AuditFinding("HIGH", "mcp-security", rel_path, 1, f"MCP server '{name}' uses unpinned `npx -y {pkg}` (pin exact @version)")
+            ]
     return []
 
 
@@ -247,10 +278,15 @@ def _parse_skill_front_matter(rel_path: str, text: str) -> tuple[dict[str, Any] 
 
 
 def _check_skill_links(skill_path: Path, rel_path: str, body: str) -> list[AuditFinding]:
-    """Verify every `./...` relative link in a `SKILL.md` resolves inside the skill folder."""
+    """Verify every local link in a `SKILL.md` resolves inside the skill folder."""
     findings: list[AuditFinding] = []
     for link_match in REL_LINK_RE.finditer(body):
-        rel_target = link_match.group(1)
+        rel_target = link_match.group(1).strip()
+        if rel_target.startswith(("http://", "https://", "mailto:", "conversation://", "file://")):
+            continue
+        if rel_target.startswith("/") or ".." in Path(rel_target).parts:
+            findings.append(AuditFinding("MEDIUM", "skill-compliance", rel_path, 1, f"out-of-scope link '{rel_target}' escapes skill directory"))
+            continue
         resolved = (skill_path.parent / rel_target).resolve()
         if not is_within_root(resolved, skill_path.parent) or not resolved.exists():
             findings.append(

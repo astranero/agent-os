@@ -22,7 +22,7 @@ from pathlib import Path
 from agent_os import shell_safety
 
 TROJAN_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\u061c\U000e0000-\U000e007f]")
-JS_TEST_SKIP_RE = re.compile(r"\b(?:it|test|describe)\.(?:skip|only)\s*\(|\b(?:xit|xdescribe)\s*\(")
+JS_TEST_SKIP_RE = re.compile(r"\b(?:it|test|describe)\.(?:skip|only|todo)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(")
 PY_BLANKET_IGNORE_RE = re.compile(
     r"^#\s*(?:(?:(?:ruff|flake8):\s*)?noqa(?:\s*$|\s+#)|type:\s*ignore(?!\s*\[)(?:\s*$|\s+.*$))",
     re.IGNORECASE,
@@ -93,8 +93,12 @@ def _node_ast_hazards(node: ast.AST, is_test_file: bool) -> list[str]:
         return []
     if isinstance(node, ast.Assert) and _is_tautological_assert(node):
         return [f"line {node.lineno}: tautological assertion always passes"]
-    if isinstance(node, ast.Call) and _is_tautological_call(node):
-        return [f"line {node.lineno}: tautological assertion always passes"]
+    if isinstance(node, ast.Call):
+        if _is_tautological_call(node):
+            return [f"line {node.lineno}: tautological assertion always passes"]
+        target_name = _call_target_name(node.func)
+        if target_name == "skipTest" or (isinstance(node.func, ast.Attribute) and ast.unparse(node.func) == "pytest.skip"):
+            return [f"line {node.lineno}: imperative test skip weakens verification"]
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return _find_skip_decorators(node)
     return []

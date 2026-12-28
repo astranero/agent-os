@@ -248,11 +248,11 @@ def _stale_age_days(raw_ts: Any, now: float) -> int | None:
 def _stale_feed_issue(data: dict[str, Any], now: float, schedule: str) -> DoctorCheck | None:
     """Return a `WARN` check if `update-state.json` records an error or stale feed, else None."""
     last_status = str(data.get("last_status") or "")
-    if last_status in ("error", "failed"):
+    if last_status in ("error", "failed", "partial", "never_run") or not data.get("last_run_at"):
         return DoctorCheck(
             "repo-guard:freshness",
             "WARN",
-            f"last repo-guard security update status is '{last_status}' (schedule={schedule})",
+            f"repo-guard security update status is '{last_status or 'never_run'}' (schedule={schedule})",
             guidance="Run `repo-guard update` to refresh threat-intel feeds",
         )
     run_age = _stale_age_days(data.get("last_run_at"), now)
