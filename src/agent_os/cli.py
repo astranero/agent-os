@@ -47,6 +47,8 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "hook": "Execute lifecycle hook event (pre-tool/post-tool/pre-invocation/stop)",
     "airlock": "Run harnesses inside kernel capability sandbox with brokered secrets and session IFC",
     "jittest": "Run ACH diff-scoped mutation gate, shortcut detector, and trajectory cheat audit",
+    "attest": "Emit signed offline-verifiable DSSE / in-toto / SLSA v1.2 Verification Receipt",
+    "verify-receipt": "Verify a signed DSSE / in-toto / SLSA v1.2 Verification Receipt offline",
     "claim": "Claim a Ready card for a permitted role with optional worktree",
     "worktree": "Create, list, or cleanly remove isolated git worktrees",
     "watchdog": "Classify active run health and emit escalation packets",
@@ -131,6 +133,16 @@ def _dispatch_jittest(rest: list[str]) -> int:
     return int(jittest_gate.main(rest))
 
 
+def _dispatch_attest(rest: list[str]) -> int:
+    from agent_os import attestation_receipt
+    return int(attestation_receipt.main_attest(rest))
+
+
+def _dispatch_verify_receipt(rest: list[str]) -> int:
+    from agent_os import attestation_receipt
+    return int(attestation_receipt.main_verify_receipt(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -150,6 +162,8 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "hook": _dispatch_hook,
     "airlock": _dispatch_airlock,
     "jittest": _dispatch_jittest,
+    "attest": _dispatch_attest,
+    "verify-receipt": _dispatch_verify_receipt,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),

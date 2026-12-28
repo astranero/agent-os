@@ -76,6 +76,17 @@ Adding any future coding harness is a single declarative `HarnessSpec` entry in 
 
 ---
 
+## Frontier Containment, Anti-Reward-Hacking & Signed Receipts
+
+Beyond compiled `.ai/` governance and sub-35ms stdlib-only JSON Hook IR (`PyYAML` excluded from hook runtime), Agent OS ships three defense-in-depth verification and containment planes:
+
+- **Kernel Capability Airlock (`agent-os airlock`):** Runs unmodified coding harnesses inside macOS Seatbelt (`/usr/bin/sandbox-exec`) or Linux `nono` / `bwrap` (blocking `~/.ssh`, `~/.aws`, outside writes, and Linux D-Bus/systemd Unix sockets), replaces env secrets with opaque placeholders swapped by a `127.0.0.1` 256-bit authenticated Credential Broker, and enforces a persistent SQLite **Session-Scoped IFC Store** (Meta Rule of Two + APPA prospective gate, `0.52 ms` p50).
+- **ACH JiTTest Mutation Gate & Trajectory Audit (`agent-os jittest`):** Synthesizes targeted AST mutations on changed Python code inside an isolated shadow copy to expose test theater, flags RLVR extensional hardcoding / `__eq__` cheats, and audits JSONL execution transcripts for verifier probing, test tampering, and iterative evasion.
+- **Cryptographic Verification Receipts (`agent-os attest` & `agent-os verify-receipt`):** Emits offline-verifiable **DSSE / in-toto v1 / SLSA v1.2** envelopes signed via ECDSA P-256 (`openssl`) or HMAC-SHA256, plus starter OPA/Witness Rego policies, a drop-in GitHub Action (`.github/actions/agent-os-gate/`), and a Homebrew formula (`packaging/homebrew/agent-os.rb`).
+- **Closed-Loop Tricorder Pruning (`agent-os patterns audit-fp`):** Retires superseded prose rules and stale pattern entries automatically to prevent `AGENTS.md` context bloat.
+
+---
+
 ## Per-Repo Setup: Thin Default vs. Vendored Tools
 
 Agent OS defaults to **thin mode** so TypeScript, Go, Rust, or polyglot repos stay completely free of vendored Python scripts:
