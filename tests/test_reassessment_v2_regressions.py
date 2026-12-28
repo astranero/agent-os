@@ -222,7 +222,7 @@ class TestReassessmentV2Regressions(unittest.TestCase):
 
     def test_p14_thin_compiler_profile_hardening_and_bootstrap_atomicity(self) -> None:
         import yaml
-        from agent_os import bootstrap_project, compile_providers, profile
+        from agent_os import bootstrap_project, profile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -264,6 +264,29 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             )
             with self.assertRaises(profile.ProfileSecurityError):
                 profile.apply_profile(p_url_cred, home=root / "h2", dry_run=True)
+
+    def test_p21_ci_action_constitution_and_bytecode_hygiene(self) -> None:
+        from agent_os import cli
+
+        action = (ROOT / ".github" / "actions" / "agent-os-gate" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("agent_os_ref:", action)
+        self.assertIn("signing_key_path:", action)
+        self.assertNotIn("agent-os.git@main", action)
+        self.assertIn('ATTEST_ARGS+=("--key" "$AO_SIGNING_KEY")', action)
+        self.assertIn('VERIFY_ARGS+=("--jittest")', action)
+
+        const = (ROOT / ".ai" / "principles" / "constitution.md").read_text(encoding="utf-8")
+        self.assertIn("astranero", const)
+        self.assertNotIn("Kozheen", const)
+
+        prev = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = False
+            rc = cli.main(["--version"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(sys.dont_write_bytecode)
+        finally:
+            sys.dont_write_bytecode = prev
 
 
 if __name__ == "__main__":

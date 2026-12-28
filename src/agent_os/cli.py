@@ -198,6 +198,7 @@ def format_top_help() -> str:
 
 def main(arguments: Sequence[str] | None = None) -> int:
     """Dispatch unified `agent-os` CLI invocations to the appropriate package module."""
+    sys.dont_write_bytecode = True
     args = list(sys.argv[1:] if arguments is None else arguments)
     if not args or args[0] in ("-h", "--help"):
         print(format_top_help())

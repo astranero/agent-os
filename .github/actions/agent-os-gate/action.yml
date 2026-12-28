@@ -10,6 +10,10 @@ inputs:
     description: "Repository root directory"
     required: false
     default: "."
+  agent_os_ref:
+    description: "Pinned agent-os git ref (tag or commit SHA) to install"
+    required: false
+    default: "v0.4.0"
   jittest:
     description: "Run ACH diff-scoped JiTTest mutation gate"
     required: false
@@ -18,6 +22,10 @@ inputs:
     description: "Emit a DSSE / in-toto v1 / SLSA v1.2 Verification Receipt via `agent-os attest`"
     required: false
     default: "false"
+  signing_key_path:
+    description: "Optional ECDSA P-256 private key PEM path for `agent-os attest --key` (else set AGENT_OS_RECEIPT_KEY)"
+    required: false
+    default: ""
   receipt_path:
     description: "Optional existing DSSE receipt JSON to verify offline"
     required: false
@@ -46,9 +54,11 @@ runs:
 
     - name: Install agent-os
       shell: bash
+      env:
+        AO_REF: ${{ inputs.agent_os_ref }}
       run: |
         python3 -m pip install --upgrade pip
-        python3 -m pip install "git+https://github.com/astranero/agent-os.git@main"
+        python3 -m pip install "git+https://github.com/astranero/agent-os.git@${AO_REF}"
 
     - name: Run Agent OS Verification Gate
       id: gate
@@ -58,17 +68,31 @@ runs:
         AO_ROOT: ${{ inputs.root }}
         AO_JITTEST: ${{ inputs.jittest }}
         AO_EMIT_RECEIPT: ${{ inputs.emit_receipt }}
+        AO_SIGNING_KEY: ${{ inputs.signing_key_path }}
         AO_RECEIPT: ${{ inputs.receipt_path }}
         AO_PUBKEY: ${{ inputs.public_key_path }}
       run: |
-        agent-os verify --root "$AO_ROOT" --receipt "${RUNNER_TEMP}/verification-receipt.md"
-        if [ "$AO_JITTEST" = "true" ]; then
-          agent-os jittest --root "$AO_ROOT"
-        fi
         if [ "$AO_EMIT_RECEIPT" = "true" ]; then
+          if [ -z "$AO_SIGNING_KEY" ] && [ -z "${AGENT_OS_RECEIPT_KEY:-}" ]; then
+            echo "ERROR: emit_receipt=true requires signing_key_path or AGENT_OS_RECEIPT_KEY env var" >&2
+            exit 2
+          fi
           OUT="${RUNNER_TEMP}/verification-receipt.dsse.json"
-          agent-os attest --root "$AO_ROOT" --output "$OUT"
+          ATTEST_ARGS=("attest" "--root" "$AO_ROOT" "--output" "$OUT")
+          if [ -n "$AO_SIGNING_KEY" ]; then
+            ATTEST_ARGS+=("--key" "$AO_SIGNING_KEY")
+          fi
+          if [ "$AO_JITTEST" = "true" ]; then
+            ATTEST_ARGS+=("--jittest")
+          fi
+          agent-os "${ATTEST_ARGS[@]}"
           echo "receipt_out=${OUT}" >> "$GITHUB_OUTPUT"
+        else
+          VERIFY_ARGS=("verify" "--root" "$AO_ROOT" "--receipt" "${RUNNER_TEMP}/verification-receipt.md")
+          if [ "$AO_JITTEST" = "true" ]; then
+            VERIFY_ARGS+=("--jittest")
+          fi
+          agent-os "${VERIFY_ARGS[@]}"
         fi
         if [ -n "$AO_RECEIPT" ]; then
           if [ -n "$AO_PUBKEY" ]; then

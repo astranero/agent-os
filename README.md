@@ -80,9 +80,9 @@ Adding any future coding harness is a single declarative `HarnessSpec` entry in 
 
 Beyond compiled `.ai/` governance and sub-35ms stdlib-only JSON Hook IR (`PyYAML` excluded from hook runtime), Agent OS ships three defense-in-depth verification and containment planes:
 
-- **Kernel Capability Airlock (`agent-os airlock`):** Runs unmodified coding harnesses inside macOS Seatbelt (`/usr/bin/sandbox-exec`) or Linux `nono` / `bwrap` (blocking `~/.ssh`, `~/.aws`, outside writes, and Linux D-Bus/systemd Unix sockets), replaces env secrets with opaque placeholders swapped by a `127.0.0.1` 256-bit authenticated Credential Broker, and enforces a persistent SQLite **Session-Scoped IFC Store** (Meta Rule of Two + APPA prospective gate, `0.52 ms` p50).
-- **ACH JiTTest Mutation Gate & Trajectory Audit (`agent-os jittest`):** Synthesizes targeted AST mutations on changed Python code inside an isolated shadow copy to expose test theater, flags RLVR extensional hardcoding / `__eq__` cheats, and audits JSONL execution transcripts for verifier probing, test tampering, and iterative evasion.
-- **Cryptographic Verification Receipts (`agent-os attest` & `agent-os verify-receipt`):** Emits offline-verifiable **DSSE / in-toto v1 / SLSA v1.2** envelopes signed via ECDSA P-256 (`openssl`) or HMAC-SHA256, plus starter OPA/Witness Rego policies, a drop-in GitHub Action (`.github/actions/agent-os-gate/`), and a Homebrew formula (`packaging/homebrew/agent-os.rb`).
+- **Kernel Capability Airlock (`agent-os airlock`):** Runs unmodified coding harnesses inside macOS Seatbelt (`/usr/bin/sandbox-exec`) or Linux `nono` / `bwrap` *(optional external Linux backends)* blocking `~/.ssh`, `~/.aws`, outside writes, and Linux D-Bus/systemd Unix sockets, replaces env secrets with opaque placeholders swapped by a `127.0.0.1` 256-bit authenticated Credential Broker, and enforces a persistent SQLite **Session-Scoped IFC Store** (Meta Rule of Two + APPA prospective gate, `0.52 ms` p50).
+- **ACH JiTTest Mutation Gate & Trajectory Audit (`agent-os jittest` & `agent-os verify --jittest`):** Synthesizes targeted AST mutations on changed Python code inside an isolated shadow copy to expose test theater, flags RLVR extensional hardcoding / `__eq__` / `sys.exit(0)` cheats, and audits JSONL execution transcripts for verifier probing, test tampering, and iterative evasion.
+- **Cryptographic Verification Receipts (`agent-os attest` & `agent-os verify-receipt`):** Emits offline-verifiable **DSSE / in-toto v1 / SLSA v1.2** envelopes signed via ECDSA P-256 (`openssl`) or HMAC-SHA256, plus starter OPA/`witness` *(optional external binary)* Rego policies, a drop-in GitHub Action (`.github/actions/agent-os-gate/`), and a pre-release Homebrew formula template (`packaging/homebrew/agent-os.rb`, SHA-256 populated on release tag).
 - **Closed-Loop Tricorder Pruning (`agent-os patterns audit-fp`):** Retires superseded prose rules and stale pattern entries automatically to prevent `AGENTS.md` context bloat.
 
 ---
@@ -164,11 +164,11 @@ agent-os adopt /path/to/existing-repo --owner @you [--vendor-tools]
 agent-os compile [--check] [--targets LIST] [--root DIR]
 
 # Verification, security audit, cards, PRs, patterns, and coordination
-agent-os verify [--junit /tmp/junit.xml] [--receipt /tmp/receipt.md] [--json-out /tmp/verify.json] [--repo-guard-diff RANGE]
+agent-os verify [--junit /tmp/junit.xml] [--receipt /tmp/receipt.md] [--json-out /tmp/verify.json] [--repo-guard-diff RANGE] [--jittest]
 agent-os audit [--json]
 agent-os patterns <add|list|clusters|resolve|mine-transcripts|audit-fp> [options]
-agent-os airlock <run|check|status|declassify> [options]
-agent-os jittest [--root DIR] [--diff BASE] [--transcript PATH] [--json]
+agent-os airlock <run|check|status|declassify|profile> [options]
+agent-os jittest [--root DIR] [--diff RANGE] [--trajectory PATH] [--json]
 agent-os attest [--root DIR] [--key PATH] [--output receipt.dsse.json] [--jittest]
 agent-os verify-receipt receipt.dsse.json [--public-key PATH] [--json]
 agent-os card validate .ai/templates/examples/pilot-create-account.md
