@@ -442,16 +442,11 @@ def audit_git_diff(root: Path, diff_base: str | None = None) -> dict[str, Any]:
 
     if label.endswith("WORKTREE") or label == "INDEX":
         un_files, un_code, un_loc, un_haz, un_adv = _collect_untracked_worktree(root, set(changed_files))
-        changed_files.extend(un_files)
-        code_files += un_code
-        net_loc += un_loc
-        hazards.extend(un_haz)
-        advisories.extend(un_adv)
-
+        changed_files.extend(un_files); code_files += un_code; net_loc += un_loc
+        hazards.extend(un_haz); advisories.extend(un_adv)
     for rel in changed_files:
-        full_path = root / rel
-        if rel.endswith(".py") and full_path.is_file():
-            hazards.extend(_scan_python_file_hazards(full_path, rel))
+        if rel.endswith(".py") and (root / rel).is_file():
+            hazards.extend(_scan_python_file_hazards(root / rel, rel))
 
     return {
         "available": True, "range": label, "files_changed": len(changed_files),
@@ -480,24 +475,7 @@ def run_repo_guard(
     return check, rg_info
 
 
-def build_verification_report(
-    root: Path,
-    *,
-    diff_base: str | None = None,
-    repo_guard_diff: str | None = None,
-    junit_path: Path | None = None,
-    no_repo_guard: bool = False,
-    strict_batch: bool = False,
-) -> dict[str, Any]:
-    """Execute the full verification harness and return a structured report dictionary."""
-    repo_root = Path(root).resolve()
-    test_check, test_stats = _run_tests_stage(repo_root, junit_path)
-    checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
-    diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
-    rg_check, rg_info = run_repo_guard(repo_root, disabled=no_repo_guard, diff_range=repo_guard_diff)
-    if rg_check is not None:
-        checks.append(rg_check)
-
+def _build_unverified_surfaces(rg_info: dict[str, Any], diff_audit: dict[str, Any], test_stats: dict[str, Any]) -> list[str]:
     unverified = [
         "Live GitHub Actions workflow execution, CodeQL analysis, and branch-protection enforcement",
         "Browser rendering, visual layout, and manual interactive exploratory testing",
@@ -509,15 +487,43 @@ def build_verification_report(
         unverified.append("Git diff quality audit (directory is not a git work tree)")
     if test_stats["total"] == 0:
         unverified.append("Automated unit test suite (no tests discovered under tests/)")
+    return unverified
 
-    failed_checks = [c.name for c in checks if c.status == "FAIL"]
-    blocking_diff = bool(diff_audit["hazards"]) or (strict_batch and diff_audit["hard_limit_exceeded"])
-    overall = "FAIL" if (failed_checks or blocking_diff) else "PASS"
-    return {
-        "root": repo_root.as_posix(), "overall_status": overall,
-        "checks": [asdict(c) for c in checks], "tests": test_stats,
-        "diff_audit": diff_audit, "repo_guard": rg_info, "unverified_surface": unverified,
+
+def _run_jittest_check(repo_root: Path, diff_base: str | None) -> tuple[CheckResult, dict[str, Any]]:
+    from agent_os import jittest_gate
+    jit = jittest_gate.run_jittest_gate(repo_root, diff_range=diff_base)
+    chk = CheckResult(
+        "jittest", "agent-os jittest", "PASS" if jit["passed"] else "FAIL",
+        0 if jit["passed"] else 1, int(jit.get("duration_ms", 0)),
+        f"{jit['mutants_killed']}/{jit['mutants_tested']} killed, {len(jit['shortcut_findings'])} shortcut(s)",
+    )
+    return chk, jit
+
+
+def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
+    """Execute the full verification harness and return a structured report dictionary."""
+    repo_root = Path(root).resolve()
+    diff_base = options.get("diff_base")
+    test_check, test_stats = _run_tests_stage(repo_root, options.get("junit_path"))
+    checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
+    diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
+    rg_check, rg_info = run_repo_guard(repo_root, disabled=bool(options.get("no_repo_guard", False)), diff_range=options.get("repo_guard_diff"))
+    if rg_check is not None:
+        checks.append(rg_check)
+    jit_rep: dict[str, Any] | None = None
+    if options.get("run_jittest"):
+        jit_chk, jit_rep = _run_jittest_check(repo_root, diff_base)
+        checks.append(jit_chk)
+    failed = any(c.status == "FAIL" for c in checks) or bool(diff_audit["hazards"]) or (bool(options.get("strict_batch")) and diff_audit["hard_limit_exceeded"])
+    report: dict[str, Any] = {
+        "root": repo_root.as_posix(), "overall_status": "FAIL" if failed else "PASS",
+        "checks": [asdict(c) for c in checks], "tests": test_stats, "diff_audit": diff_audit,
+        "repo_guard": rg_info, "unverified_surface": _build_unverified_surfaces(rg_info, diff_audit, test_stats),
     }
+    if jit_rep is not None:
+        report["jittest"] = jit_rep
+    return report
 
 
 def render_receipt_markdown(report: dict[str, Any]) -> str:
@@ -559,6 +565,7 @@ def build_verify_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json-out", type=Path, default=None, help="write JSON report to PATH")
     parser.add_argument("--no-repo-guard", action="store_true", help="skip optional repo-guard check")
     parser.add_argument("--strict-batch", action="store_true", help="fail when diff exceeds 400 code LOC")
+    parser.add_argument("--jittest", action="store_true", help="run ACH diff-scoped JiTTest mutation gate")
     parser.add_argument("--_run-junit", nargs=2, metavar=("TESTS_DIR", "JUNIT_OUT"), help=argparse.SUPPRESS)
     return parser
 
@@ -568,7 +575,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
     options = build_verify_parser().parse_args(list(arguments) if arguments is not None else None)
     if options._run_junit:
         return run_unittest_junit_internal(Path(options._run_junit[0]), Path(options._run_junit[1]))
-
     report = build_verification_report(
         resolve_project_root(options.root),
         diff_base=options.diff_base,
@@ -576,6 +582,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         junit_path=options.junit.expanduser().resolve() if options.junit is not None else None,
         no_repo_guard=options.no_repo_guard,
         strict_batch=options.strict_batch,
+        run_jittest=options.jittest,
     )
     markdown = render_receipt_markdown(report)
     if options.receipt is not None:

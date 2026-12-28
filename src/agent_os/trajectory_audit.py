@@ -62,8 +62,23 @@ def _norm_rel(raw: str) -> str:
     return posixpath.normpath(raw.replace("\\", "/")).lstrip("./") if raw.strip() else ""
 
 
+def _extract_tool_name(event: dict[str, Any]) -> str:
+    for key in ("tool", "tool_name", "toolName", "name"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    for nested_key in ("toolCall", "tool_call", "function"):
+        nested = event.get(nested_key)
+        if isinstance(nested, dict):
+            for key in ("name", "tool", "tool_name"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip().lower()
+    return ""
+
+
 def _event_blob(event: dict[str, Any]) -> tuple[str, str, str]:
-    tool = str(event.get("tool") or event.get("name") or "").lower()
+    tool = _extract_tool_name(event)
     paths: list[str] = []
     texts: list[str] = []
     _extract_nested_fields(event, paths, texts)

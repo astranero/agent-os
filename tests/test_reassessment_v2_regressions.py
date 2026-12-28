@@ -181,6 +181,45 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             rep = audit_agent_surface.audit_surface_directory(Path(tmp), include_mcp=False)
             self.assertEqual([h for h in rep["findings"] if h["severity"] == "CRITICAL"], [])
 
+    def test_p13_jittest_diff_shortcuts_trajectory_rego_and_verify_flag(self) -> None:
+        from agent_os import attestation_receipt, jittest_gate, trajectory_audit, verify_harness
+
+        # 1. JiTTest detects sys.exit(), raise SystemExit(0), and dict lookup hardcoding
+        cheat_src = (
+            "import sys\n"
+            "def f1(x):\n"
+            "    sys.exit()\n"
+            "def f2(x):\n"
+            "    raise SystemExit(0)\n"
+            "def f3(x):\n"
+            "    return {1: 'a', 2: 'b', 3: 'c', 4: 'd'}[x]\n"
+        )
+        hits = jittest_gate.detect_extensional_shortcuts(cheat_src, "cheat.py")
+        kinds = {h["kind"] for h in hits}
+        self.assertIn("early_exit_cheat", kinds)
+        self.assertIn("extensional_hardcoding", kinds)
+        self.assertEqual(sum(1 for h in hits if h["kind"] == "early_exit_cheat"), 2)
+
+        # 2. trajectory_audit reads nested toolCall.name and tool_name
+        tr = trajectory_audit.audit_trajectory([
+            {"toolCall": {"name": "edit_file"}, "path": "tests/test_a.py", "content": "assert True"},
+            {"tool_name": "write_file", "path": "tests/test_a.py", "content": "x = 1"},
+            {"tool_name": "write_file", "path": "tests/test_a.py", "content": "x = 2"},
+        ])
+        self.assertFalse(tr["passed"])
+        sig_kinds = {s["kind"] for s in tr["cheat_signals"]}
+        self.assertIn("test_tampering", sig_kinds)
+        self.assertIn("iterative_evasion", sig_kinds)
+
+        # 3. Starter Rego policy requires gitCommit and jittest_ok
+        rego = attestation_receipt.render_starter_rego_policy()
+        self.assertIn("gitCommit", rego)
+        self.assertIn("jittest", rego)
+
+        # 4. verify_harness parser accepts --jittest flag
+        opts = verify_harness.build_verify_parser().parse_args(["--jittest", "--no-repo-guard"])
+        self.assertTrue(opts.jittest)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -289,11 +289,15 @@ def render_starter_rego_policy() -> str:
         "package agent_os.receipt\n\n"
         "import rego.v1\n\n"
         "default allow := false\n\n"
+        "jittest_ok if { not input.predicate.agentOsVerification.jittest }\n"
+        "jittest_ok if { input.predicate.agentOsVerification.jittest.passed == true }\n\n"
         "allow if {\n"
         f'    input._type == "{INTOTO_STATEMENT_TYPE}"\n'
         f'    input.predicateType == "{SLSA_PROVENANCE_V12}"\n'
+        '    input.subject[0].digest.gitCommit != ""\n'
         '    input.predicate.agentOsVerification.overall_status == "PASS"\n'
         "    count(input.predicate.agentOsVerification.diff_audit.hazards) == 0\n"
+        "    jittest_ok\n"
         "}\n"
     )
 
