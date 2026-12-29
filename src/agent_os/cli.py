@@ -23,6 +23,7 @@ Commands:
     worktree  Create, list, or safely clean isolated git worktrees
     watchdog  Evaluate run liveness and emit Kill-and-Recover escalation packets
     status    Inspect active and historical coordinator runs
+    telemetry Inspect step-level trace waterfalls, failure funnels, and OTLP exports
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "worktree": "Create, list, or cleanly remove isolated git worktrees",
     "watchdog": "Classify active run health and emit escalation packets",
     "status": "Show tracked coordinator run ledgers",
+    "telemetry": "Inspect step-level trace waterfalls, failure funnels, and OTLP exports",
 }
 
 
@@ -148,6 +150,11 @@ def _dispatch_verify_receipt(rest: list[str]) -> int:
     return int(attestation_receipt.main_verify_receipt(rest))
 
 
+def _dispatch_telemetry(rest: list[str]) -> int:
+    from agent_os import telemetry_cli
+    return int(telemetry_cli.main(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -169,6 +176,7 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "jittest": _dispatch_jittest,
     "attest": _dispatch_attest,
     "verify-receipt": _dispatch_verify_receipt,
+    "telemetry": _dispatch_telemetry,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),
