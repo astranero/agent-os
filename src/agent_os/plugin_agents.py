@@ -125,24 +125,28 @@ def _validate_role_tools(names: set[str], seen: set[str]) -> list[str]:
     return []
 
 
+def _validate_tool_item(item: Any, seen: set[str], *, strict_s1: bool) -> list[str]:
+    if not isinstance(item, str) or not item.strip():
+        return ["tools entries must be non-empty strings"]
+    errors = [f"duplicate tool '{item}' in tools list"] if item in seen else []
+    seen.add(item)
+    if item in DEPRECATED_TOOLS:
+        errors.append(f"deprecated tool '{item}' is forbidden (no-op in agy)")
+    elif strict_s1 and item not in ALLOWED_TOOLS:
+        errors.append(f"tool '{item}' is outside allowed harness toolset")
+    return errors
+
+
 def _validate_tools(meta: dict[str, Any], names: set[str], *, strict_s1: bool) -> tuple[list[str], set[str]]:
     if not strict_s1 and "tools" not in meta:
         return [], set()
     raw = meta.get("tools")
     if not isinstance(raw, list) or not raw:
         return ["tools must be a non-empty list of allowed tool names"], set()
-    errors, seen = [], set()
+    errors: list[str] = []
+    seen: set[str] = set()
     for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            errors.append("tools entries must be non-empty strings")
-            continue
-        if item in seen:
-            errors.append(f"duplicate tool '{item}' in tools list")
-        seen.add(item)
-        if item in DEPRECATED_TOOLS:
-            errors.append(f"deprecated tool '{item}' is forbidden (no-op in agy)")
-        elif strict_s1 and item not in ALLOWED_TOOLS:
-            errors.append(f"tool '{item}' is outside allowed harness toolset")
+        errors.extend(_validate_tool_item(item, seen, strict_s1=strict_s1))
     if strict_s1:
         if "finish" not in seen:
             errors.append("tools must include 'finish' (required for structured output)")
