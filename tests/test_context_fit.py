@@ -91,5 +91,129 @@ class ContextBudgetPolicyAndTokenizerTests(unittest.TestCase):
         self.assertEqual((cf.count_file_tokens(yaml_file, prefer_bpe=False), cf.count_file_tokens(bin_file, prefer_bpe=False)), (100, 0))
 
 
+class CatalogContextFitEvaluationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve() / "case0"
+        self.tel_dir = Path(self._tmp.name).resolve() / "_telemetry"
+        env_patch = mock.patch.dict("os.environ", {"AGENT_OS_TELEMETRY_DIR": str(self.tel_dir), "AGENT_OS_TELEMETRY": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self._idx = 0
+
+    def _fresh_root(self) -> Path:
+        self._idx += 1
+        self.root = Path(self._tmp.name).resolve() / f"case{self._idx}"
+        return self.root
+
+    def _write(self, rel: str, content: str) -> Path:
+        target = self.root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def _make_catalog(self, services: list[tuple[str, list[str], list[str]]]) -> None:
+        self._fresh_root()
+        self._write(
+            "catalog-info.yaml",
+            "apiVersion: backstage.io/v1alpha1\nkind: System\nmetadata: {name: core}\nspec: {owner: team}\n---\n"
+            "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata: {name: svcs}\n"
+            "spec: {type: file, targets: [./services/*/catalog-info.yaml]}\n",
+        )
+        readme = "# svc\n" + "".join(f"## {s}\nOk.\n" for s in ("Purpose", "Owns data", "Provides", "Consumes", "Invariants", "Failure modes", "Run/Test"))
+        for name, provides, consumes in services:
+            ann = ", annotations: {agent-os.dev/base-url-env: API_URL}" if consumes else ""
+            docs = [
+                f"apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata: {{name: {name}{ann}}}\n"
+                f"spec: {{type: service, lifecycle: experimental, owner: team, system: core, providesApis: {provides}, consumesApis: {consumes}}}\n"
+            ]
+            for api in provides:
+                docs.append(
+                    f"apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata: {{name: {api}}}\n"
+                    f"spec: {{type: openapi, lifecycle: experimental, owner: team, system: core, definition: {{$text: ./contracts/{api}.yaml}}}}\n"
+                )
+                self._write(f"services/{name}/contracts/{api}.yaml", "openapi: 3.1.0\ninfo: {title: T, version: 0.1.0}\npaths: {}\n")
+            self._write(f"services/{name}/catalog-info.yaml", "---\n".join(docs))
+            self._write(f"services/{name}/README.md", readme)
+
+    def _pad_service_to(self, name: str, target_tokens: int) -> None:
+        base = cf.evaluate_catalog_fit(self.root, prefer_bpe=False).services[0].service_tokens
+        self._write(f"services/{name}/src/pad.py", "a" * int((target_tokens - base) * 3.2))
+
+    def test_service_token_boundaries_dense_yaml_and_exclusions(self) -> None:
+        self._make_catalog([("alpha", ["alpha-http"], [])])
+        self._write("services/alpha/uv.lock", "z" * 400_000)
+        self._write("services/alpha/dist/bundle.js", "z" * 400_000)
+        self._pad_service_to("alpha", 25000)
+        rep = cf.evaluate_catalog_fit(self.root, prefer_bpe=False)
+        self.assertEqual((rep.status, rep.passed, rep.services[0].service_tokens), ("green", True, 25000))
+
+        pad = self.root / "services/alpha/src/pad.py"
+        pad.write_text(pad.read_text(encoding="utf-8") + "a" * 4, encoding="utf-8")
+        self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, "amber")
+
+        pad.unlink()
+        self._pad_service_to("alpha", 50000)
+        self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, "amber")
+        pad.write_text(pad.read_text(encoding="utf-8") + "a" * 4, encoding="utf-8")
+        rep_red = cf.evaluate_catalog_fit(self.root, prefer_bpe=False)
+        self.assertEqual((rep_red.status, rep_red.passed), ("red", False))
+
+        pad.unlink()
+        self._write("services/alpha/config/dense.yaml", "k" * 100_000)
+        dense = cf.evaluate_catalog_fit(self.root, prefer_bpe=False)
+        self.assertEqual((dense.status, dense.passed), ("amber", True))
+        self.assertGreater(dense.services[0].service_tokens, 35700)
+        self.assertIn("alpha", cf.render_fit_report(dense))
+
+    def test_public_surface_fan_out_fan_in_and_system_boundaries(self) -> None:
+        self._make_catalog([("pub", ["pub-http"], [])])
+        self._write("services/pub/contracts/pub-http.yaml", "x" * 10_000)
+        self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, "amber")
+        self._write("services/pub/contracts/pub-http.yaml", "x" * 15_000)
+        rep_pub = cf.evaluate_catalog_fit(self.root, prefer_bpe=False)
+        self.assertEqual((rep_pub.status, rep_pub.passed), ("red", False))
+        self.assertTrue(any(f.metric == "public_surface_tokens" and f.status == "red" for f in rep_pub.findings))
+
+        providers = [(f"p{i}", [f"p{i}-api"], []) for i in range(6)]
+        self._make_catalog([*providers, ("gw", [], [f"p{i}-api" for i in range(5)])])
+        self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, "green")
+        self._make_catalog([*providers, ("gw", [], [f"p{i}-api" for i in range(6)])])
+        rep_fo = cf.evaluate_catalog_fit(self.root, prefer_bpe=False)
+        self.assertEqual((rep_fo.status, rep_fo.passed), ("red", False))
+        self.assertTrue(any(f.target == "gw" and f.metric == "fan_out" for f in rep_fo.findings))
+
+        for n, expected in ((5, "green"), (6, "amber"), (8, "amber"), (9, "red")):
+            self._make_catalog([("core-auth", ["auth-api"], []), *[(f"c{i}", [], ["auth-api"]) for i in range(n)]])
+            self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, expected, f"fan_in={n}")
+
+        for n, expected in ((15, "green"), (16, "red")):
+            self._make_catalog([(f"s{i}", [f"s{i}-api"], []) for i in range(n)])
+            self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, expected, f"services={n}")
+
+    def test_gate_context_fit_span_and_fit_red_category(self) -> None:
+        from agent_os import telemetry
+
+        self._make_catalog([("small", ["small-http"], [])])
+        self.assertTrue(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).passed)
+        self._write("services/small/src/huge.py", "x" * 170_000)
+        self.assertFalse(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).passed)
+
+        fit_spans = [s for s in telemetry.read_spans(self.tel_dir) if s["attributes"]["agent_os.stage"] == "gate.context_fit"]
+        self.assertEqual(len(fit_spans), 2)
+        self.assertEqual((fit_spans[0]["status"], fit_spans[0]["attributes"]["agent_os.fit.status"]), ("ok", "green"))
+        self.assertEqual((fit_spans[1]["status"], fit_spans[1]["attributes"]["agent_os.failure_category"], fit_spans[1]["attributes"]["agent_os.service"]), ("error", "fit_red", "small"))
+        self.assertGreater(fit_spans[1]["attributes"]["agent_os.fit.max_service_tokens"], 50000)
+        for sp in fit_spans:
+            self.assertEqual(telemetry.validate_span(sp), [])
+        # Fail-open check with read-only telemetry store
+        self.tel_dir.chmod(0o500)
+        try:
+            self.assertFalse(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).passed)
+        finally:
+            self.tel_dir.chmod(0o700)
+
+
 if __name__ == "__main__":
     unittest.main()

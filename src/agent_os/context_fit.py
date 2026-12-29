@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import importlib
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from agent_os import resources
+from agent_os import paths, resources, service_catalog, telemetry
 
 POLICY_REL_PATH = ".ai/policies/context-budget.yaml"
 CODE_EXTENSIONS = frozenset({
@@ -205,3 +205,194 @@ def count_file_tokens(path: Path, *, policy: ContextBudgetPolicy | None = None, 
     except OSError:
         return 0
     return 0 if b"\x00" in raw_bytes[:4096] else count_tokens(raw_bytes.decode("utf-8", errors="replace"), path=path, policy=policy, prefer_bpe=prefer_bpe)
+
+
+_STATUS_RANK: dict[str, int] = {"green": 0, "amber": 1, "red": 2}
+_STATUS_ICON: dict[str, str] = {"green": "GREEN", "amber": "AMBER", "red": "RED"}
+
+
+@dataclass(frozen=True)
+class FitFinding:
+    """One amber warning or red failure produced by the context-fit gate."""
+
+    scope: str
+    target: str
+    metric: str
+    status: str
+    actual: int
+    limit: int
+    message: str
+
+
+@dataclass(frozen=True)
+class ServiceFitResult:
+    """Context-fit evaluation for one Component (service)."""
+
+    name: str
+    system: str | None
+    status: str
+    service_tokens: int
+    public_surface_tokens: int
+    file_count: int
+    fan_out: int
+    fan_in: int
+    findings: tuple[FitFinding, ...]
+
+
+@dataclass(frozen=True)
+class SystemFitResult:
+    """Context-fit evaluation for one System."""
+
+    name: str
+    status: str
+    service_count: int
+    services_max: int
+    findings: tuple[FitFinding, ...]
+
+
+@dataclass(frozen=True)
+class CatalogFitReport:
+    """Full context-fit report across all services and systems in a catalog."""
+
+    root: str
+    status: str
+    passed: bool
+    counter_method: str
+    calibration_factor: float
+    services: tuple[ServiceFitResult, ...]
+    systems: tuple[SystemFitResult, ...]
+    findings: tuple[FitFinding, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _worst_status(statuses: list[str]) -> str:
+    return max(statuses, key=lambda s: _STATUS_RANK.get(s, 0), default="green")
+
+
+def _collect_service_files(index: service_catalog.CatalogIndex, svc: service_catalog.ServiceRecord) -> list[Path]:
+    seen: dict[Path, Path] = {}
+    base = svc.service_dir.resolve()
+    if base.is_dir() and paths.is_within_root(base, index.root):
+        for entry in sorted(base.rglob("*")):
+            if entry.is_file() and paths.is_within_root(entry, index.root) and not is_excluded_path(entry.relative_to(base)):
+                seen[entry.resolve()] = entry
+    for api_name in svc.provides_apis:
+        api = index.apis.get(api_name)
+        if api and api.definition_path and api.definition_path.is_file() and paths.is_within_root(api.definition_path, index.root):
+            seen[api.definition_path.resolve()] = api.definition_path
+    return sorted(seen.values())
+
+
+def _count_public_surface(
+    index: service_catalog.CatalogIndex, svc: service_catalog.ServiceRecord, policy: ContextBudgetPolicy, prefer_bpe: bool
+) -> int:
+    total, seen_files = 0, set()
+    if svc.readme_path and svc.readme_path.is_file() and paths.is_within_root(svc.readme_path, index.root):
+        seen_files.add(svc.readme_path.resolve())
+        total += count_file_tokens(svc.readme_path, policy=policy, prefer_bpe=prefer_bpe)
+    for api_name in svc.provides_apis:
+        api = index.apis.get(api_name)
+        if api is None:
+            continue
+        if api.definition_path and api.definition_path.is_file() and paths.is_within_root(api.definition_path, index.root):
+            if (resolved := api.definition_path.resolve()) not in seen_files:
+                seen_files.add(resolved)
+                total += count_file_tokens(api.definition_path, policy=policy, prefer_bpe=prefer_bpe)
+        elif isinstance(api.entity.spec.get("definition"), str):
+            total += count_tokens(api.entity.spec["definition"], file_type="structured", policy=policy, prefer_bpe=prefer_bpe)
+    return total
+
+
+def _band_finding(
+    target_ref: tuple[str, str], metric: str, actual: int, bounds: tuple[int | None, int], label: str
+) -> FitFinding | None:
+    scope, target = target_ref
+    warn_max, hard_max = bounds
+    if actual > hard_max:
+        return FitFinding(scope, target, metric, "red", actual, hard_max, f"{target}: {label} {actual} exceeds hard limit {hard_max}")
+    if warn_max is not None and actual > warn_max:
+        return FitFinding(scope, target, metric, "amber", actual, warn_max, f"{target}: {label} {actual} exceeds target {warn_max} (max {hard_max})")
+    return None
+
+
+def evaluate_service_fit(
+    index: service_catalog.CatalogIndex, service_name: str, *, policy: ContextBudgetPolicy | None = None, prefer_bpe: bool = True
+) -> ServiceFitResult:
+    """Evaluate whole-service tokens, public surface, fan-out, and fan-in for one service."""
+    if (svc := index.services.get(service_name)) is None:
+        raise service_catalog.CatalogError(f"unknown service '{service_name}'")
+    cfg = policy or load_budget_policy(index.root)
+    files = _collect_service_files(index, svc)
+    svc_tokens = sum(count_file_tokens(f, policy=cfg, prefer_bpe=prefer_bpe) for f in files)
+    pub_tokens = _count_public_surface(index, svc, cfg, prefer_bpe)
+    fan_out, fan_in = len(svc.consumes_apis), len(svc.consumed_by_services)
+    ref = ("component", svc.name)
+    checks = (
+        _band_finding(ref, "service_tokens", svc_tokens, (cfg.green_max, cfg.amber_max), "whole-service tokens"),
+        _band_finding(ref, "public_surface_tokens", pub_tokens, (cfg.public_surface_default_max, cfg.public_surface_hard_max), "public-surface tokens"),
+        _band_finding(ref, "fan_out", fan_out, (None, cfg.consumes_apis_max), "consumesApis fan-out"),
+        _band_finding(ref, "fan_in", fan_in, (cfg.consumed_by_warn, cfg.consumed_by_max), "consumedBy fan-in"),
+    )
+    findings = tuple(f for f in checks if f is not None)
+    return ServiceFitResult(svc.name, svc.system, _worst_status([f.status for f in findings]), svc_tokens, pub_tokens, len(files), fan_out, fan_in, findings)
+
+
+def _evaluate_system_fit(sys_rec: service_catalog.SystemRecord, cfg: ContextBudgetPolicy) -> SystemFitResult:
+    finding = _band_finding(("system", sys_rec.name), "system_services", len(sys_rec.services), (None, cfg.system_services_max), "services in system")
+    return SystemFitResult(sys_rec.name, finding.status if finding else "green", len(sys_rec.services), cfg.system_services_max, (finding,) if finding else ())
+
+
+def _primary_fit_service(report: CatalogFitReport, red: list[FitFinding]) -> str | None:
+    for finding in red:
+        if finding.scope == "component":
+            return finding.target
+    return report.services[0].name if len(report.services) == 1 else None
+
+
+def _record_fit_span(sp: telemetry.Span, report: CatalogFitReport) -> None:
+    red = [f for f in report.findings if f.status == "red"]
+    amber = [f for f in report.findings if f.status == "amber"]
+    svc_toks = [s.service_tokens for s in report.services]
+    pub_toks = [s.public_surface_tokens for s in report.services]
+    sp.update({
+        "agent_os.fit.status": report.status, "agent_os.fit.counter_method": report.counter_method,
+        "agent_os.fit.service_count": len(report.services), "agent_os.fit.system_count": len(report.systems),
+        "agent_os.fit.total_service_tokens": sum(svc_toks),
+        "agent_os.fit.max_service_tokens": max(svc_toks, default=0),
+        "agent_os.fit.max_public_surface_tokens": max(pub_toks, default=0),
+        "agent_os.fit.red_count": len(red), "agent_os.fit.amber_count": len(amber),
+    })
+    if (target_svc := _primary_fit_service(report, red)) is not None:
+        sp.set("agent_os.service", target_svc)
+    if red:
+        sp.fail("fit_red", error_type="ContextFitExceeded", message=red[0].message)
+
+
+def evaluate_catalog_fit(
+    target: service_catalog.CatalogIndex | service_catalog.Catalog | Path | str, *,
+    policy: ContextBudgetPolicy | None = None, prefer_bpe: bool = True,
+) -> CatalogFitReport:
+    """Evaluate context-fit budgets across an entire catalog and emit a `gate.context_fit` span."""
+    with telemetry.span("gate.context_fit") as sp:
+        index = target if isinstance(target, service_catalog.CatalogIndex) else service_catalog.build_index(target)
+        cfg = policy or load_budget_policy(index.root)
+        svc_results = tuple(evaluate_service_fit(index, name, policy=cfg, prefer_bpe=prefer_bpe) for name in sorted(index.services))
+        sys_results = tuple(_evaluate_system_fit(index.systems[name], cfg) for name in sorted(index.systems))
+        findings = tuple(f for item in (*svc_results, *sys_results) for f in item.findings)
+        status = _worst_status([*(s.status for s in svc_results), *(s.status for s in sys_results)])
+        report = CatalogFitReport(index.root.as_posix(), status, status != "red", active_counter_method(cfg, prefer_bpe=prefer_bpe), cfg.calibration_factor, svc_results, sys_results, findings)
+        _record_fit_span(sp, report)
+        return report
+
+
+def render_fit_report(report: CatalogFitReport) -> str:
+    """Render a concise terminal summary of context-fit evaluations."""
+    lines = [f"Context fit: {_STATUS_ICON.get(report.status, report.status.upper())} (counter={report.counter_method}, services={len(report.services)}, systems={len(report.systems)})"]
+    lines.extend(
+        f"  - {s.name} [{_STATUS_ICON[s.status]}]: tokens={s.service_tokens}, public={s.public_surface_tokens}, fan_out={s.fan_out}, fan_in={s.fan_in}"
+        for s in report.services
+    )
+    lines.extend(f"  ! [{_STATUS_ICON[f.status]}] {f.message}" for f in report.findings)
+    return "\n".join(lines)
