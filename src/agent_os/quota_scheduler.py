@@ -18,18 +18,27 @@ import yaml
 from agent_os import resources, telemetry
 
 POLICY_REL_PATH = ".ai/policies/model-routing.yaml"
-ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07]*\x07)")
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|\([A-Za-z0-9])")
 SPINNER_RE = re.compile(r"^[\u2800-\u28ff\s]+")
-PCT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
-SPACE_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?\s+([A-Za-z0-9_/+:-]+)$")
+PCT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%(?:\s|$|\()")
+OFFSET_TZ_RE = re.compile(r"^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+SPACE_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?\s+([A-Za-z0-9_/+:-]+)(?:\s+\([^)]*\))?$"
+)
 ROW_FALLBACK_RE = re.compile(
-    r"^(.*?)\s+(weekly\s+limit\s+remaining|five\s+hour\s+limit\s+remaining|5-?hour\s+limit\s+remaining)\s+(\S+)(?:\s+(.*))?$",
+    r"^(.*?)\s+"
+    r"(weekly(?:\s+limit(?:\s+remaining)?)?|five\s+hour(?:\s+limit(?:\s+remaining)?)?|"
+    r"5-?hour(?:\s+limit(?:\s+remaining)?)?|5h|7d)"
+    r"\s+(\S+)(?:\s+(.*))?$",
     re.IGNORECASE,
 )
 TZ_OFFSETS: dict[str, int] = {
-    "UTC": 0, "GMT": 0, "WET": 0, "WEST": 60, "CET": 60, "CEST": 120,
-    "EET": 120, "EEST": 180, "EST": -300, "EDT": -240, "CST": -360,
-    "CDT": -300, "MST": -420, "MDT": -360, "PST": -480, "PDT": -420,
+    "UTC": 0, "GMT": 0, "WET": 0, "WEST": 60, "BST": 60, "CET": 60, "CEST": 120,
+    "EET": 120, "EEST": 180, "IST": 330, "SGT": 480, "HKT": 480, "JST": 540,
+    "KST": 540, "AEST": 600, "AEDT": 660, "NZST": 720, "NZDT": 780, "AST": -240,
+    "ADT": -180, "EST": -300, "EDT": -240, "CST": -360, "CDT": -300,
+    "MST": -420, "MDT": -360, "PST": -480, "PDT": -420, "AKST": -540,
+    "AKDT": -480, "HST": -600,
 }
 
 
@@ -101,12 +110,15 @@ class QuotaDecision:
 
 
 def _parse_tz(tz_token: str) -> timezone | ZoneInfo | None:
-    if tz_token.upper() in TZ_OFFSETS:
-        return timezone(timedelta(minutes=TZ_OFFSETS[tz_token.upper()]))
-    if re.match(r"^[+-]\d{2}:?\d{2}$", tz_token):
-        c = tz_token.replace(":", "")
-        sign = 1 if c[0] == "+" else -1
-        return timezone(timedelta(minutes=sign * (int(c[1:3]) * 60 + int(c[3:5]))))
+    upper = tz_token.upper()
+    if upper in TZ_OFFSETS:
+        return timezone(timedelta(minutes=TZ_OFFSETS[upper]))
+    offset_match = OFFSET_TZ_RE.match(tz_token)
+    if offset_match:
+        sign = 1 if offset_match.group(1) == "+" else -1
+        hours, mins = int(offset_match.group(2)), int(offset_match.group(3) or 0)
+        if hours <= 23 and mins <= 59:
+            return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
     try:
         return ZoneInfo(tz_token)
     except ZoneInfoNotFoundError:
@@ -159,16 +171,19 @@ def _split_usage_row(line: str) -> list[str]:
 
 
 def _clean_usage_line(raw_line: str) -> str:
-    segs = [SPINNER_RE.sub("", s).strip() for s in raw_line.split("\r") if s.strip()]
+    segs = [cleaned for s in raw_line.split("\r") if (cleaned := SPINNER_RE.sub("", s).strip())]
     return segs[-1] if segs else ""
 
 
 def _parse_bucket_value(raw_val: str) -> tuple[float | None, bool]:
     val = raw_val.strip().lower()
-    pct_match = PCT_RE.search(val)
+    pct_match = PCT_RE.match(val)
     if val in ("disabled", "n/a", "unavailable") or pct_match is None:
         return None, True
-    return float(pct_match.group(1)), False
+    pct = float(pct_match.group(1))
+    if not math.isfinite(pct) or pct < 0.0 or pct > 100.0:
+        return None, True
+    return pct, False
 
 
 def _parse_usage_line(raw_line: str) -> QuotaBucket | None:
@@ -236,21 +251,25 @@ def _finite_pct(value: float | None) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _effective_slot_pct(gemini_5h: float | None, claude_5h: float | None, allow_single_family: bool) -> float:
+    g, c = _finite_pct(gemini_5h), _finite_pct(claude_5h)
+    if g is None and c is None:
+        return -1.0
+    if g is None or c is None:
+        return (g if g is not None else float(c)) if allow_single_family else -1.0
+    return min(g, c)
+
+
 def quota_slots(
     gemini_5h: float | None, claude_5h: float | None, max_parallel: int = 4,
     *, pause_threshold: float = 15.0, allow_single_family: bool = False,
 ) -> int:
     """Scale parallel agent slots smoothly `4 -> 2 -> 1 -> 0` from remaining 5-hour quota."""
-    if max_parallel <= 0:
+    thresh = _finite_pct(pause_threshold)
+    if isinstance(max_parallel, bool) or max_parallel <= 0 or thresh is None:
         return 0
-    g, c = _finite_pct(gemini_5h), _finite_pct(claude_5h)
-    if g is None and c is None:
-        return 0
-    if g is None or c is None:
-        eff = (g if g is not None else float(c)) if allow_single_family else -1.0
-    else:
-        eff = min(g, c)
-    if eff < pause_threshold:
+    eff = _effective_slot_pct(gemini_5h, claude_5h, allow_single_family)
+    if eff < thresh:
         return 0
     if eff < 30.0:
         return min(max_parallel, 1)
@@ -265,29 +284,38 @@ def _route_verifier(
     opp_fam, opp_model = str(target["family"]), str(target["model"])
     if snapshot is None or not snapshot.is_family_exhausted(opp_fam):
         return ModelRoute(role="service-verifier", model=opp_model, family=opp_fam)
-    if allow_same_family_fallback:
+    if allow_same_family_fallback and not snapshot.is_family_exhausted(coder_family):
         same = by_coder.get(opp_fam) or target
         return ModelRoute(
             role="service-verifier", model=str(same["model"]), family=coder_family,
             degraded=True, cross_family_unavailable=True, blocked=False,
             reason=f"degraded to same-family verifier: '{opp_fam}' exhausted",
         )
+    reason = (
+        f"both verifier family '{opp_fam}' and fallback '{coder_family}' exhausted"
+        if allow_same_family_fallback
+        else f"opposite verifier family '{opp_fam}' exhausted/disabled"
+    )
     return ModelRoute(
         role="service-verifier", model=opp_model, family=opp_fam,
-        degraded=False, cross_family_unavailable=True, blocked=True,
-        reason=f"opposite verifier family '{opp_fam}' exhausted/disabled",
+        degraded=False, cross_family_unavailable=True, blocked=True, reason=reason,
     )
 
 
 def _route_cross_family_retry(
     role: str, primary: Mapping[str, Any], alt: Mapping[str, Any], attempt: int, snapshot: QuotaSnapshot | None
 ) -> ModelRoute:
-    alt_fam = str(alt["family"])
+    prim_fam, alt_fam = str(primary["family"]), str(alt["family"])
     if snapshot is not None and snapshot.is_family_exhausted(alt_fam):
+        both_out = snapshot.is_family_exhausted(prim_fam)
+        reason = (
+            f"attempt {attempt} blocked: both '{prim_fam}' and cross-family '{alt_fam}' exhausted"
+            if both_out
+            else f"attempt {attempt} cross-family '{alt_fam}' exhausted"
+        )
         return ModelRoute(
-            role=role, model=str(primary["model"]), family=str(primary["family"]),
-            degraded=True, cross_family_unavailable=True,
-            reason=f"attempt {attempt} cross-family '{alt_fam}' exhausted",
+            role=role, model=str(primary["model"]), family=prim_fam,
+            degraded=True, cross_family_unavailable=True, blocked=both_out, reason=reason,
         )
     return ModelRoute(role=role, model=str(alt["model"]), family=alt_fam)
 
@@ -296,14 +324,18 @@ def _fallback_if_exhausted(
     role: str, primary: Mapping[str, Any], alt: Any, snapshot: QuotaSnapshot | None
 ) -> ModelRoute:
     prim_fam = str(primary["family"])
-    if snapshot is None or not snapshot.is_family_exhausted(prim_fam) or not isinstance(alt, Mapping):
+    if snapshot is None or not snapshot.is_family_exhausted(prim_fam):
         return ModelRoute(role=role, model=str(primary["model"]), family=prim_fam)
-    alt_fam = str(alt["family"])
-    if snapshot.is_family_exhausted(alt_fam):
-        return ModelRoute(role=role, model=str(primary["model"]), family=prim_fam)
+    if isinstance(alt, Mapping) and not snapshot.is_family_exhausted(str(alt["family"])):
+        alt_fam = str(alt["family"])
+        return ModelRoute(
+            role=role, model=str(alt["model"]), family=alt_fam,
+            degraded=True, reason=f"primary '{prim_fam}' exhausted; fell back to '{alt_fam}'",
+        )
     return ModelRoute(
-        role=role, model=str(alt["model"]), family=alt_fam,
-        degraded=True, reason=f"primary '{prim_fam}' exhausted; fell back to '{alt_fam}'",
+        role=role, model=str(primary["model"]), family=prim_fam,
+        degraded=False, cross_family_unavailable=True, blocked=True,
+        reason=f"all candidate model families exhausted (primary '{prim_fam}')",
     )
 
 
@@ -352,17 +384,25 @@ def _quota_pause_reason(
     return None, "", reset
 
 
+def _effective_5h(snap: QuotaSnapshot, family: str) -> float | None:
+    return None if snap.is_family_exhausted(family) else snap.remaining_pct(family, "five_hour")
+
+
 def _evaluate_quota(
     family: str, snap: QuotaSnapshot, threshold: float, max_parallel: int, allow_single_family: bool
 ) -> tuple[QuotaDecision, str | None, str]:
     fh, wk = snap.bucket(family, "five_hour"), snap.bucket(family, "weekly")
     rem_5h, rem_wk = _bucket_remaining(fh), _bucket_remaining(wk)
-    slots = quota_slots(
-        snap.remaining_pct("gemini", "five_hour"), snap.remaining_pct("claude", "five_hour"),
-        max_parallel=max_parallel, pause_threshold=threshold, allow_single_family=allow_single_family,
-    )
     err_type, msg, reset = _quota_pause_reason(family, fh, wk, threshold)
     action, reason = ("pause", "quota_pause") if err_type else ("allow", "ok")
+    slots = (
+        0
+        if action == "pause"
+        else quota_slots(
+            _effective_5h(snap, "gemini"), _effective_5h(snap, "claude"),
+            max_parallel=max_parallel, pause_threshold=threshold, allow_single_family=allow_single_family,
+        )
+    )
     return QuotaDecision(action, family, rem_5h, rem_wk, threshold, reset, reason, slots, snap), err_type, msg
 
 
@@ -378,7 +418,10 @@ def check_quota(
     opts = options or QuotaCheckOptions()
     cfg = policy if policy is not None else load_routing_policy()
     thresholds = cfg.get("thresholds") or {}
-    eff_threshold = float(threshold_pct if threshold_pct is not None else thresholds.get("five_hour_pause_pct", 15))
+    raw_threshold = threshold_pct if threshold_pct is not None else thresholds.get("five_hour_pause_pct", 15)
+    eff_threshold = _finite_pct(raw_threshold)
+    if eff_threshold is None or eff_threshold < 0.0 or eff_threshold > 100.0:
+        raise ValueError(f"invalid threshold_pct: {raw_threshold!r} (expected 0..100)")
     eff_max_par = int(opts.max_parallel if opts.max_parallel is not None else thresholds.get("max_parallel_default", 4))
     with telemetry.span("quota.check", card_id=opts.card_id, role=opts.role, model_family=family) as sp:
         try:

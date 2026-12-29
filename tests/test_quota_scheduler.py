@@ -118,6 +118,56 @@ class QuotaSchedulerTests(unittest.TestCase):
         for sp in spans:
             self.assertEqual(telemetry.validate_span(sp), [], sp)
 
+    def test_adversarial_parsing_pause_zero_slots_and_both_families_exhausted(self) -> None:
+        from agent_os import quota_scheduler as qs
+
+        # Out-of-range and garbage percentages fail safe (disabled=True, remaining_pct=None)
+        bad = qs.parse_agy_usage(
+            "Gemini Models  Five Hour Limit Remaining  999%  2026-12-30 00:54 EET\n"
+            "Claude Models  Five Hour Limit Remaining  foo-5%  2026-12-30 00:54 EET\n"
+        )
+        self.assertTrue(bad.bucket("gemini", "five_hour").disabled)
+        self.assertIsNone(bad.remaining_pct("gemini", "five_hour"))
+        self.assertTrue(bad.bucket("claude", "five_hour").disabled)
+        self.assertIsNone(bad.remaining_pct("claude", "five_hour"))
+
+        # Single-space short windows, OSC-ST ANSI codes, and world/UTC+N timestamps
+        compact = qs.parse_agy_usage(
+            "\x1b]0;agy\x1b\\Gemini Models 5h 90% 2026-12-30 00:54 UTC+2 (in 2h)\n"
+            "Claude 7d 40% 2027-01-05 09:00 JST\n"
+        )
+        self.assertEqual(compact.remaining_pct("gemini", "five_hour"), 90.0)
+        self.assertEqual(compact.bucket("gemini", "five_hour").reset_at, "2026-12-29T22:54:00Z")
+        self.assertEqual(compact.remaining_pct("claude", "weekly"), 40.0)
+        self.assertEqual(compact.bucket("claude", "weekly").reset_at, "2027-01-05T00:00:00Z")
+        self.assertEqual(qs.parse_reset_timestamp("2026-12-30 05:30 IST"), "2026-12-30T00:00:00Z")
+
+        # Weekly 0% with 5h=80% MUST pause with slots=0 (never slots=4!)
+        wk0 = qs.parse_agy_usage(
+            "Gemini Models  Weekly Limit Remaining  0%  2027-01-05 07:14 EET\n"
+            "Gemini Models  Five Hour Limit Remaining  80%  2026-12-30 00:54 EET\n"
+            "Claude Models  Weekly Limit Remaining  80%  2027-01-05 07:14 EET\n"
+            "Claude Models  Five Hour Limit Remaining  80%  2026-12-30 00:54 EET\n"
+        )
+        dec = qs.check_quota("gemini", snapshot=wk0)
+        self.assertEqual((dec.action, dec.reason, dec.slots), ("pause", "quota_pause", 0))
+        self.assertEqual(qs.quota_slots(50, 50, pause_threshold=float("nan")), 0)
+        with self.assertRaises(ValueError):
+            qs.check_quota("gemini", threshold_pct=float("nan"), snapshot=wk0)
+
+        # Both families exhausted marks every route blocked=True
+        both0 = qs.parse_agy_usage(
+            "Gemini Models  Weekly Limit Remaining  0%  2027-01-05 07:14 EET\n"
+            "Claude Models  Weekly Limit Remaining  0%  2027-01-05 07:14 EET\n"
+        )
+        policy = qs.load_routing_policy(PROJECT_ROOT / ".ai" / "policies" / "model-routing.yaml")
+        self.assertTrue(qs.route_model("architect", snapshot=both0, policy=policy).blocked)
+        self.assertTrue(qs.route_model("service-coder", attempt=1, snapshot=both0, policy=policy).blocked)
+        self.assertTrue(qs.route_model("service-coder", attempt=3, snapshot=both0, policy=policy).blocked)
+        self.assertTrue(
+            qs.route_model("service-verifier", coder_family="gemini", snapshot=both0, policy=policy, allow_same_family_fallback=True).blocked
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
