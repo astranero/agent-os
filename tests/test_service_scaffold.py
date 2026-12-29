@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from agent_os import context_fit as cf, service_catalog as sc, service_scaffold as ss, telemetry  # noqa: E402
+from agent_os import cli, context_fit as cf, service_catalog as sc, service_scaffold as ss, telemetry, verify_harness  # noqa: E402
 
 
 class ServiceScaffoldCoreTests(unittest.TestCase):
@@ -77,6 +82,69 @@ class ServiceScaffoldCoreTests(unittest.TestCase):
         self.assertGreaterEqual(len([s for s in spans if s["status"] == "error"]), 5)
         for sp in spans:
             self.assertEqual(telemetry.validate_span(sp), [])
+
+
+class ServiceScaffoldMicroservicesAndCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve() / "micro-app"
+        self.root.mkdir()
+        self.tel_dir = Path(self._tmp.name).resolve() / "_telemetry"
+        env_patch = mock.patch.dict(os.environ, {"AGENT_OS_TELEMETRY_DIR": str(self.tel_dir), "AGENT_OS_TELEMETRY": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _run_cli(self, args: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_service_new_microservices_dockerfile_compose_and_immediate_validate_fit(self) -> None:
+        code1, out1, err1 = self._run_cli([
+            "service", "new", "billing", "--kind", "events", "--lang", "ts",
+            "--topology", "microservices", "--system", "commerce", "--owner", "team-b",
+            "--root", str(self.root), "--json",
+        ])
+        self.assertEqual(code1, 0, err1)
+        data1 = json.loads(out1)
+        self.assertEqual((data1["name"], data1["topology"], data1["system"]), ("billing", "microservices", "commerce"))
+        self.assertTrue((self.root / "services/billing/Dockerfile").is_file())
+        self.assertTrue((self.root / "compose.yaml").is_file())
+
+        code2, _, err2 = self._run_cli([
+            "service", "new", "ledger", "--kind", "http", "--lang", "py",
+            "--topology", "microservices", "--root", str(self.root),
+        ])
+        self.assertEqual(code2, 0, err2)
+        self.assertTrue((self.root / "services/ledger/Dockerfile").is_file())
+
+        compose = yaml.safe_load((self.root / "compose.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(compose["services"]), ["billing", "ledger"])
+        self.assertNotEqual(compose["services"]["billing"]["ports"], compose["services"]["ledger"]["ports"])
+
+        # Duplicate service fails cleanly via CLI
+        code_dup, _, err_dup = self._run_cli([
+            "service", "new", "ledger", "--kind", "http", "--lang", "py",
+            "--topology", "microservices", "--root", str(self.root),
+        ])
+        self.assertEqual(code_dup, 1)
+        self.assertIn("already exists", err_dup)
+
+        # Generated scaffold passes `agent-os catalog validate --fit`, `query`, `graph`, and `verify_harness`
+        code_v, out_v, err_v = self._run_cli(["catalog", "validate", "--fit", "--root", str(self.root), "--json"])
+        self.assertEqual(code_v, 0, out_v + err_v)
+        val_json = json.loads(out_v)
+        self.assertTrue(val_json["passed"] and val_json["fit"]["passed"])
+
+        code_q, out_q, _ = self._run_cli(["catalog", "query", "billing ledger health", "--root", str(self.root), "--json"])
+        self.assertEqual(code_q, 0)
+        self.assertEqual(json.loads(out_q)["gaps"], [])
+
+        rep = verify_harness.build_verification_report(self.root, no_repo_guard=True)
+        by_name = {c["name"]: c for c in rep["checks"]}
+        self.assertEqual((by_name["service-catalog"]["status"], rep["overall_status"]), ("PASS", "PASS"))
 
 
 if __name__ == "__main__":

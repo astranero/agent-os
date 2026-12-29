@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import fnmatch
+import json
 import re
+import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -239,6 +243,67 @@ def _write_files(root: Path, base_dir: Path, files: dict[str, str]) -> list[str]
     return written
 
 
+def _render_dockerfile(name: str, lang: str) -> str:
+    if lang == "ts":
+        return (
+            "FROM node:22-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nEXPOSE 3000\n"
+            f"ENV SERVICE_NAME={name} PORT=3000\n"
+            "HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:3000/ || exit 1\n"
+            'CMD ["node", "-e", "require(\'http\').createServer((_,r)=>r.end(\'ok\')).listen(process.env.PORT||3000)"]\n'
+        )
+    return (
+        "FROM python:3.12-slim\nENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1\n"
+        f"ENV SERVICE_NAME={name} PORT=8000\nWORKDIR /app\n"
+        "RUN adduser --disabled-password --gecos '' appuser\nCOPY . .\nUSER appuser\nEXPOSE 8000\n"
+        'HEALTHCHECK --interval=30s --timeout=3s CMD python3 -c "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1:8000/\')" || exit 1\n'
+        'CMD ["python3", "-m", "http.server", "8000"]\n'
+    )
+
+
+def _used_host_ports(services: dict[str, Any]) -> set[int]:
+    used: set[int] = set()
+    for svc in services.values():
+        ports = svc.get("ports") if isinstance(svc, dict) else None
+        for entry in (ports if isinstance(ports, list) else ()):
+            head = str(entry).split(":", 1)[0]
+            if head.isdigit():
+                used.add(int(head))
+    return used
+
+
+def _load_compose_dict(compose_path: Path) -> dict[str, Any]:
+    if not compose_path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as err:
+        raise ValueError(f"existing compose.yaml contains invalid YAML: {err}") from err
+    if loaded is not None and not isinstance(loaded, dict):
+        raise ValueError("existing compose.yaml must be a YAML mapping")
+    return loaded or {}
+
+
+def _update_compose(root: Path, name: str, lang: str) -> str:
+    compose_path = root / "compose.yaml"
+    compose = _load_compose_dict(compose_path)
+    services = compose.setdefault("services", {})
+    if not isinstance(services, dict):
+        raise ValueError("compose.yaml 'services' must be a mapping")
+    container_port = 3000 if lang == "ts" else 8000
+    used = _used_host_ports(services)
+    host_port = container_port + 1
+    while host_port in used:
+        host_port += 1
+    services[name] = {
+        "build": f"./services/{name}",
+        "ports": [f"{host_port}:{container_port}"],
+        "environment": [f"SERVICE_NAME={name}", f"PORT={container_port}"],
+        "restart": "unless-stopped",
+    }
+    compose_path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    return "compose.yaml"
+
+
 def scaffold_service(root_dir: Path | str, spec: ServiceSpec) -> ScaffoldResult:
     """Create a contract-first service under `services/<name>/` and register it in `catalog-info.yaml`."""
     with telemetry.span("service.scaffold", service=spec.name) as sp:
@@ -261,6 +326,49 @@ def scaffold_service(root_dir: Path | str, spec: ServiceSpec) -> ScaffoldResult:
             "PROGRESS.md": f"# {spec.name} — Progress\n\n- Initialized contract-first service scaffold.\n",
             test_rel: test_body,
         }
+        if spec.topology == "microservices":
+            files["Dockerfile"] = _render_dockerfile(spec.name, spec.lang)
         written = [DEFAULT_CATALOG_FILE, *_write_files(root, svc_dir, files)]
+        if spec.topology == "microservices":
+            written.append(_update_compose(root, spec.name, spec.lang))
         sp.update({"agent_os.scaffold.system": resolved_sys, "agent_os.scaffold.files_created": len(written)})
         return ScaffoldResult(root.as_posix(), spec.name, spec.kind, spec.lang, spec.topology, resolved_sys, resolved_owner, f"services/{spec.name}", tuple(written))
+
+
+def build_service_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser for `agent-os service`."""
+    parser = argparse.ArgumentParser(prog="agent-os service", description="Scaffold and manage contract-first services.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+    p_new = sub.add_parser("new", help="Scaffold a new contract-first service")
+    p_new.add_argument("name", help="service name (Backstage entityName)")
+    p_new.add_argument("--kind", required=True, choices=SUPPORTED_KINDS, help="contract kind (http or events)")
+    p_new.add_argument("--lang", required=True, choices=SUPPORTED_LANGS, help="service implementation language (py or ts)")
+    p_new.add_argument("--topology", default=DEFAULT_TOPOLOGY, choices=SUPPORTED_TOPOLOGIES, help="deployment topology")
+    p_new.add_argument("--system", default=None, help="Backstage System name")
+    p_new.add_argument("--owner", default=None, help="owning team or handle")
+    p_new.add_argument("--root", type=Path, default=None, help="project root directory")
+    p_new.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+    return parser
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `agent-os service new ...`."""
+    opts = build_service_parser().parse_args(list(arguments) if arguments is not None else None)
+    root = paths.resolve_project_root(opts.root)
+    spec = ServiceSpec(opts.name, opts.kind, opts.lang, opts.topology, opts.system, opts.owner)
+    try:
+        result = scaffold_service(root, spec)
+    except (ValueError, FileExistsError, OSError) as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    if opts.as_json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(f"Scaffolded service '{result.name}' ({result.kind}/{result.lang}, {result.topology}) in {result.service_dir}")
+        for rel in result.files_written:
+            print(f"  + {rel}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
