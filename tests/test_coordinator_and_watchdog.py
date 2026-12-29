@@ -165,6 +165,34 @@ class CoordinatorAndWatchdogTests(unittest.TestCase):
         self.assertIn("git diff --stat", packet_md)
         self.assertIn("h3", packet_md)
 
+    def test_watchdog_treats_quota_pause_as_healthy_paused_never_stalled(self) -> None:
+        t0 = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        paused_run = {
+            "card_id": "pilot-create-account",
+            "role": "service-coder",
+            "status": "quota_pause",
+            "reset_at": "2026-12-26T22:00:00Z",
+            "branch": "card/pilot-create-account",
+            "worktree_path": None,
+            "started_at": t0.isoformat(),
+            "last_heartbeat_at": t0.isoformat(),
+            "max_attempts": 3,
+            "attempts": [],
+        }
+        ev = watchdog.evaluate_run(paused_run, now=t0 + timedelta(hours=10), root=self.root)
+        self.assertEqual(ev["verdict"], "PAUSED_QUOTA")
+        self.assertIsNone(ev["escalation_packet"])
+        rendered = watchdog.render_escalation_packet(ev)
+        self.assertIn("PAUSED_QUOTA", rendered)
+        self.assertIn("2026-12-26T22:00:00Z", rendered)
+
+        # CLI exits 0 when only quota-paused runs exist
+        run = coordinator.claim_card(self.root, str(self.card_path), "service-coder")
+        from agent_os import run_ledger
+        run_ledger.pause_run(self.root, run["card_id"], "2026-12-26T22:00:00Z")
+        rc = watchdog.main(["--root", str(self.root), "--now", (t0 + timedelta(hours=10)).isoformat()])
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

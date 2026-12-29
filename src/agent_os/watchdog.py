@@ -5,6 +5,7 @@ Evaluates `.agent-os/runs/*.json` ledgers against configurable stall, wall-time,
 error-loop, and retry-cap thresholds, emitting structured verdicts:
 
 * `HEALTHY`
+* `PAUSED_QUOTA`
 * `STALLED_SILENT`
 * `ERROR_LOOP`
 * `BUDGET_EXCEEDED`
@@ -33,6 +34,12 @@ DEFAULT_STALE_SECONDS = 240
 DEFAULT_MAX_WALL_SECONDS = 600
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_ERROR_REPEAT = 3
+HEALTHY_VERDICTS = frozenset({"HEALTHY", "PAUSED_QUOTA"})
+_TERMINAL_STATUS_VERDICTS: dict[str, str] = {
+    "quota_pause": "PAUSED_QUOTA",
+    "completed": "HEALTHY",
+    "aborted": "HEALTHY",
+}
 
 RECOVERY_ACTIONS: dict[str, str] = {
     "RETRY_CAP_EXCEEDED": (
@@ -132,15 +139,14 @@ def _classify_verdict(
     run: dict[str, Any],
     elapsed_wall: int,
     idle_seconds: int,
+    failed_count: int,
     repeat_count: int,
     thresholds: WatchdogThresholds,
 ) -> str:
     """Deterministically map run telemetry into one watchdog verdict."""
     status = str(run.get("status") or "")
-    if status in ("completed", "aborted"):
-        return "HEALTHY"
-    attempts = run.get("attempts") or []
-    failed_count = sum(1 for item in attempts if item.get("outcome") == "fail")
+    if status in _TERMINAL_STATUS_VERDICTS:
+        return _TERMINAL_STATUS_VERDICTS[status]
     effective_cap = min(int(run.get("max_attempts") or thresholds.max_attempts), thresholds.max_attempts)
     if repeat_count >= thresholds.error_repeat_threshold:
         return "ERROR_LOOP"
@@ -148,9 +154,7 @@ def _classify_verdict(
         return "RETRY_CAP_EXCEEDED"
     if elapsed_wall > thresholds.max_wall_seconds:
         return "BUDGET_EXCEEDED"
-    if idle_seconds > thresholds.stale_seconds:
-        return "STALLED_SILENT"
-    return "HEALTHY"
+    return "STALLED_SILENT" if idle_seconds > thresholds.stale_seconds else "HEALTHY"
 
 
 def evaluate_run(
@@ -170,8 +174,9 @@ def evaluate_run(
     idle_seconds = max(0, int((current_time - latest).total_seconds()))
 
     attempts = list(run.get("attempts") or [])
+    failed_count = sum(1 for item in attempts if item.get("outcome") == "fail")
     repeat_count, last_error = _trailing_error_repeat_count(attempts)
-    verdict = _classify_verdict(run, elapsed_wall, idle_seconds, repeat_count, cfg)
+    verdict = _classify_verdict(run, elapsed_wall, idle_seconds, failed_count, repeat_count, cfg)
 
     result: dict[str, Any] = {
         "card_id": run.get("card_id"),
@@ -180,11 +185,12 @@ def evaluate_run(
         "verdict": verdict,
         "elapsed_wall_seconds": elapsed_wall,
         "idle_seconds": idle_seconds,
-        "failed_attempts": sum(1 for item in attempts if item.get("outcome") == "fail"),
+        "failed_attempts": failed_count,
         "max_attempts": int(run.get("max_attempts") or cfg.max_attempts),
+        "reset_at": run.get("reset_at"),
         "escalation_packet": None,
     }
-    if verdict != "HEALTHY":
+    if verdict not in HEALTHY_VERDICTS:
         result["escalation_packet"] = {
             "verdict": verdict,
             "card_id": run.get("card_id"),
@@ -206,6 +212,12 @@ def evaluate_run(
 def render_escalation_packet(evaluation: dict[str, Any]) -> str:
     """Format one watchdog evaluation (healthy summary or escalation packet) in Markdown."""
     verdict = evaluation["verdict"]
+    if verdict == "PAUSED_QUOTA":
+        return (
+            f"OK [{verdict}]: card={evaluation['card_id']} role={evaluation['role']} "
+            f"status={evaluation['status']} reset_at={evaluation.get('reset_at') or 'unknown'} "
+            f"idle={evaluation['idle_seconds']}s"
+        )
     if verdict == "HEALTHY":
         return (
             f"OK [{verdict}]: card={evaluation['card_id']} role={evaluation['role']} "
@@ -275,7 +287,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         for ev in evaluations:
             print(render_escalation_packet(ev))
 
-    unhealthy = any(ev["verdict"] != "HEALTHY" for ev in evaluations)
+    unhealthy = any(ev["verdict"] not in HEALTHY_VERDICTS for ev in evaluations)
     return 1 if unhealthy else 0
 
 

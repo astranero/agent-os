@@ -19,6 +19,7 @@ from agent_os import (  # noqa: E402
     compile_providers,
     coordinator,
     repo_guard_bridge,
+    run_ledger,
     telemetry,
     validate_card,
     verify_harness,
@@ -30,7 +31,12 @@ class TelemetryWiringTestBase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.store = self.root / "telemetry"
-        env = {"AGENT_OS_TELEMETRY_DIR": str(self.store), "AGENT_OS_TELEMETRY": "1"}
+        self.state_dir = self.root / "state"
+        env = {
+            "AGENT_OS_TELEMETRY_DIR": str(self.store),
+            "AGENT_OS_STATE_DIR": str(self.state_dir),
+            "AGENT_OS_TELEMETRY": "1",
+        }
         self._env = mock.patch.dict(os.environ, env)
         self._env.start()
         os.environ.pop("TRACEPARENT", None)
@@ -186,6 +192,7 @@ class CommandSpanWiringTests(TelemetryWiringTestBase):
             coordinator.claim_card(repo, str(card), "reviewer")
         run = coordinator.claim_card(repo, str(card), "backend-developer")
         self.assertEqual(run["card_id"], "pilot-create-account")
+        self.assertEqual(run_ledger.state_dir(), self.state_dir.resolve())
 
         claim_spans = [s for s in telemetry.read_spans() if s["attributes"]["agent_os.stage"] == "card.claim"]
         self.assertEqual(len(claim_spans), 2)
