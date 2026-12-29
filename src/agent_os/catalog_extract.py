@@ -9,9 +9,13 @@ from typing import Any
 
 import yaml
 
-from agent_os import service_catalog
+from agent_os import context_fit, paths, service_catalog
+from agent_os.service_catalog_schema import H2_HEADING_PATTERN
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
+_CLIENT_DIRS = frozenset({"client", "clients", "sdk", "sdks"})
+_ADR_DIRS = (".ai/architecture/adr", "docs/adr", "adr")
+_ADR_STATUS_RE = re.compile(r"^\s*[-*]?\s*Status:\s*(.+)$", re.IGNORECASE)
 _PROTO_SVC_RE = re.compile(r"^\s*service\s+(\w+)\s*\{")
 _PROTO_RPC_RE = re.compile(r"^\s*rpc\s+(\w+)\s*\(\s*(?:stream\s+)?([\w.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([\w.]+)\s*\)")
 _PROTO_MSG_RE = re.compile(r"^\s*message\s+(\w+)\s*\{")
@@ -252,3 +256,124 @@ def parse_api_contract(api: service_catalog.ApiRecord, root: Path) -> tuple[list
     if api.api_type == "asyncapi" or "asyncapi" in doc:
         return [], _extract_component_schemas(api.name, doc, node, source, "messages", "payload"), _extract_asyncapi_events(api.name, doc, node, source), []
     return _extract_openapi_ops(api.name, doc, node, source), _extract_component_schemas(api.name, doc, node, source, "schemas"), [], []
+
+
+@dataclass(frozen=True)
+class ServiceDetail:
+    """Extracted README sections, wiring metadata, and client paths for one service."""
+
+    name: str
+    readme_rel: str | None
+    purpose: str
+    owns_data: str
+    owns_data_line: int | None
+    verify_commands: tuple[str, ...]
+    verify_line: int | None
+    client_paths: tuple[str, ...]
+    missing_sections: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AdrEntry:
+    """One Architecture Decision Record discovered inside the repository."""
+
+    path: str
+    title: str
+    status: str
+
+
+@dataclass(frozen=True)
+class CatalogSearchIndex:
+    """Deterministic in-memory search index over a loaded service catalog."""
+
+    catalog_index: service_catalog.CatalogIndex
+    operations: tuple[OperationEntry, ...]
+    schemas: tuple[SchemaEntry, ...]
+    events: tuple[EventEntry, ...]
+    service_details: dict[str, ServiceDetail]
+    adrs: tuple[AdrEntry, ...]
+    parse_gaps: tuple[str, ...]
+
+
+def _toggle_fence(line: str, in_fence: str) -> tuple[str, bool]:
+    stripped = line.lstrip(" ")
+    if in_fence:
+        return ("", True) if stripped.startswith(in_fence) else (in_fence, False)
+    return (stripped[:3], True) if stripped.startswith(("```", "~~~")) else ("", False)
+
+
+def _extract_readme(readme_path: Path | None) -> tuple[dict[str, tuple[int, str]], tuple[str, ...]]:
+    if readme_path is None or not readme_path.is_file():
+        return {}, service_catalog.README_REQUIRED_SECTIONS
+    sections: dict[str, tuple[int, list[str]]] = {}
+    current, in_fence = "", ""
+    for lineno, line in enumerate(readme_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        in_fence, is_delim = _toggle_fence(line, in_fence)
+        if is_delim:
+            continue
+        if not in_fence and (match := H2_HEADING_PATTERN.match(line)):
+            current = match.group(1).strip()
+            sections[current] = (lineno, [])
+        elif current:
+            sections[current][1].append(line)
+    parsed = {k: (ln, "\n".join(body).strip()) for k, (ln, body) in sections.items()}
+    return parsed, tuple(s for s in service_catalog.README_REQUIRED_SECTIONS if s not in parsed)
+
+
+def _find_client_paths(svc: service_catalog.ServiceRecord, root: Path) -> tuple[str, ...]:
+    base = svc.service_dir.resolve()
+    if not base.is_dir() or not paths.is_within_root(base, root):
+        return ()
+    found: list[str] = []
+    for entry in sorted(base.rglob("*")):
+        if not entry.is_file() or not paths.is_within_root(entry, root):
+            continue
+        rel_svc = entry.relative_to(base)
+        if not context_fit.is_excluded_path(rel_svc) and (
+            any(p.lower() in _CLIENT_DIRS for p in rel_svc.parts[:-1]) or "client" in entry.stem.lower()
+        ):
+            found.append(_rel(entry, root))
+    return tuple(found)
+
+
+def _discover_adrs(root: Path) -> tuple[AdrEntry, ...]:
+    adrs: list[AdrEntry] = []
+    for rel_dir in _ADR_DIRS:
+        adr_dir = root / rel_dir
+        if not adr_dir.is_dir() or not paths.is_within_root(adr_dir, root):
+            continue
+        for md in sorted(adr_dir.glob("*.md")):
+            if not md.is_file() or not paths.is_within_root(md, root):
+                continue
+            lines = md.read_text(encoding="utf-8", errors="replace").splitlines()
+            title = next((ln.lstrip("# ").strip() for ln in lines if ln.startswith("# ")), md.stem)
+            status = next((m.group(1).strip() for ln in lines[:20] if (m := _ADR_STATUS_RE.match(ln))), "unknown")
+            adrs.append(AdrEntry(_rel(md, root), title, status))
+    return tuple(sorted(adrs, key=lambda a: a.path))
+
+
+def _build_service_detail(svc: service_catalog.ServiceRecord, root: Path) -> ServiceDetail:
+    secs, missing = _extract_readme(svc.readme_path)
+    purpose = _first_line(secs["Purpose"][1]) if "Purpose" in secs else ""
+    owns_line, owns_body = secs.get("Owns data", (None, ""))
+    run_line, run_body = secs.get("Run/Test", (None, ""))
+    cmds = tuple(ln.strip() for ln in run_body.splitlines() if ln.strip() and not ln.strip().startswith("#"))[:6]
+    return ServiceDetail(
+        svc.name, _rel(svc.readme_path, root) if svc.readme_path else None,
+        purpose, " ".join(owns_body.split()), owns_line, cmds, run_line,
+        _find_client_paths(svc, root), missing,
+    )
+
+
+def extract_search_index(target: service_catalog.CatalogIndex | service_catalog.Catalog | Path | str) -> CatalogSearchIndex:
+    """Build a deterministic in-memory search index over contracts, READMEs, clients, and ADRs."""
+    index = target if isinstance(target, service_catalog.CatalogIndex) else service_catalog.build_index(target)
+    ops, schemas, events, gaps = [], [], [], []
+    for api_name in sorted(index.apis):
+        a_ops, a_schemas, a_events, a_gaps = parse_api_contract(index.apis[api_name], index.root)
+        ops.extend(a_ops)
+        schemas.extend(a_schemas)
+        events.extend(a_events)
+        gaps.extend(a_gaps)
+    details = {name: _build_service_detail(index.services[name], index.root) for name in sorted(index.services)}
+    return CatalogSearchIndex(index, tuple(ops), tuple(schemas), tuple(events), details, _discover_adrs(index.root), tuple(gaps))

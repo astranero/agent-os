@@ -96,6 +96,23 @@ class CatalogContractExtractTests(unittest.TestCase):
         _, _, _, bad_gaps = ce.parse_api_contract(sc.build_index(self.root).apis["accounts-http"], self.root)
         self.assertTrue(any("accounts-http" in g for g in bad_gaps))
 
+    def test_extract_search_index_collects_readme_clients_adrs_and_excludes_bloat(self) -> None:
+        self._write("services/billing/clients/accounts_client.py", "# client\n")
+        self._write("services/billing/node_modules/fake_client/index.js", "// ignored\n")
+        self._write("services/billing/dist/client_bundle.js", "// ignored\n")
+        self._write("services/billing/uv.lock", "# ignored\n")
+        self._write(".ai/architecture/adr/001-billing-accounts.md", "# ADR-001 Billing Boundary\n\n- Status: accepted\n")
+        idx = ce.extract_search_index(self.root)
+        self.assertEqual(len(idx.operations), 2)
+        self.assertEqual(len(idx.events), 1)
+        self.assertEqual(len(idx.schemas), 3)
+        billing = idx.service_details["billing"]
+        self.assertEqual(billing.client_paths, ("services/billing/clients/accounts_client.py",))
+        self.assertIn("Postgres invoices", billing.owns_data)
+        self.assertEqual(billing.verify_commands, ("pytest services/billing/tests",))
+        self.assertEqual(billing.missing_sections, ())
+        self.assertEqual((len(idx.adrs), idx.adrs[0].path, idx.adrs[0].status), (1, ".ai/architecture/adr/001-billing-accounts.md", "accepted"))
+
 
 if __name__ == "__main__":
     unittest.main()
