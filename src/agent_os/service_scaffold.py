@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import re
 import sys
@@ -34,7 +33,7 @@ class ServiceSpec:
     name: str
     kind: str
     lang: str
-    topology: str = DEFAULT_TOPOLOGY
+    topology: str | None = None
     system: str | None = None
     owner: str | None = None
 
@@ -74,7 +73,7 @@ def _validate_spec(spec: ServiceSpec) -> None:
         raise ValueError(f"unsupported --kind {spec.kind!r}; expected one of {SUPPORTED_KINDS}")
     if spec.lang not in SUPPORTED_LANGS:
         raise ValueError(f"unsupported --lang {spec.lang!r}; expected one of {SUPPORTED_LANGS}")
-    if spec.topology not in SUPPORTED_TOPOLOGIES:
+    if spec.topology is not None and spec.topology not in SUPPORTED_TOPOLOGIES:
         raise ValueError(f"unsupported --topology {spec.topology!r}; expected one of {SUPPORTED_TOPOLOGIES}")
 
 
@@ -116,7 +115,7 @@ def _render_contract(name: str, kind: str) -> str:
     return yaml.safe_dump(doc, sort_keys=False)
 
 
-def _render_readme(spec: ServiceSpec) -> str:
+def _render_readme(spec: ServiceSpec, topology: str) -> str:
     api_name, _, contract_file = _contract_meta(spec.name, spec.kind)
     test_cmd = (
         f"PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s services/{spec.name}/tests/contract"
@@ -124,7 +123,7 @@ def _render_readme(spec: ServiceSpec) -> str:
     )
     return (
         f"# {spec.name}\n\n"
-        f"## Purpose\n\nOwns the `{spec.name}` bounded capability under the `{spec.topology}` topology.\n\n"
+        f"## Purpose\n\nOwns the `{spec.name}` bounded capability under the `{topology}` topology.\n\n"
         f"## Owns data\n\nDedicated `{spec.name}` state store (tables/collections owned exclusively by `{spec.name}`).\n\n"
         f"## Provides\n\n- `{api_name}` (`./contracts/{contract_file}`)\n\n"
         f"## Consumes\n\nNone. Add consumed APIs to `catalog-info.yaml` with `agent-os.dev/base-url-env`.\n\n"
@@ -162,14 +161,28 @@ def _norm_target(raw: str) -> str:
     return raw[2:] if raw.startswith("./") else raw
 
 
+def _segment_glob_matches(rel_posix: str, pattern_posix: str) -> bool:
+    """Match a POSIX path against a glob where `*` stays within one segment and `**` crosses segments."""
+    parts = [p for p in pattern_posix.split("/") if p]
+    regex_parts: list[str] = []
+    for idx, seg in enumerate(parts):
+        if seg == "**":
+            regex_parts.append("(?:.*/)?" if idx < len(parts) - 1 else ".*")
+        else:
+            escaped = re.escape(seg).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+            suffix = "/" if idx < len(parts) - 1 else ""
+            regex_parts.append(escaped + suffix)
+    return re.fullmatch("".join(regex_parts), rel_posix) is not None
+
+
 def _target_covered(docs: list[dict[str, Any]], rel_target: str) -> bool:
     norm = _norm_target(rel_target)
     for doc in docs:
         spec = doc.get("spec")
-        if doc.get("kind") != "Location" or not isinstance(spec, dict):
+        if doc.get("kind") != "Location" or not isinstance(spec, dict) or spec.get("type", "file") != "file":
             continue
         raw_list = [spec["target"]] if isinstance(spec.get("target"), str) else (spec.get("targets") if isinstance(spec.get("targets"), list) else [])
-        if any(isinstance(t, str) and fnmatch.fnmatch(norm, _norm_target(t)) for t in raw_list):
+        if any(isinstance(t, str) and _segment_glob_matches(norm, _norm_target(t)) for t in raw_list):
             return True
     return False
 
@@ -217,20 +230,32 @@ def _resolve_system_and_owner(
     return resolved_sys, resolved_owner
 
 
-def _ensure_root_catalog(root: Path, spec: ServiceSpec) -> tuple[str, str]:
+def _resolve_topology(spec: ServiceSpec, resolved_sys: str, systems: list[dict[str, Any]]) -> str:
+    if spec.topology is not None:
+        return spec.topology
+    for sys_doc in systems:
+        if str(sys_doc["metadata"].get("name")) != resolved_sys:
+            continue
+        anns = sys_doc["metadata"].get("annotations")
+        if isinstance(anns, dict) and anns.get(TOPOLOGY_ANNOTATION) in SUPPORTED_TOPOLOGIES:
+            return str(anns[TOPOLOGY_ANNOTATION])
+    return DEFAULT_TOPOLOGY
+
+
+def _prepare_root_catalog(root: Path, spec: ServiceSpec) -> tuple[list[dict[str, Any]], str, str, str]:
     catalog_path = root / DEFAULT_CATALOG_FILE
     docs = _load_existing_docs(catalog_path) if catalog_path.is_file() else []
     systems = [d for d in docs if d.get("kind") == "System" and isinstance(d.get("metadata"), dict)]
     resolved_sys, resolved_owner = _resolve_system_and_owner(root, spec, systems)
+    topology = _resolve_topology(spec, resolved_sys, systems)
     if not any(str(s["metadata"].get("name")) == resolved_sys for s in systems):
         docs.insert(0, {
             "apiVersion": API_VERSION, "kind": "System",
-            "metadata": {"name": resolved_sys, "annotations": {TOPOLOGY_ANNOTATION: spec.topology}},
+            "metadata": {"name": resolved_sys, "annotations": {TOPOLOGY_ANNOTATION: topology}},
             "spec": {"owner": resolved_owner},
         })
     _register_location_target(docs, f"./services/{spec.name}/{DEFAULT_CATALOG_FILE}", resolved_sys)
-    catalog_path.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="utf-8")
-    return resolved_sys, resolved_owner
+    return docs, resolved_sys, resolved_owner, topology
 
 
 def _write_files(root: Path, base_dir: Path, files: dict[str, str]) -> list[str]:
@@ -245,19 +270,59 @@ def _write_files(root: Path, base_dir: Path, files: dict[str, str]) -> list[str]
 
 def _render_dockerfile(name: str, lang: str) -> str:
     if lang == "ts":
+        server_js = (
+            "const http=require('http');"
+            "http.createServer((q,r)=>{"
+            "if(q.url==='/health'){r.writeHead(200,{'content-type':'application/json'});r.end('{\"status\":\"ok\"}');return;}"
+            "r.writeHead(404);r.end();"
+            "}).listen(process.env.PORT||3000)"
+        )
         return (
             "FROM node:22-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nEXPOSE 3000\n"
             f"ENV SERVICE_NAME={name} PORT=3000\n"
-            "HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:3000/ || exit 1\n"
-            'CMD ["node", "-e", "require(\'http\').createServer((_,r)=>r.end(\'ok\')).listen(process.env.PORT||3000)"]\n'
+            "HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:3000/health || exit 1\n"
+            f'CMD ["node", "-e", {json.dumps(server_js)}]\n'
         )
+    server_py = (
+        "import http.server,os;"
+        "H=type('H',(http.server.BaseHTTPRequestHandler,),{"
+        "'do_GET':lambda s:(s.send_response(200 if s.path=='/health' else 404),"
+        "s.send_header('Content-Type','application/json'),s.end_headers(),"
+        "s.wfile.write(b'{\"status\":\"ok\"}' if s.path=='/health' else b'{}'))});"
+        "http.server.HTTPServer(('0.0.0.0',int(os.environ.get('PORT',8000))),H).serve_forever()"
+    )
     return (
         "FROM python:3.12-slim\nENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1\n"
         f"ENV SERVICE_NAME={name} PORT=8000\nWORKDIR /app\n"
         "RUN adduser --disabled-password --gecos '' appuser\nCOPY . .\nUSER appuser\nEXPOSE 8000\n"
-        'HEALTHCHECK --interval=30s --timeout=3s CMD python3 -c "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1:8000/\')" || exit 1\n'
-        'CMD ["python3", "-m", "http.server", "8000"]\n'
+        'HEALTHCHECK --interval=30s --timeout=3s CMD python3 -c "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1:8000/health\')" || exit 1\n'
+        f'CMD ["python3", "-c", {json.dumps(server_py)}]\n'
     )
+
+
+def _parse_port_spec(spec: str) -> set[int]:
+    token = spec.strip()
+    if "-" in token:
+        lo_s, _, hi_s = token.partition("-")
+        if lo_s.isdigit() and hi_s.isdigit():
+            lo, hi = int(lo_s), int(hi_s)
+            return set(range(lo, min(hi, lo + 256) + 1))
+    return {int(token)} if token.isdigit() else set()
+
+
+def _extract_host_ports(entry: Any) -> set[int]:
+    if isinstance(entry, dict):
+        pub = entry.get("published")
+        return _parse_port_spec(str(pub)) if pub is not None else set()
+    raw = str(entry).split("/", 1)[0].strip()
+    if raw.startswith("[") and "]:" in raw:
+        raw = raw.split("]:", 1)[1]
+    parts = raw.split(":")
+    if len(parts) == 2:
+        return _parse_port_spec(parts[0])
+    if len(parts) >= 3:
+        return _parse_port_spec(parts[-2])
+    return set()
 
 
 def _used_host_ports(services: dict[str, Any]) -> set[int]:
@@ -265,9 +330,7 @@ def _used_host_ports(services: dict[str, Any]) -> set[int]:
     for svc in services.values():
         ports = svc.get("ports") if isinstance(svc, dict) else None
         for entry in (ports if isinstance(ports, list) else ()):
-            head = str(entry).split(":", 1)[0]
-            if head.isdigit():
-                used.add(int(head))
+            used.update(_extract_host_ports(entry))
     return used
 
 
@@ -280,15 +343,18 @@ def _load_compose_dict(compose_path: Path) -> dict[str, Any]:
         raise ValueError(f"existing compose.yaml contains invalid YAML: {err}") from err
     if loaded is not None and not isinstance(loaded, dict):
         raise ValueError("existing compose.yaml must be a YAML mapping")
-    return loaded or {}
-
-
-def _update_compose(root: Path, name: str, lang: str) -> str:
-    compose_path = root / "compose.yaml"
-    compose = _load_compose_dict(compose_path)
-    services = compose.setdefault("services", {})
-    if not isinstance(services, dict):
+    compose = loaded or {}
+    if "services" in compose and compose["services"] is not None and not isinstance(compose["services"], dict):
         raise ValueError("compose.yaml 'services' must be a mapping")
+    return compose
+
+
+def _update_compose(root: Path, compose: dict[str, Any], name: str, lang: str) -> str:
+    compose_path = root / "compose.yaml"
+    services = compose.get("services")
+    if services is None:
+        services = {}
+        compose["services"] = services
     container_port = 3000 if lang == "ts" else 8000
     used = _used_host_ports(services)
     host_port = container_port + 1
@@ -307,7 +373,7 @@ def _update_compose(root: Path, name: str, lang: str) -> str:
 def scaffold_service(root_dir: Path | str, spec: ServiceSpec) -> ScaffoldResult:
     """Create a contract-first service under `services/<name>/` and register it in `catalog-info.yaml`."""
     with telemetry.span("service.scaffold", service=spec.name) as sp:
-        sp.update({"agent_os.scaffold.kind": spec.kind, "agent_os.scaffold.lang": spec.lang, "agent_os.scaffold.topology": spec.topology})
+        sp.update({"agent_os.scaffold.kind": spec.kind, "agent_os.scaffold.lang": spec.lang, "agent_os.scaffold.topology": spec.topology or DEFAULT_TOPOLOGY})
         _validate_spec(spec)
         root = Path(root_dir).resolve()
         svc_dir = (root / "services" / spec.name).resolve()
@@ -315,24 +381,27 @@ def scaffold_service(root_dir: Path | str, spec: ServiceSpec) -> ScaffoldResult:
             raise ValueError(f"service directory escapes root: {spec.name!r}")
         if svc_dir.exists():
             raise FileExistsError(f"service directory already exists: services/{spec.name}")
+        docs, resolved_sys, resolved_owner, topology = _prepare_root_catalog(root, spec)
+        compose = _load_compose_dict(root / "compose.yaml") if topology == "microservices" else None
+        sp.set("agent_os.scaffold.topology", topology)
         root.mkdir(parents=True, exist_ok=True)
-        resolved_sys, resolved_owner = _ensure_root_catalog(root, spec)
+        (root / DEFAULT_CATALOG_FILE).write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="utf-8")
         _, _, contract_file = _contract_meta(spec.name, spec.kind)
         test_rel, test_body = _render_contract_test(spec)
         files = {
             DEFAULT_CATALOG_FILE: _render_service_catalog(spec, resolved_sys, resolved_owner),
             f"contracts/{contract_file}": _render_contract(spec.name, spec.kind),
-            "README.md": _render_readme(spec),
+            "README.md": _render_readme(spec, topology),
             "PROGRESS.md": f"# {spec.name} — Progress\n\n- Initialized contract-first service scaffold.\n",
             test_rel: test_body,
         }
-        if spec.topology == "microservices":
+        if topology == "microservices":
             files["Dockerfile"] = _render_dockerfile(spec.name, spec.lang)
         written = [DEFAULT_CATALOG_FILE, *_write_files(root, svc_dir, files)]
-        if spec.topology == "microservices":
-            written.append(_update_compose(root, spec.name, spec.lang))
+        if topology == "microservices" and compose is not None:
+            written.append(_update_compose(root, compose, spec.name, spec.lang))
         sp.update({"agent_os.scaffold.system": resolved_sys, "agent_os.scaffold.files_created": len(written)})
-        return ScaffoldResult(root.as_posix(), spec.name, spec.kind, spec.lang, spec.topology, resolved_sys, resolved_owner, f"services/{spec.name}", tuple(written))
+        return ScaffoldResult(root.as_posix(), spec.name, spec.kind, spec.lang, topology, resolved_sys, resolved_owner, f"services/{spec.name}", tuple(written))
 
 
 def build_service_parser() -> argparse.ArgumentParser:
@@ -343,7 +412,7 @@ def build_service_parser() -> argparse.ArgumentParser:
     p_new.add_argument("name", help="service name (Backstage entityName)")
     p_new.add_argument("--kind", required=True, choices=SUPPORTED_KINDS, help="contract kind (http or events)")
     p_new.add_argument("--lang", required=True, choices=SUPPORTED_LANGS, help="service implementation language (py or ts)")
-    p_new.add_argument("--topology", default=DEFAULT_TOPOLOGY, choices=SUPPORTED_TOPOLOGIES, help="deployment topology")
+    p_new.add_argument("--topology", default=None, choices=SUPPORTED_TOPOLOGIES, help="deployment topology (defaults to system topology or modular-monolith)")
     p_new.add_argument("--system", default=None, help="Backstage System name")
     p_new.add_argument("--owner", default=None, help="owning team or handle")
     p_new.add_argument("--root", type=Path, default=None, help="project root directory")

@@ -84,6 +84,35 @@ class ServiceScaffoldCoreTests(unittest.TestCase):
         for sp in spans:
             self.assertEqual(telemetry.validate_span(sp), [])
 
+    def test_glob_boundaries_compose_port_formats_corrupt_compose_and_topology_inherit(self) -> None:
+        bad_glob = self.base / "bad-glob"
+        bad_glob.mkdir()
+        (bad_glob / "catalog-info.yaml").write_text(
+            "apiVersion: backstage.io/v1alpha1\nkind: System\nmetadata: {name: core, annotations: {agent-os.dev/topology: microservices}}\nspec: {owner: team}\n---\n"
+            "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata: {name: loc}\n"
+            "spec: {type: file, targets: [./services/*]}\n",
+            encoding="utf-8",
+        )
+        (bad_glob / "compose.yaml").write_text(
+            "services:\n  existing:\n    ports:\n      - '127.0.0.1:8001:8000'\n      - target: 8000\n        published: 8002\n",
+            encoding="utf-8",
+        )
+        res = ss.scaffold_service(bad_glob, ss.ServiceSpec("alpha", "http", "py"))
+        self.assertEqual(res.topology, "microservices")
+        self.assertIn("alpha", sc.build_index(bad_glob).services)
+        self.assertTrue((bad_glob / "services/alpha/Dockerfile").is_file())
+        self.assertNotIn("-m", (bad_glob / "services/alpha/Dockerfile").read_text(encoding="utf-8"))
+        self.assertIn("/health", (bad_glob / "services/alpha/Dockerfile").read_text(encoding="utf-8"))
+        compose = yaml.safe_load((bad_glob / "compose.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(compose["services"]["alpha"]["ports"], ["8003:8000"])
+
+        corrupt = self.base / "corrupt-compose"
+        corrupt.mkdir()
+        (corrupt / "compose.yaml").write_text("services: [not-a-dict]\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ss.scaffold_service(corrupt, ss.ServiceSpec("alpha", "http", "py", "microservices"))
+        self.assertEqual(sorted(p.relative_to(corrupt).as_posix() for p in corrupt.rglob("*") if p.is_file()), ["compose.yaml"])
+
 
 class ServiceScaffoldMicroservicesAndCliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -116,14 +145,20 @@ class ServiceScaffoldMicroservicesAndCliTests(unittest.TestCase):
 
         code2, _, err2 = self._run_cli([
             "service", "new", "ledger", "--kind", "http", "--lang", "py",
-            "--topology", "microservices", "--root", str(self.root),
+            "--root", str(self.root),
         ])
         self.assertEqual(code2, 0, err2)
         self.assertTrue((self.root / "services/ledger/Dockerfile").is_file())
 
+        code3, _, err3 = self._run_cli([
+            "service", "new", "orders", "--kind", "http", "--lang", "ts",
+            "--topology", "microservices", "--root", str(self.root),
+        ])
+        self.assertEqual(code3, 0, err3)
+
         compose = yaml.safe_load((self.root / "compose.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(compose["services"]), ["billing", "ledger"])
-        self.assertNotEqual(compose["services"]["billing"]["ports"], compose["services"]["ledger"]["ports"])
+        self.assertEqual(sorted(compose["services"]), ["billing", "ledger", "orders"])
+        self.assertNotEqual(compose["services"]["billing"]["ports"], compose["services"]["orders"]["ports"])
 
         # Duplicate service fails cleanly via CLI
         code_dup, _, err_dup = self._run_cli([
@@ -148,11 +183,9 @@ class ServiceScaffoldMicroservicesAndCliTests(unittest.TestCase):
         self.assertEqual((by_name["service-catalog"]["status"], rep["overall_status"]), ("PASS", "PASS"))
 
         if shutil.which("node"):
-            ts_proc = subprocess.run(
-                ["node", "--test", str(self.root / "services/billing/tests/contract/contract.test.ts")],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(ts_proc.returncode, 0, ts_proc.stdout + ts_proc.stderr)
+            for rel in ("services/billing/tests/contract/contract.test.ts", "services/orders/tests/contract/contract.test.ts"):
+                ts_proc = subprocess.run(["node", "--test", str(self.root / rel)], capture_output=True, text=True, check=False)
+                self.assertEqual(ts_proc.returncode, 0, ts_proc.stdout + ts_proc.stderr)
 
 
 if __name__ == "__main__":
