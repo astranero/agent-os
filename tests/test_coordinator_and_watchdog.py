@@ -193,6 +193,22 @@ class CoordinatorAndWatchdogTests(unittest.TestCase):
         rc = watchdog.main(["--root", str(self.root), "--now", (t0 + timedelta(hours=10)).isoformat()])
         self.assertEqual(rc, 0)
 
+        # After resuming from a 2-hour quota pause, active wall time excludes pause duration
+        resumed_run = {
+            "card_id": "pilot-create-account",
+            "role": "service-coder",
+            "status": "in_progress",
+            "started_at": t0.isoformat(),
+            "paused_at": (t0 + timedelta(minutes=2)).isoformat(),
+            "resumed_at": (t0 + timedelta(hours=2, minutes=2)).isoformat(),
+            "last_heartbeat_at": (t0 + timedelta(hours=2, minutes=2)).isoformat(),
+            "max_attempts": 3,
+            "attempts": [],
+        }
+        ev_resumed = watchdog.evaluate_run(resumed_run, now=t0 + timedelta(hours=2, minutes=3), root=self.root)
+        self.assertEqual(ev_resumed["verdict"], "HEALTHY")
+        self.assertEqual(ev_resumed["elapsed_wall_seconds"], 180)
+
 
 if __name__ == "__main__":
     unittest.main()

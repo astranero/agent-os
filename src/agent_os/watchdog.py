@@ -86,7 +86,7 @@ def _parse_iso(timestamp: str | None) -> datetime | None:
 def _latest_activity(run: dict[str, Any], log_path: Path | None) -> datetime | None:
     """Return the most recent activity timestamp across heartbeat, attempts, and log mtime."""
     candidates: list[datetime] = []
-    for key in ("started_at", "last_heartbeat_at"):
+    for key in ("started_at", "last_heartbeat_at", "paused_at", "resumed_at"):
         parsed = _parse_iso(run.get(key))
         if parsed:
             candidates.append(parsed)
@@ -97,6 +97,19 @@ def _latest_activity(run: dict[str, Any], log_path: Path | None) -> datetime | N
     if log_path is not None and log_path.is_file():
         candidates.append(datetime.fromtimestamp(log_path.stat().st_mtime, tz=timezone.utc))
     return max(candidates) if candidates else None
+
+
+def _paused_duration_seconds(run: dict[str, Any], current_time: datetime) -> int:
+    """Return non-negative seconds spent paused in `quota_pause` to exclude from active wall time."""
+    paused_at = _parse_iso(run.get("paused_at"))
+    if paused_at is None:
+        return 0
+    resumed_at = _parse_iso(run.get("resumed_at"))
+    if resumed_at is not None and resumed_at > paused_at:
+        return int((resumed_at - paused_at).total_seconds())
+    if str(run.get("status") or "") == "quota_pause" and current_time > paused_at:
+        return int((current_time - paused_at).total_seconds())
+    return 0
 
 
 def _trailing_error_repeat_count(attempts: list[dict[str, Any]]) -> tuple[int, str]:
@@ -170,7 +183,8 @@ def evaluate_run(
     cfg = thresholds or WatchdogThresholds()
     started_at = _parse_iso(run.get("started_at")) or current_time
     latest = _latest_activity(run, log_path) or started_at
-    elapsed_wall = max(0, int((current_time - started_at).total_seconds()))
+    paused_secs = _paused_duration_seconds(run, current_time)
+    elapsed_wall = max(0, int((current_time - started_at).total_seconds()) - paused_secs)
     idle_seconds = max(0, int((current_time - latest).total_seconds()))
 
     attempts = list(run.get("attempts") or [])
