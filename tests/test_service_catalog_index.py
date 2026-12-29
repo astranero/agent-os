@@ -180,5 +180,170 @@ class CatalogIndexTests(unittest.TestCase):
         self.assertGreaterEqual(len(sc.validate_document(bad_doc)), 2)
 
 
+class CatalogHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def write(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+        return path
+
+    def test_unreadable_readme_and_text_emit_read_error_and_catalog_error(self) -> None:
+        self.write("catalog-info.yaml", SVC_ACCOUNTS)
+        (self.root / "README.md").write_bytes(b"\xff\xfe\x00\x01")
+        (self.root / "contracts").mkdir(parents=True, exist_ok=True)
+        (self.root / "contracts/openapi.yaml").write_bytes(b"\xff\xfe\x00\x01")
+        issues = sc.validate_catalog(self.root)
+        read_errors = [i for i in issues if i.code == "read-error"]
+        self.assertEqual(len(read_errors), 2, issues)
+        catalog = sc.load_catalog(self.root)
+        with self.assertRaises(sc.CatalogError):
+            catalog.definition_text("accounts-http")
+
+    def test_readme_rejects_multiline_hash_and_fenced_code_headings(self) -> None:
+        self.write("catalog-info.yaml", (
+            "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata: {name: svc}\n"
+            "spec: {type: service, lifecycle: experimental, owner: team-a}\n"
+        ))
+        multiline = "# svc\n\n" + "".join(f"##\n{s}\n\n" for s in sc.README_REQUIRED_SECTIONS)
+        self.write("README.md", multiline)
+        missing_nl = [i for i in sc.validate_catalog(self.root) if i.code == "readme-section-missing"]
+        self.assertEqual(len(missing_nl), len(sc.README_REQUIRED_SECTIONS))
+
+        fenced = (
+            "# svc\n\n## Purpose ##\r\nReal.\r\n\r\n"
+            "```markdown\n## Owns data\n## Provides\n## Consumes\n```\n"
+            "~~~markdown\n## Invariants\n## Failure modes\n## Run/Test\n~~~\n"
+        )
+        (self.root / "README.md").write_bytes(fenced.encode("utf-8"))
+        missing_fenced = [i.message for i in sc.validate_catalog(self.root) if i.code == "readme-section-missing"]
+        self.assertEqual(len(missing_fenced), len(sc.README_REQUIRED_SECTIONS) - 1, missing_fenced)
+        self.assertFalse(any("Purpose" in msg for msg in missing_fenced))
+
+    def test_cross_namespace_and_empty_namespace_refs_are_rejected(self) -> None:
+        self.write("catalog-info.yaml", """\
+            apiVersion: backstage.io/v1alpha1
+            kind: System
+            metadata: {name: shop}
+            spec: {owner: team-a}
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: svc, annotations: {agent-os.dev/base-url-env: FOO_URL}}
+            spec:
+              type: service
+              lifecycle: experimental
+              owner: team-a
+              system: other-ns/shop
+              providesApis: [api-a]
+              consumesApis: ['api:/api-a', 'api:other-ns/api-a']
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: API
+            metadata: {name: api-a}
+            spec: {type: openapi, lifecycle: experimental, owner: team-a, system: shop, definition: 'openapi: 3.1.0'}
+            """)
+        self.write("README.md", README)
+        unresolved = [i.message for i in sc.validate_catalog(self.root) if i.code == "unresolved-ref"]
+        self.assertEqual(len(unresolved), 3, unresolved)
+        index = sc.build_index(self.root)
+        self.assertEqual(index.systems["shop"].services, ())
+        self.assertEqual(index.apis["api-a"].consumers, ())
+
+    def test_glob_targets_work_when_repo_path_contains_glob_metacharacters(self) -> None:
+        bracketed = tempfile.TemporaryDirectory(prefix="repo[1]-")
+        self.addCleanup(bracketed.cleanup)
+        broot = Path(bracketed.name).resolve()
+        (broot / "catalog-info.yaml").write_text(MULTI_ROOT, encoding="utf-8")
+        svc = broot / "services/accounts"
+        (svc / "contracts").mkdir(parents=True)
+        (svc / "catalog-info.yaml").write_text(SVC_ACCOUNTS, encoding="utf-8")
+        (svc / "README.md").write_text(README, encoding="utf-8")
+        (svc / "contracts/openapi.yaml").write_text("openapi: 3.1.0\n", encoding="utf-8")
+        self.assertEqual(sc.validate_catalog(broot), [])
+        self.assertEqual([e.name for e in sc.load_catalog(broot).by_kind("Component")], ["accounts"])
+
+    def test_root_symlink_escape_rejected_whether_passed_as_dir_or_file(self) -> None:
+        outer = tempfile.TemporaryDirectory()
+        self.addCleanup(outer.cleanup)
+        outer_p = Path(outer.name).resolve()
+        repo = outer_p / "repo"
+        repo.mkdir()
+        outside = outer_p / "evil.yaml"
+        outside.write_text(
+            "apiVersion: backstage.io/v1alpha1\nkind: Domain\nmetadata: {name: evil}\nspec: {owner: o}\n",
+            encoding="utf-8",
+        )
+        (repo / "catalog-info.yaml").symlink_to(outside)
+        with self.assertRaises(sc.CatalogError):
+            sc.load_catalog(repo)
+        with self.assertRaises(sc.CatalogError):
+            sc.load_catalog(repo / "catalog-info.yaml")
+
+    def test_double_star_dotdot_glob_escaping_root_is_rejected(self) -> None:
+        self.write("catalog-info.yaml", """\
+            apiVersion: backstage.io/v1alpha1
+            kind: Location
+            metadata: {name: escape}
+            spec: {targets: ['./services/**/../../nonexistent.yaml']}
+            """)
+        self.assertIn("path-outside-root", [i.code for i in sc.validate_catalog(self.root)])
+
+    def test_build_index_excludes_undeclared_apis_and_wrong_kind_edges(self) -> None:
+        self.write("catalog-info.yaml", """\
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: provider}
+            spec: {type: service, lifecycle: experimental, owner: o, providesApis: [ghost, 'component:provider']}
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: consumer, annotations: {agent-os.dev/base-url-env: X_URL}}
+            spec: {type: service, lifecycle: experimental, owner: o, consumesApis: [ghost, 'component:provider']}
+            """)
+        self.write("README.md", README)
+        index = sc.build_index(self.root)
+        self.assertEqual(index.apis, {})
+        self.assertEqual(index.edges, ())
+        self.assertEqual(index.services["consumer"].depends_on_services, ())
+
+    def test_definition_lookup_accepts_api_refs_and_rejects_non_api_entities(self) -> None:
+        self.write("catalog-info.yaml", SVC_BILLING)
+        self.write("README.md", README)
+        catalog = sc.load_catalog(self.root)
+        self.assertEqual(catalog.definition_text("api:billing-events"), "asyncapi: 3.0.0")
+        self.assertEqual(catalog.definition_text("api:default/billing-events"), "asyncapi: 3.0.0")
+        with self.assertRaises(sc.CatalogError):
+            catalog.definition_path(catalog.get("Component", "billing"))
+        with self.assertRaises(sc.CatalogError):
+            catalog.definition_text("component:billing")
+
+    def test_case_colliding_duplicates_and_empty_entity_ref_normalization(self) -> None:
+        self.write("catalog-info.yaml", """\
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: Accounts}
+            spec: {type: service, lifecycle: experimental, owner: o}
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: accounts}
+            spec: {type: service, lifecycle: experimental, owner: o}
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: ''}
+            spec: {type: service, lifecycle: experimental, owner: o, system: missing}
+            """)
+        self.write("README.md", README)
+        issues = sc.validate_catalog(self.root)
+        self.assertTrue(any(i.code == "duplicate-name" for i in issues), issues)
+        self.assertFalse(any(i.entity == "" for i in issues), issues)
+
+
 if __name__ == "__main__":
     unittest.main()

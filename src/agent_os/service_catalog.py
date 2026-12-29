@@ -22,7 +22,7 @@ from agent_os.service_catalog_schema import (
     API_TYPES, API_VERSION, BASE_URL_ENV_ANNOTATION, DEFAULT_CATALOG_FILE, DEFAULT_TOPOLOGY,
     ENV_VAR_PATTERN, H2_HEADING_PATTERN, MAX_NAME_LENGTH, NAME_PATTERN, README_REQUIRED_SECTIONS,
     SUPPORTED_KINDS, SUPPORTED_TOPOLOGIES, TOPOLOGY_ANNOTATION,
-    CatalogError, CatalogIssue, is_nonempty_str, parse_entity_ref, validate_document,
+    CatalogError, CatalogIssue, extract_h2_headings, is_nonempty_str, parse_entity_ref, validate_document,
 )
 
 __all__ = [
@@ -71,7 +71,13 @@ class Catalog:
         return next((e for e in self.by_kind(kind) if e.name == name), None)
 
     def _require_api(self, api: Entity | str) -> Entity:
-        entity = self.get("API", api) if isinstance(api, str) else api
+        if isinstance(api, str):
+            kind, name = parse_entity_ref(api, default_kind="API")
+            entity = self.get("API", name) if kind == "api" else None
+        elif isinstance(api, Entity) and api.kind.lower() == "api":
+            entity = api
+        else:
+            entity = None
         if entity is None:
             raise CatalogError(f"unknown API entity: {api}")
         return entity
@@ -94,9 +100,13 @@ class Catalog:
         if path is not None:
             if not path.is_file():
                 raise CatalogError(f"API '{entity.name}' $text file not found: {path}")
-            return path.read_text(encoding="utf-8")
-        if isinstance(entity.spec.get("definition"), str):
-            return entity.spec["definition"]
+            try:
+                return path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as err:
+                raise CatalogError(f"API '{entity.name}' $text file unreadable: {err}") from err
+        defn = entity.spec.get("definition")
+        if is_nonempty_str(defn):
+            return defn
         raise CatalogError(f"API '{entity.name}' has no readable definition")
 
 
@@ -123,10 +133,21 @@ def _location_targets(entity: Entity) -> list[str]:
     return []
 
 
+def _target_escapes_root(base_dir: Path, target_ref: str, root: Path) -> bool:
+    if _resolve_inside_root(base_dir, target_ref, root) is None:
+        return True
+    parts = Path(target_ref).parts
+    if "**" in parts:
+        kept = [p for p in parts if p != "**"]
+        collapsed = str(Path(*kept)) if kept else "."
+        return _resolve_inside_root(base_dir, collapsed, root) is None
+    return False
+
+
 def _expand_location_target(
     base_dir: Path, target_ref: str, root: Path, source: str, entity_ref: str | None
 ) -> tuple[list[Path], list[CatalogIssue]]:
-    if _resolve_inside_root(base_dir, target_ref, root) is None:
+    if _target_escapes_root(base_dir, target_ref, root):
         return [], [CatalogIssue("path-outside-root", f"target '{target_ref}' escapes root", source, entity_ref)]
     if not globlib.has_magic(target_ref):
         resolved = (base_dir / target_ref).resolve()
@@ -134,8 +155,8 @@ def _expand_location_target(
             return [resolved], []
         return [], [CatalogIssue("location-target-missing", f"target not found: '{target_ref}'", source, entity_ref)]
     found, issues = [], []
-    for raw_match in sorted(globlib.glob(str(base_dir / target_ref), recursive=True)):
-        resolved = Path(raw_match).resolve()
+    for raw_match in sorted(globlib.glob(target_ref, root_dir=base_dir, recursive=True)):
+        resolved = (base_dir / raw_match).resolve()
         if not paths.is_within_root(resolved, root):
             issues.append(CatalogIssue("path-outside-root", f"match '{raw_match}' escapes root", source, entity_ref))
         elif resolved.is_file():
@@ -170,11 +191,16 @@ def _parse_entity(doc: dict[str, Any], file_path: Path) -> Entity:
 
 
 def _resolve_entry_file(root_or_file: Path | str) -> tuple[Path, Path]:
-    candidate = Path(root_or_file).resolve()
-    if not candidate.is_dir() and candidate.suffix in (".yaml", ".yml"):
-        root, entry = candidate.parent, candidate
+    raw = Path(root_or_file)
+    if raw.is_dir():
+        root = raw.resolve()
+        entry = root / DEFAULT_CATALOG_FILE
+    elif raw.suffix in (".yaml", ".yml") or raw.is_file():
+        root = raw.parent.resolve()
+        entry = root / raw.name
     else:
-        root, entry = candidate, candidate / DEFAULT_CATALOG_FILE
+        root = raw.resolve()
+        entry = root / DEFAULT_CATALOG_FILE
     if not entry.is_file() or not paths.is_within_root(entry, root):
         raise CatalogError(f"catalog root file not found: {entry}")
     return root, entry.resolve()
@@ -228,12 +254,17 @@ def _check_api_definitions(catalog: Catalog) -> list[CatalogIssue]:
         defn = entity.spec.get("definition")
         if not isinstance(defn, dict) or not is_nonempty_str(defn.get("$text")):
             continue
-        rel = _rel_source(entity.source, catalog.root)
+        rel, ref = _rel_source(entity.source, catalog.root), entity.ref or None
         resolved = _resolve_inside_root(entity.source.parent, defn["$text"], catalog.root)
         if resolved is None:
-            issues.append(CatalogIssue("path-outside-root", f"$text '{defn['$text']}' escapes root", rel, entity.ref))
+            issues.append(CatalogIssue("path-outside-root", f"$text '{defn['$text']}' escapes root", rel, ref))
         elif not resolved.is_file():
-            issues.append(CatalogIssue("text-missing", f"$text file not found: '{defn['$text']}'", rel, entity.ref))
+            issues.append(CatalogIssue("text-missing", f"$text file not found: '{defn['$text']}'", rel, ref))
+        else:
+            try:
+                resolved.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as err:
+                issues.append(CatalogIssue("read-error", f"$text file unreadable: {err}", rel, ref))
     return issues
 
 
@@ -243,7 +274,7 @@ def _check_duplicates(catalog: Catalog) -> list[CatalogIssue]:
     for entity in catalog.entities:
         if not entity.kind or not entity.name:
             continue
-        key = (entity.kind.lower(), entity.name)
+        key = (entity.kind.lower(), entity.name.lower())
         if key in seen:
             first = _rel_source(seen[key].source, catalog.root)
             msg = f"duplicate {entity.kind} name '{entity.name}' (first defined in {first})"
@@ -254,25 +285,26 @@ def _check_duplicates(catalog: Catalog) -> list[CatalogIssue]:
 
 
 def _check_single_ref(
-    raw_ref: Any, default_kind: str, known: set[str], field_name: str, source: str, entity_ref: str
+    raw_ref: Any, default_kind: str, known: set[str], field_name: str, source: str, entity_ref: str | None
 ) -> tuple[str | None, CatalogIssue | None]:
     if not is_nonempty_str(raw_ref):
         return None, None
     ref_kind, ref_name = parse_entity_ref(raw_ref, default_kind=default_kind)
     if ref_kind != default_kind.lower() or ref_name not in known:
         msg = f"unresolved {field_name} reference '{raw_ref}'"
-        return None, CatalogIssue("unresolved-ref", msg, source, entity_ref)
+        return None, CatalogIssue("unresolved-ref", msg, source, entity_ref or None)
     return ref_name, None
 
 
 def _check_parent_ref(
     entity: Entity, domains: set[str], systems: set[str], rel: str
 ) -> list[CatalogIssue]:
+    ref = entity.ref or None
     if entity.kind == "System":
-        _, issue = _check_single_ref(entity.spec.get("domain"), "Domain", domains, "domain", rel, entity.ref)
+        _, issue = _check_single_ref(entity.spec.get("domain"), "Domain", domains, "domain", rel, ref)
         return [issue] if issue else []
     if entity.kind in ("Component", "API"):
-        _, issue = _check_single_ref(entity.spec.get("system"), "System", systems, "system", rel, entity.ref)
+        _, issue = _check_single_ref(entity.spec.get("system"), "System", systems, "system", rel, ref)
         return [issue] if issue else []
     return []
 
@@ -282,7 +314,8 @@ def _check_duplicate_providers(providers: dict[str, list[Entity]], root: Path) -
     for api_name, owners in sorted(providers.items()):
         for extra in owners[1:]:
             msg = f"API '{api_name}' provided by multiple components (first: {owners[0].name})"
-            issues.append(CatalogIssue("api-multiple-providers", msg, _rel_source(extra.source, root), extra.ref))
+            rel = _rel_source(extra.source, root)
+            issues.append(CatalogIssue("api-multiple-providers", msg, rel, extra.ref or None))
     return issues
 
 
@@ -321,14 +354,19 @@ def _check_component_api_refs(
 
 
 def _check_component_readme(entity: Entity, root: Path, rel: str) -> list[CatalogIssue]:
+    ref = entity.ref or None
     readme_path = entity.source.parent / "README.md"
     if (readme_path.exists() or readme_path.is_symlink()) and not paths.is_within_root(readme_path, root):
-        return [CatalogIssue("path-outside-root", "service README.md escapes catalog root", rel, entity.ref)]
+        return [CatalogIssue("path-outside-root", "service README.md escapes catalog root", rel, ref)]
     if not readme_path.is_file():
-        return [CatalogIssue("readme-missing", "missing required service README.md", rel, entity.ref)]
-    headings = set(H2_HEADING_PATTERN.findall(readme_path.read_text(encoding="utf-8")))
+        return [CatalogIssue("readme-missing", "missing required service README.md", rel, ref)]
+    try:
+        text = readme_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        return [CatalogIssue("read-error", f"failed to read service README.md: {err}", rel, ref)]
+    headings = extract_h2_headings(text)
     return [
-        CatalogIssue("readme-section-missing", f"README.md missing required section '## {section}'", rel, entity.ref)
+        CatalogIssue("readme-section-missing", f"README.md missing required section '## {section}'", rel, ref)
         for section in README_REQUIRED_SECTIONS
         if section not in headings
     ]
@@ -345,7 +383,7 @@ def _check_components(catalog: Catalog) -> list[CatalogIssue]:
             raw_ann = raw_meta.get("annotations") if isinstance(raw_meta, dict) else None
             if not (isinstance(raw_ann, dict) and BASE_URL_ENV_ANNOTATION in raw_ann):
                 msg = f"component consumes APIs but omits annotation '{BASE_URL_ENV_ANNOTATION}'"
-                issues.append(CatalogIssue("base-url-env-missing", msg, rel, entity.ref))
+                issues.append(CatalogIssue("base-url-env-missing", msg, rel, entity.ref or None))
     return issues
 
 
@@ -454,7 +492,7 @@ class _GraphLinks:
     edges: tuple[tuple[str, str, str], ...]
 
 
-def _collect_graph_links(components: dict[str, Entity]) -> _GraphLinks:
+def _collect_graph_links(components: dict[str, Entity], known_apis: set[str]) -> _GraphLinks:
     provides, consumes = {}, {}
     api_provider: dict[str, str] = {}
     api_consumers: dict[str, set[str]] = {}
@@ -462,9 +500,11 @@ def _collect_graph_links(components: dict[str, Entity]) -> _GraphLinks:
         provides[name] = _canonical_api_list(entity.spec.get("providesApis"))
         consumes[name] = _canonical_api_list(entity.spec.get("consumesApis"))
         for api_name in provides[name]:
-            api_provider.setdefault(api_name, name)
+            if api_name in known_apis:
+                api_provider.setdefault(api_name, name)
         for api_name in consumes[name]:
-            api_consumers.setdefault(api_name, set()).add(name)
+            if api_name in known_apis:
+                api_consumers.setdefault(api_name, set()).add(name)
     edges, depends_on, consumed_by = _build_dependency_edges(components, consumes, api_provider)
     return _GraphLinks(provides, consumes, api_provider, api_consumers, depends_on, consumed_by, edges)
 
@@ -527,7 +567,7 @@ def build_index(target: Catalog | Path | str) -> CatalogIndex:
     systems_raw = _first_by_name(catalog.by_kind("System"))
     components = _first_by_name(catalog.by_kind("Component"))
     apis_raw = _first_by_name(catalog.by_kind("API"))
-    links = _collect_graph_links(components)
+    links = _collect_graph_links(components, set(apis_raw))
     services, sys_services = _index_services(catalog.root, components, systems_raw, links)
     apis, sys_apis = _index_apis(catalog.root, apis_raw, systems_raw, links)
     systems = {

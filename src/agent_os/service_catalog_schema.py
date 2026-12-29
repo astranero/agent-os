@@ -25,7 +25,8 @@ BASE_URL_ENV_ANNOTATION = "agent-os.dev/base-url-env"
 MAX_NAME_LENGTH = 63
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*$")
 ENV_VAR_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
-H2_HEADING_PATTERN = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
+H2_HEADING_PATTERN = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+_ATX_CLOSING_HASH_RE = re.compile(r"[ \t]+#+$")
 
 README_REQUIRED_SECTIONS: tuple[str, ...] = (
     "Purpose",
@@ -60,13 +61,52 @@ class CatalogIssue:
 
 
 def parse_entity_ref(raw_ref: str, *, default_kind: str) -> tuple[str, str]:
-    """Parse `[kind:][namespace/]name` into `(lowercase_kind, name)`."""
+    """Parse `[kind:][default/]name` into `(lowercase_kind, name)`.
+
+    Preserves non-default or empty namespaces (e.g. `other/foo`, `/foo`) in the
+    returned name so cross-namespace and malformed refs never silently match
+    `default`-namespace entities.
+    """
     if ":" in raw_ref:
         kind_part, rest = raw_ref.split(":", 1)
     else:
         kind_part, rest = default_kind, raw_ref
-    name_part = rest.split("/", 1)[1] if "/" in rest else rest
+    if "/" in rest:
+        ns_part, tail = rest.split("/", 1)
+        name_part = tail if ns_part.lower() == "default" else rest
+    else:
+        name_part = rest
     return kind_part.lower(), name_part
+
+
+def _next_fence_state(line: str, fence_char: str, fence_len: int) -> tuple[str, int, bool]:
+    """Track CommonMark fenced code blocks; return `(char, len, skip_line)`."""
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3:
+        return fence_char, fence_len, bool(fence_char)
+    if fence_char:
+        closes = stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char + " \t") == ""
+        return ("", 0, True) if closes else (fence_char, fence_len, True)
+    if stripped.startswith(("```", "~~~")):
+        ch = stripped[0]
+        run = len(stripped) - len(stripped.lstrip(ch))
+        if ch == "~" or "`" not in stripped[run:]:
+            return ch, run, True
+    return "", 0, False
+
+
+def extract_h2_headings(text: str) -> set[str]:
+    """Extract level-2 ATX heading texts outside fenced code blocks."""
+    headings: set[str] = set()
+    fence_char, fence_len = "", 0
+    for line in text.splitlines():
+        fence_char, fence_len, skip = _next_fence_state(line, fence_char, fence_len)
+        if skip:
+            continue
+        match = H2_HEADING_PATTERN.match(line)
+        if match:
+            headings.add(_ATX_CLOSING_HASH_RE.sub("", match.group(1)).strip(" \t"))
+    return headings
 
 
 def is_nonempty_str(value: Any) -> bool:
