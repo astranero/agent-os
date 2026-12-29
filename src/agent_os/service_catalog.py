@@ -29,8 +29,9 @@ __all__ = [
     "API_TYPES", "API_VERSION", "BASE_URL_ENV_ANNOTATION", "DEFAULT_CATALOG_FILE",
     "DEFAULT_TOPOLOGY", "ENV_VAR_PATTERN", "H2_HEADING_PATTERN", "MAX_NAME_LENGTH",
     "NAME_PATTERN", "README_REQUIRED_SECTIONS", "SUPPORTED_KINDS", "SUPPORTED_TOPOLOGIES",
-    "TOPOLOGY_ANNOTATION", "Catalog", "CatalogError", "CatalogIssue", "Entity",
-    "load_catalog", "parse_entity_ref", "validate_catalog", "validate_document",
+    "TOPOLOGY_ANNOTATION", "ApiRecord", "Catalog", "CatalogError", "CatalogIndex",
+    "CatalogIssue", "Entity", "ServiceRecord", "SystemRecord",
+    "build_index", "load_catalog", "parse_entity_ref", "validate_catalog", "validate_document",
 ]
 
 
@@ -346,6 +347,197 @@ def _check_components(catalog: Catalog) -> list[CatalogIssue]:
                 msg = f"component consumes APIs but omits annotation '{BASE_URL_ENV_ANNOTATION}'"
                 issues.append(CatalogIssue("base-url-env-missing", msg, rel, entity.ref))
     return issues
+
+
+@dataclass(frozen=True)
+class ServiceRecord:
+    """Indexed view of one Component (service) with resolved API and graph links."""
+
+    name: str
+    entity: Entity
+    service_dir: Path
+    readme_path: Path | None
+    system: str | None
+    topology: str
+    base_url_env: str | None
+    provides_apis: tuple[str, ...]
+    consumes_apis: tuple[str, ...]
+    depends_on_services: tuple[str, ...]
+    consumed_by_services: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ApiRecord:
+    """Indexed view of one API entity with provider, consumers, and contract path."""
+
+    name: str
+    entity: Entity
+    api_type: str
+    system: str | None
+    provider: str | None
+    consumers: tuple[str, ...]
+    definition_path: Path | None
+
+
+@dataclass(frozen=True)
+class SystemRecord:
+    """Indexed view of one System entity with topology and member services/APIs."""
+
+    name: str
+    entity: Entity
+    domain: str | None
+    topology: str
+    services: tuple[str, ...]
+    apis: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CatalogIndex:
+    """Structured graph index over a Catalog for query, context-fit, and scaffold tools."""
+
+    root: Path
+    domains: dict[str, Entity]
+    systems: dict[str, SystemRecord]
+    services: dict[str, ServiceRecord]
+    apis: dict[str, ApiRecord]
+    edges: tuple[tuple[str, str, str], ...]
+
+
+def _first_by_name(entities: list[Entity]) -> dict[str, Entity]:
+    result: dict[str, Entity] = {}
+    for entity in entities:
+        if entity.name:
+            result.setdefault(entity.name, entity)
+    return dict(sorted(result.items()))
+
+
+def _canonical_ref_name(raw_ref: Any, default_kind: str) -> str | None:
+    if not is_nonempty_str(raw_ref):
+        return None
+    ref_kind, ref_name = parse_entity_ref(raw_ref, default_kind=default_kind)
+    return ref_name if ref_kind == default_kind.lower() else None
+
+
+def _canonical_api_list(raw_list: Any) -> tuple[str, ...]:
+    if not isinstance(raw_list, list):
+        return ()
+    refs = (parse_entity_ref(r, default_kind="API") for r in raw_list if is_nonempty_str(r))
+    return tuple(sorted({name if kind == "api" else f"{kind}:{name}" for kind, name in refs}))
+
+
+def _safe_readme_path(entity: Entity, root: Path) -> Path | None:
+    candidate = entity.source.parent / "README.md"
+    return candidate.resolve() if (candidate.is_file() and paths.is_within_root(candidate, root)) else None
+
+
+def _safe_definition_path(entity: Entity, root: Path) -> Path | None:
+    defn = entity.spec.get("definition")
+    if not isinstance(defn, dict) or not is_nonempty_str(defn.get("$text")):
+        return None
+    resolved = _resolve_inside_root(entity.source.parent, defn["$text"], root)
+    return resolved if (resolved is not None and resolved.is_file()) else None
+
+
+def _system_topology(entity: Entity | None) -> str:
+    topo = entity.annotations.get(TOPOLOGY_ANNOTATION) if entity else None
+    return topo if topo in SUPPORTED_TOPOLOGIES else DEFAULT_TOPOLOGY
+
+
+@dataclass(frozen=True)
+class _GraphLinks:
+    provides: dict[str, tuple[str, ...]]
+    consumes: dict[str, tuple[str, ...]]
+    api_provider: dict[str, str]
+    api_consumers: dict[str, set[str]]
+    depends_on: dict[str, set[str]]
+    consumed_by: dict[str, set[str]]
+    edges: tuple[tuple[str, str, str], ...]
+
+
+def _collect_graph_links(components: dict[str, Entity]) -> _GraphLinks:
+    provides, consumes = {}, {}
+    api_provider: dict[str, str] = {}
+    api_consumers: dict[str, set[str]] = {}
+    for name, entity in components.items():
+        provides[name] = _canonical_api_list(entity.spec.get("providesApis"))
+        consumes[name] = _canonical_api_list(entity.spec.get("consumesApis"))
+        for api_name in provides[name]:
+            api_provider.setdefault(api_name, name)
+        for api_name in consumes[name]:
+            api_consumers.setdefault(api_name, set()).add(name)
+    edges, depends_on, consumed_by = _build_dependency_edges(components, consumes, api_provider)
+    return _GraphLinks(provides, consumes, api_provider, api_consumers, depends_on, consumed_by, edges)
+
+
+def _build_dependency_edges(
+    components: dict[str, Entity], consumes: dict[str, tuple[str, ...]], api_provider: dict[str, str]
+) -> tuple[tuple[tuple[str, str, str], ...], dict[str, set[str]], dict[str, set[str]]]:
+    edges: set[tuple[str, str, str]] = set()
+    depends_on: dict[str, set[str]] = {name: set() for name in components}
+    consumed_by: dict[str, set[str]] = {name: set() for name in components}
+    for svc_name, consumed in consumes.items():
+        for api_name in consumed:
+            if (provider := api_provider.get(api_name)) is None:
+                continue
+            edges.add((svc_name, api_name, provider))
+            if provider != svc_name:
+                depends_on[svc_name].add(provider)
+                consumed_by[provider].add(svc_name)
+    return tuple(sorted(edges)), depends_on, consumed_by
+
+
+def _index_services(
+    root: Path, components: dict[str, Entity], systems_raw: dict[str, Entity], links: _GraphLinks
+) -> tuple[dict[str, ServiceRecord], dict[str, list[str]]]:
+    services: dict[str, ServiceRecord] = {}
+    sys_services: dict[str, list[str]] = {name: [] for name in systems_raw}
+    for name, entity in components.items():
+        sys_name = _canonical_ref_name(entity.spec.get("system"), "System")
+        if sys_name in sys_services:
+            sys_services[sys_name].append(name)
+        topo = _system_topology(systems_raw.get(sys_name) if sys_name else None)
+        services[name] = ServiceRecord(
+            name, entity, entity.service_dir, _safe_readme_path(entity, root), sys_name, topo,
+            entity.annotations.get(BASE_URL_ENV_ANNOTATION), links.provides[name], links.consumes[name],
+            tuple(sorted(links.depends_on[name])), tuple(sorted(links.consumed_by[name])),
+        )
+    return services, sys_services
+
+
+def _index_apis(
+    root: Path, apis_raw: dict[str, Entity], systems_raw: dict[str, Entity], links: _GraphLinks
+) -> tuple[dict[str, ApiRecord], dict[str, list[str]]]:
+    apis: dict[str, ApiRecord] = {}
+    sys_apis: dict[str, list[str]] = {name: [] for name in systems_raw}
+    for name, entity in apis_raw.items():
+        sys_name = _canonical_ref_name(entity.spec.get("system"), "System")
+        if sys_name in sys_apis:
+            sys_apis[sys_name].append(name)
+        apis[name] = ApiRecord(
+            name, entity, _str_field(entity.spec, "type"), sys_name, links.api_provider.get(name),
+            tuple(sorted(links.api_consumers.get(name, set()))), _safe_definition_path(entity, root),
+        )
+    return apis, sys_apis
+
+
+def build_index(target: Catalog | Path | str) -> CatalogIndex:
+    """Build a deterministic entity and dependency graph index over a catalog."""
+    catalog = target if isinstance(target, Catalog) else load_catalog(target)
+    domains = _first_by_name(catalog.by_kind("Domain"))
+    systems_raw = _first_by_name(catalog.by_kind("System"))
+    components = _first_by_name(catalog.by_kind("Component"))
+    apis_raw = _first_by_name(catalog.by_kind("API"))
+    links = _collect_graph_links(components)
+    services, sys_services = _index_services(catalog.root, components, systems_raw, links)
+    apis, sys_apis = _index_apis(catalog.root, apis_raw, systems_raw, links)
+    systems = {
+        name: SystemRecord(
+            name, entity, _canonical_ref_name(entity.spec.get("domain"), "Domain"),
+            _system_topology(entity), tuple(sorted(sys_services[name])), tuple(sorted(sys_apis[name])),
+        )
+        for name, entity in systems_raw.items()
+    }
+    return CatalogIndex(catalog.root, domains, systems, services, apis, links.edges)
 
 
 def validate_catalog(target: Catalog | Path | str) -> list[CatalogIssue]:
