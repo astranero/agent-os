@@ -169,7 +169,7 @@ class RealRepositoryProviderTests(unittest.TestCase):
             (plugin_root / "plugin.json").read_text(encoding="utf-8")
         )
         self.assertEqual(plugin_manifest["name"], "agent-os")
-        self.assertEqual(plugin_manifest["version"], "0.4.0")
+        self.assertEqual(plugin_manifest["version"], "0.5.0")
         self.assertEqual(plugin_manifest["logo"], "assets/logo.svg")
         self.assertTrue((plugin_root / "assets" / "logo.svg").is_file())
         self.assertTrue((plugin_root / "rules" / "AGENTS.md").is_file())

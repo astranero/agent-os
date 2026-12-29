@@ -10,7 +10,7 @@
   <a href="https://github.com/astranero/repo-guard"><img src="https://img.shields.io/badge/engine-repo--guard-06B6D4?style=flat-square" alt="Analysis Engine: repo-guard" /></a>
 </p>
 
-# Agent OS — Portable AI Engineering Operating System (v0.4.0)
+# Agent OS — Portable AI Engineering Operating System (v0.5.0)
 
 Agent OS is a self-contained, harness-neutral engineering operating system (only **1 runtime dependency: `PyYAML`**) that governs coding agents — **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, **Gemini CLI**, and **GitHub Copilot** — with canonical `.ai/` governance, deterministic multi-provider compilation, fail-closed in-loop hooks, offline OWASP ASI01–ASI10 surface auditing, paved-road verification receipts, and 1-command clean-machine setup.
 
@@ -50,12 +50,12 @@ agent-os doctor
 
 | Harness | User-Level Setup (`agent-os setup`) | Hooks Protocol | Rules & Skills | Fail-Closed Probe (`doctor`) |
 |---|---|---|---|---|
-| **Antigravity** | `~/.gemini/config/plugins/agent-os/` (standalone plugin bundle) | `PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop` (`--format antigravity`) | `rules/AGENTS.md` + 12 skills | Active `git push --force` deny + `agy plugin validate --strict` |
-| **Claude Code** | `~/.claude/{settings.json,skills/,agents/,CLAUDE.md}` | `PreToolUse`, `PostToolUse`, `Stop` (`--format claude`, exit 2 deny) | Marker-delimited `CLAUDE.md` + 12 skills + 7 agents | Active `Bash` force-push deny (exit 2) |
-| **Codex CLI** | `~/.codex/{hooks.json,skills/,AGENTS.md}` | `PreToolUse`, `PostToolUse`, `Stop` (`--format claude`) | Marker-delimited `AGENTS.md` + 12 skills | Active `shell_command` force-push deny (exit 2) |
-| **Cursor** | `~/.cursor/{hooks.json,skills/}` | `beforeShellExecution`, `afterFileEdit`, `stop` (`--format cursor`) | 12 skills (repo: `.cursor/rules/*.mdc`) | Active `beforeShellExecution` `permission: deny` |
+| **Antigravity** | `~/.gemini/config/plugins/agent-os/` (standalone plugin bundle) | `PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop` (`--format antigravity`) | `rules/AGENTS.md` + 16 skills + 3 agents | Active `git push --force` deny + `agy plugin validate --strict` |
+| **Claude Code** | `~/.claude/{settings.json,skills/,agents/,CLAUDE.md}` | `PreToolUse`, `PostToolUse`, `Stop` (`--format claude`, exit 2 deny) | Marker-delimited `CLAUDE.md` + 16 skills + 10 agents | Active `Bash` force-push deny (exit 2) |
+| **Codex CLI** | `~/.codex/{hooks.json,skills/,AGENTS.md}` | `PreToolUse`, `PostToolUse`, `Stop` (`--format claude`) | Marker-delimited `AGENTS.md` + 16 skills | Active `shell_command` force-push deny (exit 2) |
+| **Cursor** | `~/.cursor/{hooks.json,skills/}` | `beforeShellExecution`, `afterFileEdit`, `stop` (`--format cursor`) | 16 skills (repo: `.cursor/rules/*.mdc`) | Active `beforeShellExecution` `permission: deny` |
 | **Gemini CLI** | `~/.gemini/{settings.json,GEMINI.md}` | `BeforeTool`, `AfterTool`, `BeforeAgent`, `AfterAgent` (`--format gemini`) | Marker-delimited `GEMINI.md` | Active `run_shell_command` `decision: deny` |
-| **GitHub Copilot** | `~/.copilot/skills/` (repo: `.github/copilot-instructions.md` & `.github/agents/`) | N/A (skills & repo instructions) | 12 skills | Surface security audit |
+| **GitHub Copilot** | `~/.copilot/skills/` (repo: `.github/copilot-instructions.md` & `.github/agents/`) | N/A (skills & repo instructions) | 16 skills | Surface security audit |
 
 Adding any future coding harness is a single declarative `HarnessSpec` entry in [`src/agent_os/harness_adapters.py`](src/agent_os/harness_adapters.py).
 
@@ -73,6 +73,17 @@ Adding any future coding harness is a single declarative `HarnessSpec` entry in 
 - **Explicit directory ownership:** `.ai/` holds committed `agent-os` governance; `.repo-guard/` holds machine-generated analysis baselines, OpenVEX attestations, and config (append-only `.repo-guard/*.jsonl` telemetry logs are excluded from PR batch-size ceilings).
 - **Receipts & PR Review Packets:** `agent-os verify --receipt receipt.md --json-out verify.json` embeds `repo-guard` release-gate scores, top findings, and DORA `value-stream` telemetry (including `--repo-guard-diff` fallback); `agent-os packet --repo-guard-json verify.json` renders both sections deterministically into PR review packets.
 - **Unified diagnostics:** `agent-os doctor` verifies `repo-guard` hook-mode overlap, Antigravity MCP registration, and zero-network feed freshness/schedule status alongside all 5 harness fail-closed probes.
+
+---
+
+## Contract-First Services, Context Budgets & Parallel Build Loop (v0.5.0)
+
+Agent OS v0.5.0 introduces a complete contract-first, context-rot-resistant engineering loop (Constitution Rules 17 & 18, ADR-001):
+
+- **Backstage-Compatible Service Catalog KB (`agent-os catalog`, `agent-os service new`):** Per-project `catalog-info.yaml` (`Domain`/`System`/`Component`/`API`/`Location`), machine-readable contracts (`OpenAPI 3.1`, `AsyncAPI 3`, `.proto`) alongside fixed-section service `README.md` docs, plus deterministic static-first **Context Packs** (`agent-os catalog query --budget 3000`) with explicit `Gaps` reporting.
+- **Weighted/BPE Context-Fit Gate (`agent-os catalog validate --fit`):** Enforces absolute token ceilings (`<= 25K` green / `25–50K` amber / `> 50K` split, public surface `<= 3K/5K`, fan-out `<= 5`, `<= 15` services per System) using file-type-weighted divisors (`3.2` code, `2.8` JSON/YAML/OpenAPI, `4.2` Markdown) or optional `tiktoken` (`o200k_base`) — never `chars/4`.
+- **Parallel-by-Default Build Loop (`agent-os build`):** DAG + file-lease scheduler (`--parallel N` auto-capped by `agy usage` quota slots, `--parallel 1` deterministic mode), isolated local-disk worktrees and atomic run ledgers (`~/.local/state/agent-os/`), static-first prompt-cache prefix assembly (strict Tier 0–1 cost mode by default), diversified 3-strike retry ladder (stripped failure digest + contrarian Attempt 2 + cross-family Attempt 3 → `needs_human`), concurrent deterministic gates (unit tests, diff-aware test tampering, context fit, contract drift/boundaries, diff-scoped mutation gate), read-only cross-family `service-verifier` running alongside hidden `holdout` acceptance tests, serial rebase-and-reverify merge queue, and concurrent `build integrate` (Schemathesis + Arazzo 1.1 CLI + `repo-guard`).
+- **Step-Level OTLP GenAI Telemetry & Calibration (`agent-os telemetry`, `agent-os bench`, `agent-os queue`):** Fail-open stdlib OTLP JSON spans (`gen_ai.*` + `agent_os.*`) with W3C `TRACEPARENT` propagation, `telemetry trace` waterfall, `telemetry where` failure funnel, `telemetry context` / `build report` (exogenous `initial_context_tokens` stratification, Wilson 95% CIs, `n >= 30 / 80` sample floors, optional DuckDB + MLflow 3 OTLP export), 20-card A/B benchmark (`bench`) + paired Tier-2 lever promotion harness with 10% holdback kill switch, and off-peak `queue`.
 
 ---
 
@@ -131,8 +142,8 @@ See [`examples/machine-profile.example.yaml`](examples/machine-profile.example.y
 
 1. **Canonical Control Plane (`.ai/` & bundled `src/agent_os/data/`):**
    - `.ai/principles/` — Constitution, engineering (small-batch vertical slices, complexity bounds), architecture (`.ai/` vs `.repo-guard/` ownership), security (OWASP ASI01–ASI10), testing (RED-GREEN-REFACTOR, anti-theater integrity), and frontend standards.
-   - `.ai/roles/` & `.ai/policies/role-permissions.yaml` — 7 least-privilege roles and 7 code-enforced `NEVER_GRANTABLE_CAPABILITIES` (human-only).
-   - `.ai/workflows/` — 12 progressive-disclosure playbooks (`test-driven-development`, `systematic-debugging`, `verification-harness`, `harness-hardening`, `small-batch-delivery`, `code-review`, `review-sweep`, `vsm-bottleneck-audit`, `skill-security-audit`, `using-git-worktrees`, `documentation-and-adrs`, `skill-creator`).
+   - `.ai/roles/`, `.ai/subagents/`, & `.ai/policies/role-permissions.yaml` — 10 least-privilege roles (including `service-coder`, `service-verifier`, `contract-retriever`), 3 validated Antigravity plugin agents, and 7 code-enforced `NEVER_GRANTABLE_CAPABILITIES` (human-only).
+   - `.ai/workflows/` — 16 progressive-disclosure playbooks (adding `service-decomposition`, `service-contracts`, `contract-retrieval`, `service-build`).
    - `.ai/templates/` — Canonical card, user-story, pull-request, ADR, threat-model, and interface contract templates.
 
 2. **Multi-Provider Compiler (`agent-os compile --check`):**
@@ -163,6 +174,14 @@ agent-os init /path/to/new-repo --owner @you [--vendor-tools]
 agent-os adopt /path/to/existing-repo --owner @you [--vendor-tools]
 agent-os compile [--check] [--targets LIST] [--root DIR]
 
+# Contract-first service catalog, parallel build loop, telemetry, benchmark & off-peak queue
+agent-os catalog <validate|query|graph> [--fit] [--budget 3000] [--service NAME] [--root DIR] [--json]
+agent-os service new <name> --kind <http|events> --lang <py|ts> [--topology modular-monolith|microservices]
+agent-os build <plan|next|record|status|run|integrate|report|emit-workflow> [--parallel N] [--root DIR] [--json]
+agent-os telemetry <trace|where|context|ingest|export> [--since 7d] [--by stage|category|service|lever] [--otlp-endpoint URL]
+agent-os bench <run|report|label> [options]
+agent-os queue <add|list|run> [options]
+
 # Verification, security audit, cards, PRs, patterns, and coordination
 agent-os verify [--junit /tmp/junit.xml] [--receipt /tmp/receipt.md] [--json-out /tmp/verify.json] [--repo-guard-diff RANGE] [--jittest]
 agent-os audit [--json]
@@ -175,8 +194,7 @@ agent-os card validate .ai/templates/examples/pilot-create-account.md
 agent-os pr check --pr-body pr.md --card card.md --draft false
 agent-os packet --pr-body pr.md --card card.md --receipt /tmp/receipt.md --repo-guard-json /tmp/verify.json --output packet.md
 agent-os claim pilot-create-account --role backend-developer --worktree
-agent-os status
-agent-os watchdog
+agent-os <attempt|complete|heartbeat|abort|status|watchdog> [options]
 ```
 
 All `PYTHONDONTWRITEBYTECODE=1 python3 tools/<script>.py` entrypoints remain available as thin compatibility shims delegating to `src/agent_os/`.
@@ -186,7 +204,7 @@ All `PYTHONDONTWRITEBYTECODE=1 python3 tools/<script>.py` entrypoints remain ava
 ## Layout
 
 ```text
-.ai/                Canonical principles, roles, policies, templates, and 12 workflows
+.ai/                Canonical principles, roles, subagents, policies, templates, and 16 workflows
 .agents/            Compiled progressive-disclosure skills and Antigravity hooks.json
 .cursor/rules/      Compiled Cursor .mdc rules
 .github/            Compiled Copilot instructions/agents, generated templates, CI, CODEOWNERS

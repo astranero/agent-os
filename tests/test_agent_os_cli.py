@@ -41,7 +41,7 @@ class AgentOsCliTests(unittest.TestCase):
 
         ver_proc = self._run_module(["--version"])
         self.assertEqual(ver_proc.returncode, 0)
-        self.assertIn("0.4.0", ver_proc.stdout)
+        self.assertIn("0.5.0", ver_proc.stdout)
 
         bad_proc = self._run_module(["nonexistent-subcommand"])
         self.assertEqual(bad_proc.returncode, 2)
