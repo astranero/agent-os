@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import shell_safety
+from agent_os import plugin_agents, shell_safety
 from agent_os.paths import is_within_root, resolve_project_root
 
 ROOT_SURFACE_FILES = (
@@ -130,6 +130,26 @@ def _collect_candidate(
         files.append(candidate)
 
 
+def _collect_plugin_agents(
+    resolved_root: Path, seen_real: set[Path], files: list[Path], findings: list[AuditFinding]
+) -> None:
+    """Collect `plugins/*/agents/*.md` manifests while guarding against escaping symlinks."""
+    plugins_dir = resolved_root / "plugins"
+    if plugins_dir.is_symlink() and not is_within_root(plugins_dir, resolved_root):
+        findings.append(AuditFinding("HIGH", "path-escape", "plugins", 1, "surface directory symlink points outside repository root"))
+        return
+    if not plugins_dir.is_dir():
+        return
+    for agents_dir in sorted(plugins_dir.glob("*/agents")):
+        if not is_within_root(agents_dir, resolved_root):
+            rel = agents_dir.relative_to(resolved_root).as_posix()
+            findings.append(AuditFinding("HIGH", "path-escape", rel, 1, "plugin agents directory symlink escapes repository root"))
+            continue
+        if agents_dir.is_dir():
+            for candidate in sorted(agents_dir.glob("*.md")):
+                _collect_candidate(candidate, resolved_root, seen_real, files, findings)
+
+
 def discover_surface_files(root: Path) -> tuple[list[Path], list[AuditFinding]]:
     """Collect unique text files across agent instruction surfaces and flag escaping symlinks."""
     resolved_root = root.resolve()
@@ -149,6 +169,7 @@ def discover_surface_files(root: Path) -> tuple[list[Path], list[AuditFinding]]:
         for candidate in sorted(directory.rglob("*")):
             if "__pycache__" not in candidate.parts:
                 _collect_candidate(candidate, resolved_root, seen_real, files, findings)
+    _collect_plugin_agents(resolved_root, seen_real, files, findings)
     return files, findings
 
 
@@ -326,8 +347,29 @@ def audit_skill_file(skill_path: Path, root: Path) -> list[AuditFinding]:
     return findings
 
 
+def _is_plugin_agent_path(base_root: Path, rel_path: str) -> bool:
+    """Return True for `plugins/*/agents/*.md`, `.ai/subagents/*.md`, or plugin-root `agents/*.md`."""
+    parts = Path(rel_path).parts
+    if not parts or not parts[-1].endswith(".md"):
+        return False
+    if len(parts) == 4 and parts[0] == "plugins" and parts[2] == "agents":
+        return True
+    if len(parts) == 3 and parts[0] == ".ai" and parts[1] == "subagents":
+        return True
+    return len(parts) == 2 and parts[0] == "agents" and (base_root / "plugin.json").is_file()
+
+
+def audit_plugin_agent_file(agent_path: Path, root: Path) -> list[AuditFinding]:
+    """Validate a plugin subagent manifest against Spike S1 schema and safety invariants."""
+    rel_path = agent_path.relative_to(root).as_posix()
+    return [
+        AuditFinding("HIGH", "agent-compliance", rel_path, 1, error)
+        for error in plugin_agents.validate_agent_file(agent_path)
+    ]
+
+
 def _scan_surface_file(base_root: Path, file_path: Path, *, include_mcp: bool) -> list[AuditFinding]:
-    """Read and scan one collected surface file for security, MCP, and skill findings."""
+    """Read and scan one collected surface file for security, MCP, skill, and agent findings."""
     if not include_mcp and file_path.name in (".mcp.json", "mcp_config.json"):
         return []
     rel_path = file_path.relative_to(base_root).as_posix()
@@ -340,6 +382,8 @@ def _scan_surface_file(base_root: Path, file_path: Path, *, include_mcp: bool) -
         found.extend(audit_mcp_config(rel_path, text))
     if file_path.name == "SKILL.md":
         found.extend(audit_skill_file(file_path, base_root))
+    if _is_plugin_agent_path(base_root, rel_path):
+        found.extend(audit_plugin_agent_file(file_path, base_root))
     return found
 
 

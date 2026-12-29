@@ -30,6 +30,7 @@ from agent_os import (
     compile_providers,
     harness_templates,
     hook_probe,
+    plugin_agents,
     plugin_bundle,
     resources,
 )
@@ -95,6 +96,7 @@ def _compile_user_bundle(ai_root: Path) -> UserBundle:
     skills = {wf["name"]: compile_providers.render_skill_md(wf) for wf in workflows}
     agents = {role["name"]: compile_providers.render_github_agent(role) for role in roles}
     raw_plugin = plugin_bundle.render_plugin_files(global_rules, skills, compile_providers.TOOL_MATCHER)
+    raw_plugin.update(plugin_agents.render_agent_files(ai_root))
     prefix = f"{plugin_bundle.PLUGIN_PREFIX}/"
     plugin_files = {
         rel[len(prefix) :]: content for rel, content in raw_plugin.items() if rel.startswith(prefix)
@@ -224,16 +226,16 @@ def sync_managed_markdown(
     return _atomic_write_text(path, updated, dry_run=dry_run, backup_existing=True)
 
 
-def _prune_orphaned_plugin_skills(
-    plugin_root: Path, expected_skills: set[str], *, dry_run: bool
+def _prune_orphaned_plugin_files(
+    plugin_root: Path, pattern: str, expected: set[str], *, dry_run: bool
 ) -> list[dict[str, Any]]:
-    """Remove obsolete compiled `skills/*/SKILL.md` inside `plugins/agent-os/` only."""
+    """Remove obsolete compiled files matching `pattern` inside `plugins/agent-os/` only."""
     if not plugin_root.is_dir():
         return []
     actions: list[dict[str, Any]] = []
-    for existing in sorted(plugin_root.glob("skills/*/SKILL.md")):
+    for existing in sorted(plugin_root.glob(pattern)):
         rel = existing.relative_to(plugin_root).as_posix()
-        if rel in expected_skills:
+        if rel in expected:
             continue
         actions.append({"path": str(existing), "action": "prune", "backup": None})
         if not dry_run:
@@ -251,7 +253,9 @@ def _sync_antigravity_plugin(home: Path, bundle: UserBundle, *, dry_run: bool) -
         for rel, content in sorted(bundle.plugin_files.items())
     ]
     expected_skills = {rel for rel in bundle.plugin_files if rel.startswith("skills/")}
-    actions.extend(_prune_orphaned_plugin_skills(plugin_root, expected_skills, dry_run=dry_run))
+    expected_agents = {rel for rel in bundle.plugin_files if rel.startswith("agents/")}
+    actions.extend(_prune_orphaned_plugin_files(plugin_root, "skills/*/SKILL.md", expected_skills, dry_run=dry_run))
+    actions.extend(_prune_orphaned_plugin_files(plugin_root, "agents/*.md", expected_agents, dry_run=dry_run))
     return actions
 
 

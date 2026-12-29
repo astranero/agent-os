@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import __version__, compile_renderers, harness_templates, plugin_bundle, resources, telemetry
+from agent_os import __version__, compile_renderers, harness_templates, plugin_agents, plugin_bundle, resources, telemetry
 from agent_os import validate_constitution as constitution
 from agent_os.compile_renderers import (
     AGENTS_MD_MAX_BYTES,
@@ -221,6 +221,10 @@ def _add_optional_harness_outputs(
         )
         skill_map = {wf["name"]: render_skill_md(wf) for wf in workflows}
         files.update(plugin_bundle.render_plugin_files(global_rules, skill_map, TOOL_MATCHER))
+        try:
+            files.update(plugin_agents.render_agent_files(root / ".ai"))
+        except plugin_agents.AgentValidationError as error:
+            raise CompilationError(str(error)) from error
     if "package-data" in selected:
         files.update(resources.expected_package_data(root))
 
@@ -271,6 +275,7 @@ def _managed_stale_paths(
         globs.append(".cursor/rules/*.mdc")
     if "plugin" in selected:
         globs.append(f"{plugin_bundle.PLUGIN_PREFIX}/skills/*/SKILL.md")
+        globs.append(f"{plugin_bundle.PLUGIN_PREFIX}/agents/*.md")
     if "package-data" in selected:
         globs.append(f"{resources.DATA_PACKAGE_PREFIX}/**/*")
 
