@@ -170,6 +170,31 @@ def _cmd_export(options: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ingest(options: argparse.Namespace) -> int:
+    from agent_os import telemetry_ingest
+
+    if not options.path.is_file():
+        print(f"ERROR: transcript file not found: {options.path}", file=sys.stderr)
+        return 1
+    run_attrs = {"service": options.service, "card_id": options.card_id, "role": options.role, "attempt": options.attempt}
+    result = telemetry_ingest.ingest_transcript(
+        options.path,
+        trace_id=options.trace,
+        parent_span_id=options.parent_span or "",
+        run_attrs=run_attrs,
+        directory=options.directory,
+        endpoint=options.otlp_endpoint,
+    )
+    if options.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"OK: ingested {result['ingested']} chat span(s) "
+            f"(skipped {result['skipped']}) into trace {result['trace_id']}"
+        )
+    return 0
+
+
 def build_telemetry_parser() -> argparse.ArgumentParser:
     """Build the `agent-os telemetry` CLI parser."""
     parser = argparse.ArgumentParser(prog="agent-os telemetry", description="Inspect and export Agent OS step-level telemetry.")
@@ -186,6 +211,19 @@ def build_telemetry_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--trace", default=None)
     p_exp.add_argument("--dir", dest="directory", type=Path, default=None)
     p_exp.set_defaults(func=_cmd_export)
+
+    p_ing = sub.add_parser("ingest", help="Ingest Antigravity transcript_full.jsonl PLANNER_RESPONSE steps")
+    p_ing.add_argument("path", type=Path)
+    p_ing.add_argument("--trace", default=None)
+    p_ing.add_argument("--parent-span", default=None)
+    p_ing.add_argument("--service", default=None)
+    p_ing.add_argument("--card", dest="card_id", default=None)
+    p_ing.add_argument("--role", default=None)
+    p_ing.add_argument("--attempt", type=int, default=None)
+    p_ing.add_argument("--dir", dest="directory", type=Path, default=None)
+    p_ing.add_argument("--otlp-endpoint", default=None)
+    p_ing.add_argument("--json", action="store_true", dest="as_json")
+    p_ing.set_defaults(func=_cmd_ingest)
     return parser
 
 

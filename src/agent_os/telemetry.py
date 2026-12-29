@@ -257,7 +257,11 @@ def export_otlp_http(
 
 
 def write_otlp_spans(
-    otlp_spans: list[dict[str, Any]], *, endpoint: str | None = None, file_date: str | None = None
+    otlp_spans: list[dict[str, Any]],
+    *,
+    endpoint: str | None = None,
+    file_date: str | None = None,
+    directory: Path | None = None,
 ) -> bool:
     """Append OTLP spans as one JSON line to today's store file (and optional OTLP HTTP); never raises."""
     if not enabled() or not otlp_spans:
@@ -266,7 +270,7 @@ def write_otlp_spans(
     day = file_date or time.strftime("%Y%m%d")
     wrote = False
     try:
-        store = telemetry_dir()
+        store = directory or telemetry_dir()
         store.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(store / f"spans-{day}.jsonl", "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
