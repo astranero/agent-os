@@ -146,6 +146,41 @@ class HookRoleIsolationTests(unittest.TestCase):
         (catalog_repo / ".agents" / "hook-policy.json").write_text('{"schema_version": 1, "digest": "bad"}', encoding="utf-8")
         self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", catalog_repo))
 
+    def test_blocks_symlink_escapes_cross_worktree_control_writes_and_handles_binary_git(self) -> None:
+        repo = self.tmp_root / "sec-repo"
+        _init_git_repo(repo, with_ai=True)
+        wt_a, wt_b = self.tmp_root / "sec-wt-a", self.tmp_root / "sec-wt-b"
+        for branch, wt in (("card/sec-a", wt_a), ("card/sec-b", wt_b)):
+            subprocess.run(["git", "worktree", "add", "-b", branch, str(wt), "HEAD"], cwd=str(repo), capture_output=True, check=True)
+        (wt_b / ".agent-os").mkdir()
+        (wt_b / ".agent-os" / "run.json").write_text(json.dumps({"role": "service-verifier"}), encoding="utf-8")
+
+        # Symlink inside services/ escaping to outside file or main repo policy must be denied
+        (wt_a / "services" / "billing").mkdir(parents=True)
+        outside = self.tmp_root / "outside.py"
+        outside.write_text("x = 1\n", encoding="utf-8")
+        sym_out = wt_a / "services" / "billing" / "escape_out.py"
+        sym_out.symlink_to(outside)
+        sym_pol = wt_a / "services" / "billing" / "escape_pol.py"
+        sym_pol.symlink_to(repo / ".ai" / "policies" / "role-permissions.yaml")
+
+        self.assertIn("symlink-escape", hook_policy.evaluate_role_write("service-coder", str(sym_out), wt_a) or "")
+        self.assertIn("symlink-escape", hook_policy.evaluate_role_write("service-coder", "services/billing/escape_pol.py", wt_a) or "")
+
+        # Direct writes from wt_a to main repo protected files / dependencies or sibling wt_b run.json must be denied
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", str(repo / ".ai" / "policies" / "role-permissions.yaml"), wt_a))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", str(repo / ".agent-os" / "active-run.json"), wt_a))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", str(repo / "requirements.txt"), wt_a))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", str(wt_b / ".agent-os" / "run.json"), wt_a))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", "   ", wt_a))
+
+        # Non-UTF-8 .git and run.json files never crash detect_active_role
+        bad_dir = self.tmp_root / "bad-utf8"
+        (bad_dir / ".agent-os").mkdir(parents=True)
+        (bad_dir / ".git").write_bytes(b"\xff\xfe\x00not-utf8")
+        (bad_dir / ".agent-os" / "run.json").write_bytes(b"\xff\xfe\x00not-json")
+        self.assertIsNone(hook_policy.detect_active_role(bad_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,9 +62,13 @@ def parse_role_permissions_stdlib(policy_path: Path) -> dict[str, dict[str, set[
     """Parse `.ai/policies/role-permissions.yaml` role capabilities without third-party YAML."""
     if not policy_path.is_file():
         return {}
+    try:
+        lines = policy_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
     roles: dict[str, dict[str, set[str]]] = {}
     state: list[Any] = [False, "", ""]
-    for raw_line in policy_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in lines:
         stripped = raw_line.split("#", 1)[0].rstrip()
         if stripped:
             indent = len(stripped) - len(stripped.lstrip(" "))
@@ -78,20 +82,38 @@ def _read_role_file(path: Path) -> str | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     role = data.get("role") if isinstance(data, dict) else None
     return str(role).strip() if isinstance(role, str) and role.strip() else None
 
 
-def _resolve_git_main_root(path: Path) -> Path | None:
+def _resolve_worktree_commondir(gitdir: Path) -> Path | None:
+    """Resolve the primary repo root from a linked worktree's `commondir` file."""
+    commondir_file = gitdir / "commondir"
+    if not commondir_file.is_file():
+        return None
+    try:
+        common_raw = commondir_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not common_raw:
+        return None
+    common = Path(common_raw)
+    common = common.resolve() if common.is_absolute() else (gitdir / common).resolve()
+    if common.name == ".git" and common.parent.is_dir():
+        return common.parent
+    return common if gitdir.parent.name == "worktrees" and common.is_dir() else None
+
+
+def resolve_git_main_root(path: Path) -> Path | None:
     """Resolve the primary repository root for a linked git worktree without subprocesses."""
     dot_git = path / ".git"
     if not dot_git.is_file():
         return None
     try:
         first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
-    except (OSError, IndexError):
+    except (OSError, UnicodeDecodeError, IndexError):
         return None
     if not first_line.lower().startswith("gitdir:"):
         return None
@@ -100,19 +122,16 @@ def _resolve_git_main_root(path: Path) -> Path | None:
         return None
     gitdir = Path(raw_dir)
     gitdir = gitdir.resolve() if gitdir.is_absolute() else (path / gitdir).resolve()
-    commondir_file = gitdir / "commondir"
-    if commondir_file.is_file():
-        try:
-            common_raw = commondir_file.read_text(encoding="utf-8").strip()
-            common = Path(common_raw)
-            common = common.resolve() if common.is_absolute() else (gitdir / common).resolve()
-            if common.name == ".git":
-                return common.parent
-        except OSError:
-            return None
-    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
-        return gitdir.parent.parent.parent
+    main = _resolve_worktree_commondir(gitdir)
+    if main is not None:
+        return main
+    parent = gitdir.parent
+    if parent.name == "worktrees" and parent.parent.name == ".git" and parent.parent.parent.is_dir():
+        return parent.parent.parent
     return None
+
+
+_resolve_git_main_root = resolve_git_main_root
 
 
 def detect_active_role(repo_root: Path, worktree_root: Path | None = None) -> str | None:
@@ -181,9 +200,60 @@ def _load_role_policy(role: str, repo_root: Path) -> tuple[dict[str, set[str]] |
     return (policy, None) if policy is not None else (None, f"Blocked write for unknown role '{role}' (not defined in role-permissions.yaml).")
 
 
-def _check_role_path_caps(role: str, can: set[str], rel: str | None, target_path: str) -> str | None:
+def _is_protected_rel(rel: str) -> bool:
+    """Return True if a repo-relative path matches an always-protected governance path."""
+    return rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES)
+
+
+def _is_symlink_escape(target_path: str, repo_root: Path, rel: str | None) -> bool:
+    """Return True if a lexically in-repo path resolves outside `repo_root` via symlink."""
+    if rel is not None:
+        return False
+    candidate = Path(target_path)
+    raw = candidate if candidate.is_absolute() else (repo_root / candidate)
+    lexical = Path(os.path.normpath(str(raw)))
+    roots = {Path(os.path.normpath(str(repo_root))), Path(os.path.normpath(str(repo_root.resolve())))}
+    return any(lexical.is_relative_to(root) for root in roots)
+
+
+def _matches_protected_suffix(target_path: str, repo_root: Path) -> str | None:
+    """Return matched governance path suffix if resolved target hits a control file in any worktree."""
+    candidate = Path(target_path)
+    resolved = (candidate.resolve() if candidate.is_absolute() else (repo_root / candidate).resolve()).as_posix()
+    for protected in ALWAYS_PROTECTED_FILES:
+        if resolved.endswith(f"/{protected}"):
+            return protected
+    return None
+
+
+def _check_protected_target(role: str, target_path: str, repo_root: Path, rel: str | None) -> str | None:
+    """Block protected governance paths, symlink escapes, and cross-worktree control writes."""
+    if not str(target_path).strip():
+        return f"Blocked empty target write for role '{role}'."
+    if rel is not None and _is_protected_rel(rel):
+        return f"Blocked protected-path write for role '{role}': '{rel}' requires human approval."
+    if _is_symlink_escape(target_path, repo_root, rel):
+        return f"Blocked symlink-escape write for role '{role}': '{target_path}' resolves outside repo."
     if rel is None:
-        return None if "implement_feature_code" in can else f"Blocked outside-repo write for restricted role '{role}': '{target_path}'."
+        main_root = _resolve_git_main_root(repo_root)
+        main_rel = relative_repo_path(target_path, main_root) if main_root is not None else None
+        if main_rel is not None and _is_protected_rel(main_rel):
+            return f"Blocked protected-path write for role '{role}': '{main_rel}' requires human approval."
+        suffix = _matches_protected_suffix(target_path, repo_root)
+        if suffix is not None:
+            return f"Blocked protected-path write for role '{role}': '{suffix}' requires human approval."
+    return None
+
+
+def _check_role_path_caps(role: str, can: set[str], rel: str | None, target_path: str, repo_root: Path) -> str | None:
+    if rel is None:
+        if "implement_feature_code" not in can:
+            return f"Blocked outside-repo write for restricted role '{role}': '{target_path}'."
+        main_root = _resolve_git_main_root(repo_root)
+        main_rel = relative_repo_path(target_path, main_root) if main_root is not None else None
+        if main_rel is not None and "add_runtime_dependency" not in can and Path(main_rel).name in DEPENDENCY_FILES:
+            return f"Blocked role-boundary write: role '{role}' lacks 'add_runtime_dependency' for '{main_rel}'."
+        return None
     if "implement_feature_code" not in can and rel.startswith(PROD_CODE_PREFIXES):
         return f"Blocked role-boundary write: role '{role}' lacks 'implement_feature_code' for '{rel}'."
     if "add_runtime_dependency" not in can and Path(rel).name in DEPENDENCY_FILES:
@@ -193,15 +263,16 @@ def _check_role_path_caps(role: str, can: set[str], rel: str | None, target_path
 
 def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | None:
     """Enforce role-boundary and protected-path write restrictions for an active role."""
-    rel = relative_repo_path(target_path, repo_root)
-    if rel is not None and (rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES)):
-        return f"Blocked protected-path write for role '{role}': '{rel}' requires human approval."
+    rel = relative_repo_path(target_path, repo_root) if str(target_path).strip() else None
+    protected_err = _check_protected_target(role, target_path, repo_root, rel)
+    if protected_err is not None:
+        return protected_err
     policy, err = _load_role_policy(role, repo_root)
     if err is not None or policy is None:
         return err
     if role in READ_ONLY_ROLES:
         return f"Blocked file write for role '{role}': role is read-only and cannot modify '{rel or target_path}'."
-    return _check_role_path_caps(role, policy["can"], rel, target_path)
+    return _check_role_path_caps(role, policy["can"], rel, target_path, repo_root)
 
 
 def session_state_path(payload: dict[str, Any], repo_root: Path) -> Path:
