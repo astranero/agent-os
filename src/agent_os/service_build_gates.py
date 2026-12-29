@@ -7,12 +7,9 @@ import concurrent.futures
 import contextvars
 import json
 import os
-import re
-import shlex
-import subprocess
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,14 +21,12 @@ from agent_os import (
     paths,
     repo_guard_bridge,
     run_ledger,
+    service_build_prep,
     service_build_runner,
     telemetry,
-    validate_card,
 )
 
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_FORBIDDEN_SHELL_TOKENS = frozenset({"|", ";", "||", ">", ">>", "<", "<<", "&"})
-_FENCE_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+parse_verification_commands = service_build_prep.parse_verification_commands
 
 
 @dataclass(frozen=True)
@@ -48,6 +43,7 @@ class GateContext:
     test_commands: tuple[str, ...] = ()
     timeout_s: int = 120
     card_text: str = ""
+    cancel_token: service_build_prep.GateCancelToken | None = None
 
 
 @dataclass(frozen=True)
@@ -140,70 +136,6 @@ def _write_log(log_dir: Path, filename: str, content: str) -> Path:
     return target
 
 
-def parse_verification_commands(card_text: str) -> tuple[str, ...]:
-    """Extract executable lines from `## Verification commands` code fence in a card."""
-    _, sections = validate_card.split_sections(card_text or "")
-    raw = sections.get("Verification commands", "")
-    if not raw.strip():
-        return ()
-    blocks = _FENCE_BLOCK_RE.findall(raw)
-    body = "\n".join(blocks) if blocks else raw
-    return tuple(ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#"))
-
-
-def _split_segments(tokens: list[str]) -> list[list[str]]:
-    segments: list[list[str]] = [[]]
-    for tok in tokens:
-        if tok in _FORBIDDEN_SHELL_TOKENS or "$(" in tok or "`" in tok:
-            raise ValueError(f"unsupported shell operator in verification command: {tok!r}")
-        if tok == "&&":
-            if segments[-1]:
-                segments.append([])
-        else:
-            segments[-1].append(tok)
-    return [seg for seg in segments if seg]
-
-
-def _parse_segment_env(seg: list[str], cmd_line: str) -> tuple[dict[str, str], list[str]]:
-    env_ov: dict[str, str] = {}
-    idx = 0
-    while idx < len(seg) and _ENV_ASSIGN_RE.match(seg[idx]):
-        k, _, v = seg[idx].partition("=")
-        env_ov[k] = v
-        idx += 1
-    argv = seg[idx:]
-    if not argv:
-        raise ValueError(f"verification command has no executable: {cmd_line!r}")
-    return env_ov, argv
-
-
-def _split_chained_argv(cmd_line: str) -> list[tuple[dict[str, str], list[str]]]:
-    tokens = shlex.split(cmd_line)
-    return [_parse_segment_env(seg, cmd_line) for seg in _split_segments(tokens)] if tokens else []
-
-
-def _exec_test_command(cmd_line: str, cwd: Path, timeout_s: int) -> tuple[int, str, bool]:
-    try:
-        steps = _split_chained_argv(cmd_line)
-    except ValueError as exc:
-        return 2, str(exc), False
-    chunks: list[str] = []
-    for env_ov, argv in steps:
-        env = telemetry.child_env({**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env_ov})
-        try:
-            proc = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=max(1, timeout_s), check=False)
-        except subprocess.TimeoutExpired as exc:
-            chunks.append(f"$ {cmd_line}\nTIMEOUT after {timeout_s}s: {exc}")
-            return 124, "\n".join(chunks), True
-        except OSError as exc:
-            chunks.append(f"$ {cmd_line}\nOSERROR: {exc}")
-            return 1, "\n".join(chunks), False
-        chunks.append(f"$ {' '.join(argv)}\n{proc.stdout}{proc.stderr}".rstrip())
-        if proc.returncode != 0:
-            return proc.returncode, "\n".join(chunks), False
-    return 0, "\n".join(chunks), False
-
-
 def _default_test_commands(ctx: GateContext) -> tuple[str, ...]:
     if ctx.test_commands:
         return ctx.test_commands
@@ -226,10 +158,12 @@ def _run_tests_gate(ctx: GateContext) -> GateOutcome:
         outputs: list[str] = []
         rc, timed_out = 0, False
         for cmd in cmds:
-            rc, out, timed_out = _exec_test_command(cmd, ctx.worktree, ctx.timeout_s)
+            rc, out, timed_out = service_build_prep.exec_test_command(cmd, ctx.worktree, ctx.timeout_s, ctx.cancel_token)
             outputs.append(out)
             if rc != 0:
                 break
+        if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled() and rc == 130:
+            return GateOutcome("gate.tests", "skipped", True, duration_ms=int((time.monotonic() - start) * 1000))
         combined = "\n\n".join(outputs) + "\n"
         log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_tests.log", combined)
         sp.set("agent_os.log_path", str(log_path))
@@ -262,17 +196,21 @@ def _make_rg_subgate(name: str, check_fn: Callable[..., dict[str, Any]], default
     def _runner(ctx: GateContext) -> GateOutcome:
         res = check_fn(
             ctx.worktree, diff_base=ctx.base_ref, timeout_s=ctx.timeout_s,
-            card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt,
+            card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers),
         )
         return _outcome_from_rg_gate(name, res, ctx, default_cat)
     return _runner
 
 
 def _run_rg_diff_gate(ctx: GateContext) -> GateOutcome:
-    res = repo_guard_bridge.run_repo_guard_check(
-        ctx.worktree, diff_range=ctx.base_ref, diff_base=None, include_value_stream=False, timeout_s=ctx.timeout_s,
-    )
-    return _outcome_from_rg_gate("gate.repo_guard_diff", res, ctx, "infra")
+    with telemetry.span("gate.repo_guard_diff", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
+        res = repo_guard_bridge.run_repo_guard_check(
+            ctx.worktree, diff_range=ctx.base_ref, diff_base=None, include_value_stream=False, timeout_s=ctx.timeout_s,
+        )
+        out = _outcome_from_rg_gate("gate.repo_guard_diff", res, ctx, "infra")
+        if out.status == "failed":
+            sp.fail(out.failure_category or "infra", error_type="RepoGuardDiffFailed", message=str(res.get("summary") or ""))
+        return out
 
 
 def _run_context_fit_gate(ctx: GateContext) -> GateOutcome:
@@ -292,7 +230,7 @@ def _run_context_fit_gate(ctx: GateContext) -> GateOutcome:
 def _run_mutation_gate(ctx: GateContext) -> GateOutcome:
     res = mutation_gate.run_mutation_gate(
         ctx.worktree, base_ref=ctx.base_ref, timeout_s=ctx.timeout_s,
-        card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt,
+        card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers),
     )
     raw_txt = res.failure_digest or res.unverified_surface or f"mutation status={res.status} score={res.score}"
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", raw_txt + "\n")
@@ -317,6 +255,8 @@ def _build_gate_tasks(hooks: GateHooks | None) -> list[tuple[str, GateFn]]:
 
 
 def _safe_gate_call(name: str, fn: GateFn, ctx: GateContext) -> GateOutcome:
+    if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled():
+        return GateOutcome(name, "skipped", True)
     try:
         return fn(ctx)
     except Exception as exc:  # noqa: BLE001 - isolate unexpected gate exceptions
@@ -325,7 +265,9 @@ def _safe_gate_call(name: str, fn: GateFn, ctx: GateContext) -> GateOutcome:
         return GateOutcome(name, "failed", False, "infra", str(log_path), digest)
 
 
-def _await_fail_fast(pending: dict[concurrent.futures.Future[GateOutcome], str]) -> tuple[list[GateOutcome], GateOutcome | None]:
+def _await_fail_fast(
+    pending: dict[concurrent.futures.Future[GateOutcome], str], token: service_build_prep.GateCancelToken,
+) -> tuple[list[GateOutcome], GateOutcome | None]:
     outcomes: list[GateOutcome] = []
     first_fail: GateOutcome | None = None
     while pending and first_fail is None:
@@ -336,6 +278,7 @@ def _await_fail_fast(pending: dict[concurrent.futures.Future[GateOutcome], str])
             outcomes.append(out)
             if out.status == "failed" and first_fail is None:
                 first_fail = out
+                token.cancel()
                 for rem in pending:
                     rem.cancel()
                 break
@@ -364,13 +307,17 @@ def run_deterministic_gates(
     tasks = _build_gate_tasks(hooks)
     workers = max_workers or min(len(tasks), max(2, (os.cpu_count() or 2) - 1))
     start = time.monotonic()
+    token = ctx.cancel_token or service_build_prep.GateCancelToken()
+    run_ctx = replace(ctx, cancel_token=token)
     with telemetry.span("gates", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-        pending = {pool.submit(contextvars.copy_context().run, _safe_gate_call, name, fn, ctx): name for name, fn in tasks}
+        pending = {pool.submit(contextvars.copy_context().run, _safe_gate_call, name, fn, run_ctx): name for name, fn in tasks}
         first_fail: GateOutcome | None = None
         try:
-            outcomes, first_fail = _await_fail_fast(pending)
+            outcomes, first_fail = _await_fail_fast(pending, token)
         finally:
+            if first_fail is not None:
+                token.cancel()
             pool.shutdown(wait=(first_fail is None), cancel_futures=True)
         suite = _collect_gate_suite(outcomes, first_fail, int((time.monotonic() - start) * 1000))
         if first_fail is not None:
@@ -379,9 +326,7 @@ def run_deterministic_gates(
 
 
 def _git_diff_text(worktree: Path, base_ref: str) -> str:
-    proc = subprocess.run(["git", "diff", base_ref, "--no-color"], cwd=str(worktree), capture_output=True, text=True, check=False)
-    diff_text = proc.stdout if proc.returncode == 0 else ""
-    return diff_text[:24_000] if len(diff_text) > 24_000 else diff_text
+    return service_build_prep.git_diff_with_untracked(worktree, base_ref)
 
 
 def _list_service_files(worktree: Path, service: str | None) -> list[str]:
@@ -475,11 +420,16 @@ def _run_verifier_task(ctx: ReviewContext, runner: service_build_runner.BuildRun
         role="service-verifier", agent_name="service-verifier", model=ctx.verifier_model,
         model_family=ctx.verifier_family, prompt=build_verifier_prompt(ctx), cwd=ctx.worktree,
         log_path=ctx.log_dir / f"attempt{ctx.attempt}_verifier.log",
-        timeout_s=ctx.timeout_verifier_s, attempt=ctx.attempt, card_id=ctx.card_id, service=ctx.service,
+        timeout_s=ctx.timeout_verifier_s, attempt=ctx.attempt, card_id=ctx.card_id, service=ctx.service, levers=ctx.levers,
     )
     with telemetry.span("verifier", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, role="service-verifier", model_family=ctx.verifier_family, levers=list(ctx.levers)) as sp:
         sp.set("gen_ai.request.model", ctx.verifier_model)
-        resp = runner.run_verifier(req)
+        try:
+            resp = runner.run_verifier(req)
+        except Exception as exc:  # noqa: BLE001 - isolate unexpected verifier exceptions
+            msg = f"{type(exc).__name__}: {exc}"
+            sp.fail("infra", error_type=type(exc).__name__, message=msg)
+            return _VerifierEval(False, "REJECT", (msg,), msg, {}, "infra", ())
         sp.update({
             "gen_ai.response.model": resp.usage.get("response_model"),
             "gen_ai.usage.input_tokens": resp.usage.get("input_tokens"),
@@ -492,10 +442,13 @@ def _run_verifier_task(ctx: ReviewContext, runner: service_build_runner.BuildRun
 def _run_holdout_task(ctx: ReviewContext) -> holdout.HoldoutResult | None:
     if ctx.holdout_path is None or not Path(ctx.holdout_path).is_dir():
         return None
-    return holdout.run_holdout_tests(
-        ctx.worktree, ctx.holdout_path, timeout_s=ctx.timeout_holdout_s,
-        card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt,
-    )
+    try:
+        return holdout.run_holdout_tests(
+            ctx.worktree, ctx.holdout_path, timeout_s=ctx.timeout_holdout_s,
+            card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt,
+        )
+    except Exception as exc:  # noqa: BLE001 - isolate unexpected holdout errors
+        return holdout.HoldoutResult(False, "failed", 0, 0, 1, 0, f"Holdout execution error: {exc}", (), 1)
 
 
 def run_review_stage(ctx: ReviewContext, runner: service_build_runner.BuildRunner) -> ReviewResult:
@@ -504,19 +457,19 @@ def run_review_stage(ctx: ReviewContext, runner: service_build_runner.BuildRunne
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         v_fut = pool.submit(contextvars.copy_context().run, _run_verifier_task, ctx, runner)
         h_fut = pool.submit(contextvars.copy_context().run, _run_holdout_task, ctx)
-        ve = v_fut.result()
-        ho_res = h_fut.result()
+        ve, ho_res = v_fut.result(), h_fut.result()
     elapsed = int((time.monotonic() - start) * 1000)
     ho_ok = ho_res is None or ho_res.passed
     if ve.ok and ho_ok:
         return ReviewResult(True, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, None, None, ve.unverified_surfaces, elapsed)
+    raw_v = "\n".join([ve.summary, *(f"- {i}" for i in ve.issues)]).strip()
     if not ho_ok and ho_res is not None:
         cat = "timeout" if ho_res.status == "timeout" else "holdout_fail"
-        log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_holdout.log", ho_res.failure_digest + "\n")
-        digest = cost_policy.build_gate_digest("gate.holdout", log_path, ho_res.failure_digest)
+        combined = f"{ho_res.failure_digest}\n\nVerifier issues:\n{raw_v}" if (not ve.ok and raw_v) else ho_res.failure_digest
+        log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_holdout.log", combined + "\n")
+        digest = cost_policy.build_gate_digest("gate.holdout", log_path, combined)
         return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, cat, digest, ve.unverified_surfaces, elapsed)
-    raw_v = "\n".join([ve.summary, *(f"- {i}" for i in ve.issues)]) + "\n"
-    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_verifier_issues.log", raw_v)
+    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_verifier_issues.log", raw_v + "\n")
     digest = cost_policy.build_gate_digest("verifier", log_path, raw_v)
     return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, ve.failure_category or "verifier_reject", digest, ve.unverified_surfaces, elapsed)
 
@@ -574,3 +527,12 @@ def append_progress_note(worktree_or_root: Path, service: str | None, card_id: s
     else:
         progress.write_text(f"# {service} Progress\n\n{entry}", encoding="utf-8")
     return progress
+
+
+def make_post_rebase_reverify(base_ctx: GateContext, hooks: GateHooks | None) -> Callable[[Path], tuple[bool, str]]:
+    """Build default `MergeQueue` post-rebase deterministic gate re-verification callback."""
+    def _reverify(wt: Path) -> tuple[bool, str]:
+        res = run_deterministic_gates(replace(base_ctx, worktree=wt), hooks=hooks)
+        detail = res.digests[0].summary_text if res.digests else (res.failed_gate or "post-rebase gate failed")
+        return res.passed, detail
+    return _reverify

@@ -4,21 +4,37 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import contextvars
+import os
+import re
+import shlex
+import signal
 import subprocess
-from collections.abc import Callable
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from agent_os import (
     catalog_query,
     context_fit,
+    cost_policy,
+    holdout,
     parallel_scheduler,
+    paths,
     quota_scheduler,
     run_ledger,
     service_catalog,
     telemetry,
+    validate_card,
 )
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_FORBIDDEN_SHELL_TOKENS = frozenset({"|", ";", "||", ">", ">>", "<", "<<", "&"})
+_FENCE_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 
 CODER_STATIC_TOOLS: tuple[str, ...] = ("edit_file", "finish", "read_file", "run_command", "write_file")
 STATIC_CODER_RULES = (
@@ -171,19 +187,318 @@ def merge_with_progress(
     wt: Path,
     card_meta: tuple[str, str | None, str | None, str],
     progress_fn: Callable[[Path, str | None, str, str], Any],
+    *,
+    holdout_promote: tuple[Path, str] | None = None,
+    reverify_fn: Callable[[Path], Any] | None = None,
 ) -> parallel_scheduler.MergeResult:
-    """Commit card edits and run serial MergeQueue, appending `PROGRESS.md` inside the merge lock."""
+    """Commit card edits and run serial MergeQueue, promoting holdout & appending `PROGRESS.md` inside the merge lock."""
     card_id, service, branch, summary = card_meta
     commit_worktree_changes(wt, card_id, service)
     user_regen = merge_queue.regenerate_fn
 
     def _regen(target: Path) -> None:
+        if holdout_promote is not None:
+            ho_path, dest_rel = holdout_promote
+            if ho_path.is_dir():
+                holdout.promote_holdout_tests(ho_path, target, dest_rel)
         progress_fn(target, service, card_id, summary)
         if user_regen is not None:
             user_regen(target)
 
+    eff_reverify = merge_queue.reverify_fn if merge_queue.reverify_fn is not None else reverify_fn
     opts = parallel_scheduler.MergeOptions(
         base_branch=merge_queue.base_branch, branch=branch, service=service,
-        reverify_fn=merge_queue.reverify_fn, regenerate_fn=_regen,
+        reverify_fn=eff_reverify, regenerate_fn=_regen,
     )
     return parallel_scheduler.merge_completed_worktree(merge_queue.repo_root, wt, card_id=card_id, options=opts)
+
+
+def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a process group cleanly (`SIGTERM`, then `SIGKILL`) without raising."""
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=0.4)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=0.2)
+
+
+class GateCancelToken:
+    """Thread-safe fail-fast cancellation token that terminates tracked gate child processes."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen[str]] = set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def register(self, proc: subprocess.Popen[str]) -> bool:
+        """Track `proc`; if already cancelled, terminate it immediately and return False."""
+        with self._lock:
+            if self._event.is_set():
+                should_kill = True
+            else:
+                self._procs.add(proc)
+                should_kill = False
+        if should_kill:
+            terminate_process_tree(proc)
+            return False
+        return True
+
+    def unregister(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def cancel(self) -> None:
+        """Signal fail-fast cancellation and terminate all tracked child process groups."""
+        self._event.set()
+        with self._lock:
+            active = list(self._procs)
+            self._procs.clear()
+        for proc in active:
+            terminate_process_tree(proc)
+
+
+def parse_verification_commands(card_text: str) -> tuple[str, ...]:
+    """Extract executable lines from `## Verification commands` code fence in a card."""
+    _, sections = validate_card.split_sections(card_text or "")
+    raw = sections.get("Verification commands", "")
+    if not raw.strip():
+        return ()
+    blocks = _FENCE_BLOCK_RE.findall(raw)
+    body = "\n".join(blocks) if blocks else raw
+    return tuple(ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#"))
+
+
+def _split_segments(tokens: list[str]) -> list[list[str]]:
+    segments: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok in _FORBIDDEN_SHELL_TOKENS or "$(" in tok or "`" in tok:
+            raise ValueError(f"unsupported shell operator in verification command: {tok!r}")
+        if tok == "&&":
+            if segments[-1]:
+                segments.append([])
+        else:
+            segments[-1].append(tok)
+    return [seg for seg in segments if seg]
+
+
+def _parse_segment_env(seg: list[str], cmd_line: str) -> tuple[dict[str, str], list[str]]:
+    env_ov: dict[str, str] = {}
+    idx = 0
+    while idx < len(seg) and _ENV_ASSIGN_RE.match(seg[idx]):
+        k, _, v = seg[idx].partition("=")
+        env_ov[k] = v
+        idx += 1
+    argv = seg[idx:]
+    if not argv:
+        raise ValueError(f"verification command has no executable: {cmd_line!r}")
+    return env_ov, argv
+
+
+def _test_cmd_env(cwd: Path, env_ov: dict[str, str]) -> dict[str, str]:
+    merged = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env_ov}
+    pp = [str(p) for p in (cwd / "src", cwd) if p.is_dir()]
+    if pp:
+        existing = merged.get("PYTHONPATH", "")
+        merged["PYTHONPATH"] = os.pathsep.join([*pp, existing] if existing else pp)
+    return telemetry.child_env(merged)
+
+
+def _run_cancellable_step(
+    argv: list[str], cwd: Path, env: dict[str, str], timeout_s: int, token: GateCancelToken | None,
+) -> tuple[int, str, bool]:
+    if token is not None and token.is_cancelled():
+        return 130, "cancelled by fail-fast", False
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f:
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), env=env, stdout=out_f, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+            )
+        except OSError as exc:
+            return 1, f"OSERROR: {exc}", False
+        if token is not None and not token.register(proc):
+            return 130, "cancelled by fail-fast", False
+        deadline = time.monotonic() + max(1, timeout_s)
+        try:
+            while proc.poll() is None:
+                if token is not None and token.is_cancelled():
+                    terminate_process_tree(proc)
+                    return 130, "cancelled by fail-fast", False
+                if time.monotonic() >= deadline:
+                    terminate_process_tree(proc)
+                    out_f.seek(0)
+                    return 124, f"{out_f.read()}\nTIMEOUT after {timeout_s}s".strip(), True
+                time.sleep(0.02)
+            out_f.seek(0)
+            return int(proc.returncode or 0), out_f.read(), False
+        finally:
+            if token is not None:
+                token.unregister(proc)
+
+
+def exec_test_command(
+    cmd_line: str, cwd: Path, timeout_s: int, token: GateCancelToken | None = None,
+) -> tuple[int, str, bool]:
+    """Execute one shell-free chained test command with fail-fast process-group cancellation."""
+    try:
+        tokens = shlex.split(cmd_line)
+        steps = [_parse_segment_env(seg, cmd_line) for seg in _split_segments(tokens)] if tokens else []
+    except ValueError as exc:
+        return 2, str(exc), False
+    chunks: list[str] = []
+    for env_ov, argv in steps:
+        rc, out, timed_out = _run_cancellable_step(argv, cwd, _test_cmd_env(cwd, env_ov), timeout_s, token)
+        chunks.append(f"$ {' '.join(argv)}\n{out}".rstrip())
+        if rc != 0:
+            return rc, "\n".join(chunks), timed_out
+    return 0, "\n".join(chunks), False
+
+
+def _render_untracked_diff(worktree: Path, rel: str, remaining: int) -> str:
+    if remaining <= 0 or rel.startswith(".agent-os/") or context_fit.is_excluded_path(rel):
+        return ""
+    candidate = (worktree / rel).resolve()
+    if not candidate.is_file() or not paths.is_within_root(candidate, worktree.resolve()):
+        return ""
+    try:
+        raw = candidate.read_bytes()
+    except OSError:
+        return ""
+    if b"\x00" in raw[:4096]:
+        return ""
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    body = "\n".join(f"+{ln}" for ln in lines)
+    header = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n"
+    return (header + body + "\n")[:remaining]
+
+
+def git_diff_with_untracked(worktree: Path, base_ref: str, *, max_chars: int = 24_000) -> str:
+    """Return `git diff <base_ref>` plus synthetic diffs for newly created untracked worktree files."""
+    proc = git(worktree, "diff", base_ref, "--no-color")
+    chunks: list[str] = [proc.stdout] if proc.returncode == 0 and proc.stdout else []
+    used = sum(len(c) for c in chunks)
+    st = git(worktree, "status", "--porcelain", "-z", "-uall")
+    if st.returncode == 0 and used < max_chars:
+        for entry in st.stdout.split("\0"):
+            if entry.startswith("?? ") and used < max_chars:
+                block = _render_untracked_diff(worktree, entry[3:], max_chars - used)
+                if block:
+                    chunks.append(block)
+                    used += len(block)
+    return "".join(chunks)[:max_chars]
+
+
+def ledger_card_id(card: parallel_scheduler.CardSpec) -> str:
+    """Return the exact sanitized ledger key used by `coordinator.claim_card` for `card`."""
+    if card.card_path:
+        return run_ledger.sanitize_id(Path(card.card_path).stem)
+    return run_ledger.sanitize_id(card.card_id)
+
+
+def family_reset_at(snap: quota_scheduler.QuotaSnapshot | None, family: str) -> str | None:
+    """Return the most relevant reset timestamp for `family` (checking weekly exhaustion and 5h window)."""
+    if snap is None or not family:
+        return None
+    wk = snap.bucket(family, "weekly")
+    fh = snap.bucket(family, "five_hour")
+    wk_out = wk is not None and (wk.disabled or (wk.remaining_pct is not None and wk.remaining_pct <= 0))
+    if wk_out and wk is not None and wk.reset_at:
+        return wk.reset_at
+    if fh is not None and fh.reset_at:
+        return fh.reset_at
+    return wk.reset_at if wk is not None else None
+
+
+def rehydrate_last_digest(run: Mapping[str, Any], log_dir: Path) -> cost_policy.GateDigest | None:
+    """Reconstruct the last failed attempt's `GateDigest` when resuming from local-disk ledger."""
+    attempts = [a for a in (run.get("attempts") or ()) if isinstance(a, Mapping) and a.get("outcome") == "fail"]
+    if not attempts:
+        return None
+    last = attempts[-1]
+    err_text = str(last.get("error") or "").strip()
+    if not err_text:
+        return None
+    log_path_str = ""
+    for line in err_text.splitlines():
+        if line.strip().startswith("Full log:"):
+            log_path_str = line.split("Full log:", 1)[1].strip()
+            break
+    if not log_path_str:
+        fallback_log = log_dir / f"attempt{last.get('number', len(attempts))}_resume.log"
+        fallback_log.parent.mkdir(parents=True, exist_ok=True)
+        fallback_log.write_text(err_text + "\n", encoding="utf-8")
+        log_path_str = str(fallback_log)
+    return cost_policy.build_gate_digest("previous_attempt", log_path_str, err_text)
+
+
+def escalate_run_in_ledger(repo_root: Path, ledger_id: str, reason: str) -> dict[str, Any] | None:
+    """Atomically transition an active run to `escalated` and release active pointers."""
+    with run_ledger.card_lock(repo_root, ledger_id):
+        run = run_ledger.load_run(repo_root, ledger_id)
+        if run is None or run.get("status") != "in_progress":
+            return run
+        run.update({"status": "escalated", "escalated_at": run_ledger.utc_now(), "escalation_reason": reason})
+        run_ledger.save_run(repo_root, run)
+        run_ledger.clear_run_pointers(repo_root, run)
+    run_ledger.emit_ledger_span("escalate", run, message=reason)
+    return run
+
+
+def attempt_metrics(
+    usage: Mapping[str, Any], levers: tuple[str, ...], failure_cat: str | None = None,
+) -> run_ledger.AttemptTelemetry:
+    """Build `AttemptTelemetry` from runner usage dict without inventing absent fields."""
+    return run_ledger.AttemptTelemetry(
+        initial_context_tokens=usage.get("initial_context_tokens"), peak_context_tokens=usage.get("peak_context_tokens"),
+        cache_read_tokens=usage.get("cache_read_tokens"), cache_write_tokens=usage.get("cache_write_tokens"),
+        request_model=usage.get("request_model"), response_model=usage.get("response_model"),
+        levers=levers, failure_category=failure_cat,
+    )
+
+
+def build_escalation_packet(
+    repo_root: Path, card: parallel_scheduler.CardSpec, state_info: Mapping[str, Any], reason: str,
+) -> dict[str, Any]:
+    """Assemble full provenance escalation packet for a Strike-3 or `needs_human` halt."""
+    ledger_id = str(state_info["ledger_id"])
+    worktree = Path(state_info["worktree"])
+    last_digest = state_info.get("last_digest")
+    run = run_ledger.load_run(repo_root, ledger_id) or state_info.get("run") or {}
+    diff_stat = git(worktree, "diff", "--stat").stdout.strip() or "(clean)"
+    return {
+        "card_id": card.card_id, "service": card.service, "reason": reason,
+        "attempts": list(run.get("attempts") or ()), "git_diff_stat": diff_stat, "worktree_path": str(worktree),
+        "last_failure_digest": last_digest.summary_text if last_digest else "",
+        "unverified_surfaces": sorted(set(state_info.get("unverified") or ())),
+    }
+
+
+def resolve_active_levers(
+    repo_root: Path, card_id: str | None, requested: tuple[str, ...] | None, cost_mode: str | None,
+) -> tuple[str, ...]:
+    """Load cost policy and validate active levers against strict/experiment mode."""
+    c_policy = cost_policy.load_cost_policy(repo_root=repo_root)
+    raw = requested if requested is not None else cost_policy.default_active_levers(c_policy)
+    return cost_policy.validate_levers(raw, policy=c_policy, mode=cost_mode, card_id=card_id)
+
+
+def partition_ledger_statuses(
+    repo_root: Path, cards: list[parallel_scheduler.CardSpec],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Map tracked run ledger statuses back to `(completed, resumable, escalated)` card IDs."""
+    lid_to_cid = {ledger_card_id(c): c.card_id for c in cards}
+    runs = run_ledger.list_runs(repo_root)
+    by_st = lambda sts: tuple(sorted({lid_to_cid.get(str(r["card_id"]), str(r["card_id"])) for r in runs if r.get("status") in sts}))
+    return by_st({"completed"}), by_st({"in_progress", "quota_pause"}), by_st({"escalated"})
