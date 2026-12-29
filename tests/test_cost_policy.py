@@ -138,6 +138,45 @@ class CostPolicyTests(unittest.TestCase):
         for sp in pa_spans:
             self.assertEqual(telemetry.validate_span(sp), [], sp)
 
+    def test_ansi_minified_digests_and_complex_tool_prefix_stability(self) -> None:
+        from agent_os import cost_policy as cp
+
+        # ANSI-colored pytest output is parsed cleanly
+        ansi = "\x1b[31mFAILED\x1b[0m tests/test_a.py::test_x\n\x1b[1;31mE       AssertionError: bad\x1b[0m\n"
+        ansi_dg = cp.build_gate_digest("gate.tests", "/logs/ansi.log", ansi)
+        self.assertIn("tests/test_a.py::test_x", ansi_dg.failing_tests)
+        self.assertTrue(any("AssertionError: bad" in m for m in ansi_dg.assertion_messages))
+
+        # Huge single-line minified error does not starve stack frames, violated rules, or full_log_path
+        huge = "E       AssertionError: " + ("X" * 5000) + '\n  File "a.py", line 1, in f\nSEC-001 CWE-798\n'
+        huge_dg = cp.build_gate_digest("gate.tests", "/logs/huge.log", huge, max_chars=400)
+        self.assertIn("a.py", huge_dg.summary_text)
+        self.assertIn("SEC-001", huge_dg.summary_text)
+        self.assertIn("/logs/huge.log", huge_dg.summary_text)
+        with self.assertRaises(ValueError):
+            cp.build_gate_digest("gate.tests", "/logs/x.log", "fail", max_chars=0)
+
+        issues_json = json.dumps({"issues": [{"rule": "ARCH-002", "file": "b.py", "line": 9, "message": "boundary"}]})
+        issues_dg = cp.build_gate_digest("gate.arch", "/logs/arch.json", issues_json)
+        self.assertIn("ARCH-002", issues_dg.violated_rules)
+        self.assertIn("/logs/arch.json", issues_dg.summary_text)
+
+        # list[dict] tools with different key order, set tools, and contract=None stay stable and clean
+        t1 = cp.assemble_prompt(
+            {"tools": [{"name": "write", "x": 1}, {"name": "read", "y": 2}], "contract": None, "readme": "# Svc"},
+            {"card": "C1"},
+        )
+        t2 = cp.assemble_prompt(
+            {"tools": [{"y": 2, "name": "read"}, {"x": 1, "name": "write"}], "readme": "# Svc"},
+            {"card": "C1"},
+        )
+        self.assertEqual(cp.assert_prefix_stable(t1, t2), t1.prefix_hash)
+        self.assertNotIn("None", t1.static_prefix)
+
+        s1 = cp.assemble_prompt({"tools": {"b_tool", "a_tool"}, "service_files": [("b.py", "2"), ("a.py", "1")]}, {"card": "C1"})
+        s2 = cp.assemble_prompt({"tools": ["a_tool", "b_tool"], "service_files": {"a.py": "1", "b.py": "2"}}, {"card": "C1"})
+        self.assertEqual(cp.assert_prefix_stable(s1, s2), s1.prefix_hash)
+
 
 if __name__ == "__main__":
     unittest.main()

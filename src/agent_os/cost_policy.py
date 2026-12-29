@@ -19,12 +19,14 @@ POLICY_REL_PATH = ".ai/policies/cost-levers.yaml"
 CACHE_BREAKPOINT = "--- [CACHE BREAKPOINT] ---"
 STATIC_ORDER = ("tools", "global_rules", "contract_and_readme", "service_files")
 DYNAMIC_ORDER = ("card", "progress", "failure_digest")
+MAX_ITEM_CHARS = 200
 
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|\([A-Za-z0-9])")
 FAIL_TEST_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)|^(?:FAIL|ERROR):\s+(.+)$|^\s*[✕×]\s+(.+)$")
 ASSERT_RE = re.compile(r"^(?:E\s+)?(?:AssertionError|ValueError|TypeError|KeyError|RuntimeError|assert\s+|Expected\b).*")
 STACK_FRAME_RE = re.compile(r'^\s*(?:File "[^"]+", line \d+, in \S+|at\s+\S+\s+\([^)]+:\d+:\d+\))')
 RULE_ID_RE = re.compile(
-    r"\b(?:CWE-\d+|RG-\d+|OWASP-[A-Z0-9:_-]+|Rule\s+\d+|"
+    r"\b(?:CWE-\d+|(?:RG|SEC|ARCH|QUAL|TEST|CONT)-\d+|OWASP-[A-Z0-9:_-]+|Rule\s+\d+|"
     r"[BCEFGNPSW]\d{3,4}|(?:PL[CERW]|RUF|SIM|ARG|TRY|ERA)\d{3,4}|betterleaks/[a-z0-9-]+)\b"
 )
 
@@ -132,15 +134,33 @@ def validate_levers(
         return canonical
 
 
-def _dedupe(items: Iterable[str], limit: int) -> tuple[str, ...]:
+def _cap_item(text: str, limit: int) -> str:
+    clean = " ".join(text.strip().split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 3)].rstrip() + "..."
+
+
+def _dedupe(items: Iterable[str], limit: int, item_chars: int = MAX_ITEM_CHARS) -> tuple[str, ...]:
     seen: list[str] = []
     for item in items:
-        clean = item.strip()
+        clean = _cap_item(item, item_chars)
         if clean and clean not in seen:
             seen.append(clean)
             if len(seen) >= limit:
                 break
     return tuple(seen)
+
+
+def _parse_json_finding_item(item: Any, rules: list[str], msgs: list[str]) -> None:
+    if not isinstance(item, dict):
+        return
+    rule = item.get("rule_id") or item.get("rule") or item.get("code")
+    if rule:
+        rules.append(str(rule))
+    if item.get("message"):
+        loc = f"{item.get('file', '')}:{item.get('line', '')}".strip(":")
+        msgs.append(f"{loc} {item['message']}".strip())
 
 
 def _extract_json_findings(raw_output: str) -> tuple[list[str], list[str]]:
@@ -151,21 +171,20 @@ def _extract_json_findings(raw_output: str) -> tuple[list[str], list[str]]:
         parsed = json.loads(text)
     except json.JSONDecodeError:
         return [], []
-    findings = parsed.get("findings") if isinstance(parsed, dict) else None
-    if not isinstance(findings, list):
+    if not isinstance(parsed, dict):
+        return [], []
+    findings = next((parsed[k] for k in ("findings", "issues", "violations") if isinstance(parsed.get(k), list)), None)
+    if findings is None:
         return [], []
     rules, msgs = [], []
     for item in findings[:20]:
-        if isinstance(item, dict):
-            if item.get("rule_id"):
-                rules.append(str(item["rule_id"]))
-            if item.get("message"):
-                loc = f"{item.get('file', '')}:{item.get('line', '')}".strip(":")
-                msgs.append(f"{loc} {item['message']}".strip())
+        _parse_json_finding_item(item, rules, msgs)
     return rules, msgs
 
 
-def _extract_log_signals(raw_output: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+def _extract_log_signals(
+    raw_output: str, item_chars: int = MAX_ITEM_CHARS
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     tests, assertions, frames, rules = [], [], [], []
     json_rules, json_msgs = _extract_json_findings(raw_output)
     rules.extend(json_rules)
@@ -181,18 +200,29 @@ def _extract_log_signals(raw_output: str) -> tuple[tuple[str, ...], tuple[str, .
         if STACK_FRAME_RE.match(line):
             frames.append(s)
         rules.extend(RULE_ID_RE.findall(s))
-    return _dedupe(tests, 12), _dedupe(assertions, 10), _dedupe(frames, 8), _dedupe(rules, 12)
+    return (
+        _dedupe(tests, 12, item_chars),
+        _dedupe(assertions, 10, item_chars),
+        _dedupe(frames, 8, item_chars),
+        _dedupe(rules, 12, item_chars),
+    )
 
 
 def _render_digest_body(
-    tests: tuple[str, ...], assertions: tuple[str, ...], frames: tuple[str, ...], rules: tuple[str, ...], raw_output: str
+    tests: tuple[str, ...], assertions: tuple[str, ...], frames: tuple[str, ...],
+    rules: tuple[str, ...], raw_output: str, item_chars: int = MAX_ITEM_CHARS,
 ) -> str:
     sections: list[str] = []
-    for title, items in (("Failing tests", tests), ("Assertions / errors", assertions), ("Top stack frames", frames), ("Violated rules", rules)):
+    for title, items in (
+        ("Failing tests", tests),
+        ("Assertions / errors", assertions),
+        ("Top stack frames", frames),
+        ("Violated rules", rules),
+    ):
         if items:
             sections.append(f"{title}:\n" + "\n".join(f"- {item}" for item in items))
     if not sections:
-        tail = [ln.strip() for ln in raw_output.splitlines() if ln.strip()][-6:]
+        tail = [_cap_item(ln, item_chars) for ln in raw_output.splitlines() if ln.strip()][-6:]
         sections.append("Tail output:\n" + ("\n".join(f"- {ln}" for ln in tail) if tail else "- (empty output)"))
     return "\n\n".join(sections)
 
@@ -202,11 +232,14 @@ def build_gate_digest(gate_name: str, log_path: str | Path, raw_output: str, max
     resolved_log = str(log_path).strip()
     if not resolved_log:
         raise ValueError("log_path must be a non-empty path string")
-    raw = raw_output or ""
-    tests, assertions, frames, rules = _extract_log_signals(raw)
+    if isinstance(max_chars, bool) or int(max_chars) <= 0:
+        raise ValueError("max_chars must be a positive integer")
+    cleaned = ANSI_RE.sub("", raw_output or "")
+    item_chars = min(MAX_ITEM_CHARS, max(60, int(max_chars) // 4))
+    tests, assertions, frames, rules = _extract_log_signals(cleaned, item_chars=item_chars)
     header = f"### Gate Digest: {gate_name.strip() or 'gate'}\n"
     footer = f"\nFull log: {resolved_log}"
-    body = _render_digest_body(tests, assertions, frames, rules, raw)
+    body = _render_digest_body(tests, assertions, frames, rules, cleaned, item_chars=item_chars)
     budget = max(0, int(max_chars) - len(header) - len(footer))
     truncated = len(body) > budget
     if truncated:
@@ -216,7 +249,7 @@ def build_gate_digest(gate_name: str, log_path: str | Path, raw_output: str, max
     return GateDigest(
         gate_name=gate_name, full_log_path=resolved_log, failing_tests=tests, assertion_messages=assertions,
         top_stack_frames=frames, violated_rules=rules, summary_text=summary,
-        truncated=truncated, raw_line_count=len(raw.splitlines()),
+        truncated=truncated, raw_line_count=len(cleaned.splitlines()),
     )
 
 
@@ -232,17 +265,30 @@ def _format_mapping(key: str, value: Mapping[Any, Any]) -> str:
     return "\n\n".join(blocks)
 
 
+def _render_seq_item(item: Any) -> str:
+    if isinstance(item, tuple) and len(item) == 2:
+        body = _format_value(str(item[0]), item[1])
+        return f"### {item[0]}\n{body}" if body else ""
+    if isinstance(item, Mapping):
+        return json.dumps(item, sort_keys=True, separators=(",", ":"))
+    return str(item).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _seq_sort_key(item: Any) -> tuple[int, str, str]:
+    if isinstance(item, tuple) and item:
+        return (0, str(item[0]), _render_seq_item(item))
+    if isinstance(item, Mapping):
+        canon = json.dumps(item, sort_keys=True, separators=(",", ":"))
+        return (1, str(item.get("name", "")), canon)
+    return (2, str(item), "")
+
+
 def _format_sequence(key: str, value: Sequence[Any]) -> str:
-    items = (
-        sorted(value, key=lambda x: str(x[0]) if isinstance(x, tuple) and x else str(x))
-        if key in ("tools", "service_files")
-        else list(value)
-    )
-    rendered = [
-        f"### {it[0]}\n{it[1]}" if isinstance(it, tuple) and len(it) == 2 else str(it)
-        for it in items
-    ]
-    return "\n".join(r.replace("\r\n", "\n").strip() for r in rendered if str(r).strip())
+    items = sorted(value, key=_seq_sort_key) if key in ("tools", "service_files") else list(value)
+    rendered = [_render_seq_item(it) for it in items]
+    non_empty = [r.replace("\r\n", "\n").replace("\r", "\n").strip() for r in rendered if r and r.strip()]
+    sep = "\n\n" if all(isinstance(it, tuple) and len(it) == 2 for it in items) and items else "\n"
+    return sep.join(non_empty)
 
 
 def _format_value(key: str, value: Any) -> str:
@@ -252,16 +298,25 @@ def _format_value(key: str, value: Any) -> str:
         return value.summary_text
     if isinstance(value, Mapping):
         return _format_mapping(key, value)
+    if isinstance(value, (set, frozenset)):
+        return _format_sequence("tools", list(value))
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return _format_sequence(key, value)
-    return str(value).replace("\r\n", "\n").strip()
+    return str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def _normalize_static_map(static_sections: Mapping[str, Any]) -> dict[str, Any]:
     normalized = dict(static_sections)
     if "contract_and_readme" not in normalized and ("contract" in normalized or "readme" in normalized):
-        parts = [str(normalized.pop(k)).strip() for k in ("contract", "readme") if k in normalized and str(normalized[k]).strip()]
-        normalized["contract_and_readme"] = "\n\n".join(parts)
+        parts: list[str] = []
+        for key in ("contract", "readme"):
+            if key in normalized:
+                val = normalized.pop(key)
+                rendered = _format_value(key, val)
+                if rendered:
+                    parts.append(rendered)
+        if parts:
+            normalized["contract_and_readme"] = "\n\n".join(parts)
     return normalized
 
 
@@ -295,7 +350,7 @@ def assemble_prompt(
     dynamic_suffix = _render_ordered_sections(_normalize_dynamic_map(dynamic_sections), DYNAMIC_ORDER)
     static_raw = static_prefix.encode("utf-8")
     prefix_hash = hashlib.sha256(static_raw).hexdigest()
-    prompt = f"{static_prefix}\n\n{CACHE_BREAKPOINT}\n\n{dynamic_suffix}" if dynamic_suffix else f"{static_prefix}\n\n{CACHE_BREAKPOINT}"
+    prompt = "\n\n".join(part for part in (static_prefix, CACHE_BREAKPOINT, dynamic_suffix) if part)
     result = AssembledPrompt(
         prompt=prompt, static_prefix=static_prefix, dynamic_suffix=dynamic_suffix,
         prefix_hash=prefix_hash, breakpoint_marker=CACHE_BREAKPOINT,
