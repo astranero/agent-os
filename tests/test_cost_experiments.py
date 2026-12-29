@@ -184,6 +184,99 @@ class CostExperimentsTests(unittest.TestCase):
         for sp in telemetry.read_spans():
             self.assertEqual(telemetry.validate_span(sp), [], sp)
 
+    def test_seed_preservation_float_boundary_locking_validation_and_bench_bridge(self) -> None:
+        import threading
+        from agent_os import bench, cost_experiments as ce
+
+        # 1) Custom-seeded promotion preserves rec.seed when activate_lever receives PromotionConfig(mode=...)
+        pairs = _make_pairs(160, 0, 0, 40)
+        rec = ce.promote_lever(
+            "early_loop_kill", pairs, policy=self.policy, mode="experiment", seed="custom-seed-99"
+        )
+        self.assertEqual(rec.seed, "custom-seed-99")
+        diff_card = next(
+            f"X-{i}" for i in range(500)
+            if ce.should_holdback("early_loop_kill", f"X-{i}", "custom-seed-99", 0.10)
+            != ce.should_holdback("early_loop_kill", f"X-{i}", "default", 0.10)
+        )
+        expected_active = not ce.should_holdback("early_loop_kill", diff_card, "custom-seed-99", 0.10)
+        cfg = ce.PromotionConfig(policy=self.policy, mode="experiment")
+        self.assertEqual(ce.activate_lever("early_loop_kill", diff_card, config=cfg), expected_active)
+
+        # 2) Exact +0.05 strike tolerance boundary passes despite IEEE-754 drift (0.1 -> 0.15 over n=100 and n=200)
+        fp100 = _make_pairs(80, 0, 0, 20, off_strikes=0.1, on_strikes=0.15)
+        self.assertTrue(ce.evaluate_paired_lever("early_loop_kill", fp100, margin_pp=2.0, min_pairs=30).strikes_ok)
+        fp200 = _make_pairs(160, 0, 0, 40, off_strikes=0.1, on_strikes=0.15)
+        ev_fp = ce.evaluate_paired_lever("early_loop_kill", fp200, margin_pp=2.0, min_pairs=30)
+        self.assertTrue(ev_fp.strikes_ok)
+        self.assertTrue(ev_fp.eligible)
+
+        # 3) Newcombe 100%/100% boundary behavior (n=30 rejected >2pp, n=150 passes <=2pp) & large-N Fisher stability
+        self.assertGreater(ce.newcombe_upper_drop_pp(30, 0, 0, 0), 2.0)
+        self.assertLessEqual(ce.newcombe_upper_drop_pp(150, 0, 0, 0), 2.0)
+        large_live = [
+            *[ce.LiveOutcome(f"H-{i}", True, i < 450) for i in range(500)],
+            *[ce.LiveOutcome(f"L-{i}", False, i < 3600) for i in range(4500)],
+        ]
+        ks_large = ce.check_kill_switch("early_loop_kill", large_live)
+        self.assertTrue(ks_large.triggered)
+        self.assertLess(ks_large.p_value, 1e-6)
+
+        # 4) Invalid inputs (NaN strikes, fisher k > n, negative newcombe, bool rate, corrupt record) raise cleanly
+        with self.assertRaises(ce.ExperimentPolicyError):
+            ce.evaluate_paired_lever("early_loop_kill", [("C-1", True, True, float("nan"), 1.0, 100, 100)], min_pairs=1)
+        with self.assertRaises(ce.ExperimentPolicyError):
+            ce.fisher_exact_greater_p(15, 10, 5, 10)
+        with self.assertRaises(ce.ExperimentPolicyError):
+            ce.newcombe_upper_drop_pp(-1, 0, 0, 10)
+        with self.assertRaises(ce.ExperimentPolicyError):
+            ce.should_holdback("early_loop_kill", "C-1", "s", rate=True)  # type: ignore[arg-type]
+
+        corrupt = ce.experiments_dir() / "corrupt_lever.json"
+        corrupt.write_text("{bad json", encoding="utf-8")
+        with self.assertRaises(ce.ExperimentPolicyError):
+            ce.load_promotion("corrupt_lever")
+        corrupt.unlink()
+
+        # 5) Concurrent promote + kill-switch calls keep valid persisted JSON state without corruption
+        errors: list[Exception] = []
+
+        def toggle(idx: int) -> None:
+            try:
+                if idx % 2 == 0:
+                    ce.promote_lever("lower_reasoning_effort", pairs, policy=self.policy, mode="experiment")
+                else:
+                    ce.check_kill_switch("lower_reasoning_effort", large_live)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=toggle, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        loaded = ce.load_promotion("lower_reasoning_effort")
+        self.assertIsNotNone(loaded)
+        self.assertIn(loaded.status, ("promoted", "killed"))  # type: ignore[union-attr]
+
+        # 6) B1 BenchmarkResult -> C2 pairs_from_benchmark bridge
+        b_res = bench.BenchmarkResult(
+            "/tmp/fx",
+            (
+                bench.CardOutcome("A", "ACC-01", "accounts", True, 1, 90000, 2.0, 4.0),
+                bench.CardOutcome("B", "ACC-01", "accounts", True, 0, 50000, 1.0, 2.0),
+                bench.CardOutcome("A", "ACC-02", "accounts", True, 1, 80000, 2.0, 3.0),
+                bench.CardOutcome("B", "ACC-02", "accounts", False, 2, 60000, 1.5, 4.0),
+            ),
+            run_ledger.utc_now(),
+            "trace-1",
+        )
+        bridged = ce.pairs_from_benchmark(b_res)
+        self.assertEqual(len(bridged), 2)
+        self.assertEqual((bridged[0].card_id, bridged[0].off_tokens, bridged[0].on_tokens), ("ACC-01", 90000, 50000))
+        self.assertEqual((bridged[1].card_id, bridged[1].off_pass, bridged[1].on_pass), ("ACC-02", True, False))
+
 
 if __name__ == "__main__":
     unittest.main()
