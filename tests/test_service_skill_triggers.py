@@ -7,6 +7,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import yaml
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
@@ -20,43 +22,43 @@ _STOPWORDS = frozenset({
 })
 
 SERVICE_DECOMPOSITION_EVALS: tuple[tuple[str, bool], ...] = (
-    # 9 Positive prompts (4 direct + 5 natural paraphrases without naming the skill)
+    # 9 Positive prompts (4 direct + 5 realistic paraphrases without naming the skill)
     ("Decompose this SaaS billing product goal into bounded Domain and System services with ADRs and Ready cards.", True),
     ("Run service-decomposition for our new multi-service backend and scaffold contract stubs.", True),
     ("Break our marketplace product goal into modular-monolith services, ADRs, contract stubs, and hidden holdout tests.", True),
     ("Split our booking platform into bounded microservices with file leases, Ready cards, and contract stubs.", True),
-    ("Design the Domain and System bounded services for a new payments backend using modular-monolith with ADRs and Ready cards.", True),
-    ("Plan our new inventory backend as bounded microservices with contract stubs, file leases, and hidden holdout tests.", True),
-    ("Slice this new multi-service appointment app into Domain/System bounded services with Ready cards and holdout tests.", True),
-    ("Architect a new healthcare backend into bounded modular-monolith services, contract stubs, and file leases.", True),
-    ("Turn these subscription requirements into bounded Domain/System services with ADRs, contract stubs, and Ready cards.", True),
+    ("Split this new e-commerce backend into small services with clear boundaries and contract stubs.", True),
+    ("Design bounded service boundaries for a brand new SaaS payments backend with ADRs.", True),
+    ("Turn our new inventory product goal into modular-monolith services with Ready cards and file leases.", True),
+    ("Plan our new appointment backend as separate services with hidden holdout tests and Ready cards.", True),
+    ("Break down a new healthcare platform backend into bounded services, ADRs, and implementation cards.", True),
     # 9 Negative prompts (near-misses for sibling skills or out-of-scope non-backend apps)
     ("Build a standalone CLI tool that converts CSV files locally with no backend.", False),
     ("Create a static site marketing page in HTML and CSS.", False),
     ("Build a retro pixel-art arcade game in HTML5 canvas.", False),
     ("Fix this bug causing a crash in handler.py with a minimal reproducer.", False),
-    ("Editing an existing OpenAPI contract by adding a field and migrating consumers.", False),
+    ("Edit an existing OpenAPI contract by adding a nullable field and migrating consumers.", False),
+    ("Fetch the consumed contracts Context Pack before modifying a cross-service handler.", False),
     ("Review this git PR diff for security boundaries, complexity, and test integrity.", False),
     ("Audit a third-party MCP plugin for prompt injection and exfiltration combos.", False),
     ("Write a failing unit test first for one existing calculator function in RED-GREEN-REFACTOR loop.", False),
-    ("Run a repository-wide documentation and architecture drift review sweep.", False),
 )
 
 SERVICE_CONTRACTS_EVALS: tuple[tuple[str, bool], ...] = (
-    # 9 Positive prompts (4 direct + 5 natural paraphrases)
+    # 9 Positive prompts (4 direct + 5 realistic paraphrases without naming the skill)
     ("Use service-contracts to evolve our billing OpenAPI 3.1 spec with expand-migrate-remove.", True),
     ("Update the AsyncAPI 3 events spec for payments using expand-migrate-remove and generated clients.", True),
     ("Add a new field to the protobuf contract, run Schemathesis conformance, and check contract drift gates.", True),
     ("Author a spec-first OpenAPI 3.1 contract with generated clients and drift gates before writing handler code.", True),
-    ("Deprecate an old OpenAPI 3.1 response field using expand-migrate-remove and verify Schemathesis conformance.", True),
-    ("Validate our service API contract with drift gates and Schemathesis conformance after updating OpenAPI 3.1.", True),
-    ("Regenerate typed clients from the updated AsyncAPI 3 service API contract and check drift gates.", True),
-    ("Plan an expand-migrate-remove evolution for our protobuf service API contract with conformance tests.", True),
-    ("Review spec-first OpenAPI 3.1 contract evolution, generated clients, and drift gates before removing a legacy field.", True),
+    ("Add a nullable discount field to the billing OpenAPI contract without breaking consumers.", True),
+    ("Remove a deprecated endpoint from the orders API contract after all consumers migrated.", True),
+    ("Evolve our payments AsyncAPI contract safely for consumers and regenerate typed clients.", True),
+    ("Run Schemathesis conformance and drift gates on our updated protobuf API contract.", True),
+    ("Write the OpenAPI 3.1 contract spec before coding handlers and verify non-breaking consumer compatibility.", True),
     # 9 Negative prompts (near-misses for sibling skills)
     ("Decompose this greenfield product goal into Domain/System bounded services with ADRs and hidden holdout tests.", False),
     ("Invoke the read-only contract-retriever subagent to assemble a static-first Context Pack with a Gaps section.", False),
-    ("Fetch the consumed contracts Context Pack before modifying a cross-service handler.", False),
+    ("Fetch the consumed API contracts for billing before editing the payment client.", False),
     ("Run a structured adversarial pre-merge code review on this git PR diff.", False),
     ("Debug this intermittent 500 error using a minimal reproducer and 3-strike cap.", False),
     ("Write a failing unit test first for the tax rounding helper in RED-GREEN-REFACTOR TDD.", False),
@@ -66,18 +68,19 @@ SERVICE_CONTRACTS_EVALS: tuple[tuple[str, bool], ...] = (
 )
 
 CONTRACT_RETRIEVAL_EVALS: tuple[tuple[str, bool], ...] = (
-    # 9 Positive prompts (4 direct + 5 natural paraphrases)
+    # 9 Positive prompts (4 direct + 5 realistic paraphrases without naming the skill)
     ("Run contract-retrieval to call contract-retriever and build a static-first Context Pack before this cross-service change.", True),
     ("Invoke the read-only contract-retriever subagent to assemble a budgeted Context Pack with an explicit Gaps section.", True),
     ("Before editing this cross-service consumer, gather a static-first Context Pack via contract-retriever or CLI fallback.", True),
     ("Assemble a budgeted static-first Context Pack with Gaps section using contract-retriever before touching billing.", True),
-    ("We are about to make a cross-service change; run the read-only contract-retriever subagent with CLI fallback.", True),
-    ("Pull a static-first Context Pack and explicit Gaps section via contract-retriever before implementing this cross-service card.", True),
-    ("Use the read-only contract-retriever subagent and CLI fallback to load consumed interfaces as a static-first Context Pack.", True),
-    ("Prepare a budgeted static-first Context Pack with a Gaps section for our cross-service change.", True),
-    ("Run the contract-retriever subagent before this cross-service change and list any undocumented assumptions in the Gaps section.", True),
+    ("Fetch the consumed contracts Context Pack before modifying a cross-service handler.", True),
+    ("Get the consumed API contracts and service READMEs for billing before editing the cross-service client.", True),
+    ("Fetch the accounts API contract and service READMEs before making a cross-service edit in billing.", True),
+    ("Load the consumed contracts for our cross-service edit and flag any undocumented fields in a Gaps section.", True),
+    ("Use the read-only retriever or CLI fallback to fetch consumed contracts before editing another service integration.", True),
     # 9 Negative prompts (near-misses for sibling skills)
     ("Evolve the OpenAPI 3.1 spec with expand-migrate-remove, generated clients, and Schemathesis conformance.", False),
+    ("Author a new OpenAPI 3.1 spec for the payments API and check contract drift gates.", False),
     ("Decompose a product goal into bounded Domain/System modular-monolith services with ADRs and Ready cards.", False),
     ("Review PR #99 diff for security boundaries, complexity, and test integrity.", False),
     ("Run a repository-wide multi-pass security and documentation drift review sweep.", False),
@@ -85,8 +88,10 @@ CONTRACT_RETRIEVAL_EVALS: tuple[tuple[str, bool], ...] = (
     ("Implement this utility function using RED-GREEN-REFACTOR TDD.", False),
     ("Audit a third-party plugin and MCP server config for exfiltration combos and Trojan Source Unicode.", False),
     ("Promote recurring agent mistakes up the deterministic constraint ladder in harness hardening.", False),
-    ("Author a new SKILL.md workflow from scratch with YAML frontmatter budgets.", False),
 )
+
+
+_PAREN_USE_RE = re.compile(r"\(use\s+[^)]+\)", re.IGNORECASE)
 
 
 def _stem(tok: str) -> str:
@@ -104,10 +109,10 @@ def _skill_score(prompt: str, name: str, description: str) -> float:
     """Score prompt affinity using ONLY the skill's actual frontmatter name and description."""
     pos_text, _, neg_text = description.partition("Do not use for")
     p_stems = _stems(prompt)
+    pos_stems = _stems(pos_text) | _stems(name.replace("-", " "))
+    neg_stems = _stems(_PAREN_USE_RE.sub("", neg_text)) - pos_stems
     name_bonus = 3.0 if name in prompt.lower() else 0.0
-    pos_hits = len(p_stems & (_stems(pos_text) | _stems(name.replace("-", " "))))
-    neg_hits = len(p_stems & _stems(neg_text))
-    return name_bonus + pos_hits - (2.0 * neg_hits)
+    return name_bonus + len(p_stems & pos_stems) - (2.0 * len(p_stems & neg_stems))
 
 
 def _triggers_target(prompt: str, target_name: str, workflows: dict[str, str]) -> bool:
@@ -160,7 +165,9 @@ class ServiceSkillTriggerTests(unittest.TestCase):
         for cue in ("15 services", "25K", "modular-monolith", "microservices", "agent-os service new", "depends_on", "touches", "holdout"):
             self.assertIn(cue, text)
         wf = next(w for w in compile_providers.load_workflows(PROJECT_ROOT / ".ai") if w["name"] == "service-decomposition")
-        self.assertIn("name: service-decomposition", compile_providers.render_skill_md(wf))
+        rendered_skill = compile_providers.render_skill_md(wf)
+        self.assertIn("name: service-decomposition", rendered_skill)
+        self.assertEqual(yaml.safe_load(rendered_skill.split("---\n", 2)[1])["description"], desc)
         self._assert_trigger_eval_set("service-decomposition", SERVICE_DECOMPOSITION_EVALS)
 
     def _assert_workflow_basics(self, name: str, required_cues: tuple[str, ...]) -> None:
@@ -179,7 +186,9 @@ class ServiceSkillTriggerTests(unittest.TestCase):
         for cue in required_cues:
             self.assertIn(cue, text)
         wf = next(w for w in compile_providers.load_workflows(PROJECT_ROOT / ".ai") if w["name"] == name)
-        self.assertIn(f"name: {name}", compile_providers.render_skill_md(wf))
+        rendered_skill = compile_providers.render_skill_md(wf)
+        self.assertIn(f"name: {name}", rendered_skill)
+        self.assertEqual(yaml.safe_load(rendered_skill.split("---\n", 2)[1])["description"], desc)
 
     def test_service_contracts_workflow_valid_and_triggers_accurately(self) -> None:
         self._assert_workflow_basics(

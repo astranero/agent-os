@@ -3,10 +3,11 @@ name: contract-retrieval
 version: 0.5.0
 status: accepted
 description: >-
-  Invokes the read-only contract-retriever subagent before any cross-service
-  change to assemble a budgeted, static-first Context Pack with an explicit
-  Gaps section and CLI fallback. Do not use for authoring or evolving API specs
-  (use service-contracts) or initial system design (use service-decomposition).
+  Fetches consumed API contracts and service READMEs via the read-only
+  contract-retriever subagent (or CLI fallback) before cross-service edits,
+  returning a budgeted static-first Context Pack with a Gaps section. Do not
+  use for authoring or evolving API specs (use service-contracts) or initial
+  system design (use service-decomposition).
 ---
 
 # Contract Retrieval
