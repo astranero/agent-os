@@ -260,6 +260,75 @@ class ServiceBuildRunnerTests(unittest.TestCase):
         self.assertIn("ACC-1", script)
         self.assertIn("BILL-1", script)
 
+    def test_stream_json_unwraps_agy_165_envelopes_rejects_empty_handles_braces_and_brain_path(self) -> None:
+        conv_id = "23c1c456-41db-4eed-a182-2a7bf7833ee3"
+        brain_logs = self.tmp / "brain" / conv_id / ".system_generated" / "logs"
+        brain_logs.mkdir(parents=True)
+        (brain_logs / "transcript_full.jsonl").write_text(
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "step_index": 0, "created_at": "2026-12-29T10:00:00Z",
+                "completed_at": "2026-12-29T10:00:01Z", "model": "gemini-helium-low",
+                "input_tokens": 5000, "cache_read_tokens": 10000, "output_tokens": 100,
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        def agy_165_stream(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            lines = [
+                json.dumps({"event": "init", "conversation_id": conv_id, "init": {"model": "gemini-helium-low"}}),
+                json.dumps({
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "usage": {"input_tokens": 5000, "cache_read_tokens": 10000, "output_tokens": 100},
+                        "structured_output": {
+                            "status": "done", "diff_stat": "1 file", "tests": ["ok"],
+                            "receipt": "green", "needs_human": False, "summary": "stream envelope ok",
+                        },
+                    },
+                }),
+            ]
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+
+        wt = self.tmp / "wt"
+        wt.mkdir()
+        adapter = runner_mod.AgyHeadlessRunner(
+            schema_dir=self.tmp / "schemas",
+            conversations_dir=self.tmp / "brain",
+            subprocess_runner=agy_165_stream,
+        )
+        req = runner_mod.RunnerRequest(
+            role="service-coder", agent_name="service-coder", model="gemini-4-neon-medium", model_family="gemini",
+            prompt="Implement", cwd=wt, log_path=self.tmp / "c.log", card_id="BILL-9", service="billing",
+            levers=("fresh_card_context", "static_first_prompt_layout"),
+        )
+        resp = adapter.run_coder(req)
+        self.assertTrue(resp.ok)
+        self.assertEqual(resp.structured_output["summary"], "stream envelope ok")
+        self.assertEqual(resp.usage["response_model"], "gemini-helium-low")
+        self.assertEqual(resp.usage["peak_context_tokens"], 15000)
+
+        chat_spans = [s for s in telemetry.read_spans(self.tmp / "telemetry") if s["attributes"].get("agent_os.stage") == "chat"]
+        self.assertEqual(len(chat_spans), 1)
+        self.assertEqual(chat_spans[0]["attributes"]["agent_os.levers"], ["fresh_card_context", "static_first_prompt_layout"])
+
+        # Empty structured_output is rejected; preamble with {braces} before verifier JSON still parses
+        empty_adapter = runner_mod.AgyHeadlessRunner(
+            schema_dir=self.tmp / "schemas",
+            subprocess_runner=lambda cmd, cwd, env, t: subprocess.CompletedProcess(cmd, 0, '{"structured_output": {}}\n', ""),
+        )
+        self.assertFalse(empty_adapter.run_coder(req).ok)
+
+        brace_out = '[warn] loaded cfg {mode=strict}\n{"structured_output": {"verdict": "PASS", "issues": [], "tampering_checked": true, "summary": "clean"}}'
+        brace_adapter = runner_mod.AgyHeadlessRunner(
+            schema_dir=self.tmp / "schemas",
+            subprocess_runner=lambda cmd, cwd, env, t: subprocess.CompletedProcess(cmd, 0, brace_out, ""),
+        )
+        v_resp = brace_adapter.run_verifier(req)
+        self.assertTrue(v_resp.ok)
+        self.assertEqual(v_resp.structured_output["verdict"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

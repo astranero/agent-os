@@ -22,6 +22,7 @@ DEFAULT_CODER_PERMISSIONS: tuple[str, ...] = (
     "command(agent-os)",
 )
 DEFAULT_MCP_CONFIG_PATH = Path.home() / ".gemini" / "config" / "mcp_config.json"
+DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 DEFAULT_CONVERSATIONS_DIR = Path.home() / ".gemini" / "antigravity" / "conversations"
 
 CODER_RETURN_SCHEMA: dict[str, Any] = {
@@ -93,6 +94,7 @@ class RunnerRequest:
     attempt: int = 1
     card_id: str | None = None
     service: str | None = None
+    levers: tuple[str, ...] = ()
     env_extra: Mapping[str, str] = field(default_factory=dict)
     permissions_allow: tuple[str, ...] = DEFAULT_CODER_PERMISSIONS
     schema_path: Path | None = None
@@ -255,21 +257,59 @@ def _try_json_dict(text: str) -> dict[str, Any] | None:
     return obj if isinstance(obj, dict) else None
 
 
+def _decode_embedded_dicts(text: str) -> list[dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    pos = 0
+    while (idx := text.find("{", pos)) != -1:
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        pos = max(idx + 1, end)
+    return found
+
+
 def _extract_json_objects(stdout: str, *, stream: bool) -> list[dict[str, Any]]:
     text = (stdout or "").strip()
     if not text:
         return []
     if stream:
         return [obj for ln in text.splitlines() if ln.strip().startswith("{") and (obj := _try_json_dict(ln.strip()))]
-    candidates = [text, text[text.find("{"):]] if "{" in text else [text]
-    for cand in candidates:
-        if (obj := _try_json_dict(cand)) is not None:
-            return [obj]
-    return []
+    if (whole := _try_json_dict(text)) is not None:
+        return [whole]
+    return _decode_embedded_dicts(text)
 
 
 def _nonempty_str(val: Any) -> str | None:
     return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def _unwrap_event_frames(obj: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    frames: list[Mapping[str, Any]] = [obj]
+    for key in ("init", "result"):
+        nested = obj.get(key)
+        if isinstance(nested, Mapping):
+            frames.append(nested)
+    return frames
+
+
+def _extract_structured_from_frame(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw = frame.get("structured_output")
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and (parsed := _try_json_dict(raw)) is not None:
+        return parsed
+    resp_text = frame.get("response")
+    if isinstance(resp_text, str) and (parsed := _try_json_dict(resp_text.strip())) is not None:
+        if any(k in parsed for k in ("verdict", "needs_human", "diff_stat", "status")):
+            return parsed
+    if any(k in frame for k in ("verdict", "needs_human", "diff_stat")):
+        return dict(frame)
+    return None
 
 
 def _parse_agy_output(
@@ -281,25 +321,41 @@ def _parse_agy_output(
     raw_usage: Mapping[str, Any] | None = None
     resp_model: str | None = None
     for obj in _extract_json_objects(stdout, stream=stream):
-        conv_id = _nonempty_str(obj.get("conversation_id") or obj.get("session_id")) or conv_id
-        transcript_path = _nonempty_str(obj.get("transcript_path")) or transcript_path
-        resp_model = _nonempty_str(obj.get("model")) or resp_model
-        if isinstance(obj.get("usage"), Mapping):
-            raw_usage = obj["usage"]
-        if isinstance(obj.get("structured_output"), Mapping):
-            structured = dict(obj["structured_output"])
-        elif structured is None and any(k in obj for k in ("verdict", "needs_human", "diff_stat")):
-            structured = dict(obj)
+        for frame in _unwrap_event_frames(obj):
+            conv_id = _nonempty_str(frame.get("conversation_id") or frame.get("session_id")) or conv_id
+            transcript_path = _nonempty_str(frame.get("transcript_path")) or transcript_path
+            resp_model = _nonempty_str(frame.get("model")) or resp_model
+            if isinstance(frame.get("usage"), Mapping):
+                raw_usage = frame["usage"]
+            if (cand := _extract_structured_from_frame(frame)) is not None:
+                structured = cand
     return structured, conv_id, transcript_path, _normalize_usage(raw_usage, request_model=request_model, response_model=resp_model)
+
+
+def _is_valid_structured(structured: dict[str, Any] | None, *, is_coder: bool) -> bool:
+    if not isinstance(structured, dict) or not structured:
+        return False
+    if is_coder:
+        return str(structured.get("status") or "").lower() in ("done", "needs_human", "failed") and "summary" in structured
+    return str(structured.get("verdict") or "").upper() in ("PASS", "REJECT") and "summary" in structured
 
 
 def _resolve_transcript_candidate(response: RunnerResponse, conversations_dir: Path | str | None) -> Path | None:
     if response.transcript_path:
         return Path(response.transcript_path).expanduser()
-    if response.conversation_id:
-        base = Path(conversations_dir).expanduser() if conversations_dir is not None else DEFAULT_CONVERSATIONS_DIR
-        return base / response.conversation_id / "transcript_full.jsonl"
-    return None
+    if not response.conversation_id:
+        return None
+    cid = response.conversation_id
+    candidates: list[Path] = []
+    if conversations_dir is not None:
+        base = Path(conversations_dir).expanduser()
+        candidates.extend([base / cid / "transcript_full.jsonl", base / cid / ".system_generated" / "logs" / "transcript_full.jsonl"])
+    else:
+        candidates.extend([
+            DEFAULT_BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript_full.jsonl",
+            DEFAULT_CONVERSATIONS_DIR / cid / "transcript_full.jsonl",
+        ])
+    return next((c for c in candidates if c.is_file()), candidates[0])
 
 
 def ingest_attempt_transcript(
@@ -371,15 +427,20 @@ class AgyHeadlessRunner:
         except OSError as exc:
             return RunnerResponse(False, 1, raw_stderr=str(exc), duration_ms=int((time.monotonic() - start) * 1000), error=str(exc))
         structured, conv_id, tpath, usage = _parse_agy_output(proc.stdout, stream=is_coder, request_model=req.model)
-        ok = proc.returncode == 0 and structured is not None
+        valid_out = _is_valid_structured(structured, is_coder=is_coder)
+        ok = proc.returncode == 0 and valid_out
+        err_msg = "" if ok else (proc.stderr.strip() or ("invalid structured_output" if structured is not None else "missing structured_output"))
         resp = RunnerResponse(
-            ok=ok, returncode=proc.returncode, structured_output=structured, raw_stdout=proc.stdout,
+            ok=ok, returncode=proc.returncode, structured_output=structured if valid_out else None, raw_stdout=proc.stdout,
             raw_stderr=proc.stderr, conversation_id=conv_id, transcript_path=tpath, usage=usage,
             duration_ms=int((time.monotonic() - start) * 1000),
-            error="" if ok else (proc.stderr.strip() or "missing structured_output"),
+            error=err_msg,
         )
+        run_attrs: dict[str, Any] = {"card_id": req.card_id, "service": req.service, "role": req.role, "attempt": req.attempt}
+        if req.levers:
+            run_attrs["levers"] = list(req.levers)
         ingest_attempt_transcript(
-            resp, run_attrs={"card_id": req.card_id, "service": req.service, "role": req.role, "attempt": req.attempt},
+            resp, run_attrs=run_attrs,
             conversations_dir=self.conversations_dir, telemetry_dir=self.telemetry_dir,
         )
         return resp
