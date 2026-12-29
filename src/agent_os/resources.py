@@ -18,6 +18,8 @@ from pathlib import Path
 DATA_PACKAGE_PREFIX = "src/agent_os/data"
 PACKAGE_DATA_ROOT = Path(__file__).resolve().parent / "data"
 EXCLUDED_DATA_NAMES = frozenset({"HANDOFF.md", "KANBAN.md", "__pycache__", ".DS_Store"})
+# Project-specific decision records under `.ai/` that must never ship as starter data.
+EXCLUDED_AI_PREFIXES: tuple[tuple[str, ...], ...] = (("architecture", "adr"),)
 
 SINGLE_FILE_MAPPINGS: tuple[tuple[str, str], ...] = (
     (".github/dependabot.yml", "github/dependabot.yml"),
@@ -28,8 +30,11 @@ SINGLE_FILE_MAPPINGS: tuple[tuple[str, str], ...] = (
 
 
 def _should_skip_ai_entry(rel_ai_path: Path) -> bool:
-    """Return True for vault-only, cache, or internal Agent OS example cards."""
-    if any(part in EXCLUDED_DATA_NAMES for part in rel_ai_path.parts):
+    """Return True for vault-only, cache, project ADR, or internal Agent OS example cards."""
+    parts = rel_ai_path.parts
+    if any(part in EXCLUDED_DATA_NAMES for part in parts):
+        return True
+    if any(parts[: len(prefix)] == prefix for prefix in EXCLUDED_AI_PREFIXES):
         return True
     posix = rel_ai_path.as_posix()
     return posix.startswith("templates/examples/agent-os-") and posix.endswith(".md")
