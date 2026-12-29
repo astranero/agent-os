@@ -380,6 +380,139 @@ class ParallelSchedulerTests(unittest.TestCase):
         self.assertTrue(all(r.merged for r in conc_results))
         self.assertTrue((repo / "p4.txt").is_file() and (repo / "p5.txt").is_file())
 
+    def test_glob_char_classes_dir_leases_multi_api_and_resume_completed_ids(self) -> None:
+        # Character classes, directory leases vs wildcards, path normalization, disjoint wildcard files
+        for a, b, exp in (
+            ("services/billing/[ab].py", "services/billing/a.py", True),
+            ("services/billing/[!a].py", "services/billing/a.py", False),
+            ("services/billing/[!a].py", "services/billing/b.py", True),
+            ("services/billing", "services/*/src/a.py", True),
+            ("services/billing/src", "**/*.py", True),
+            ("services/billing/src", "services/billing/*.py", False),
+            ("/services/billing/a.py", "services/billing/a.py", True),
+            ("services//billing/sub/../a.py", "services/billing/a.py", True),
+            ("services/*/a.py", "services/*/b.py", False),
+        ):
+            self.assertIs(ps.paths_overlap(a, b), exp, f"paths_overlap({a!r}, {b!r})")
+
+        # Multi-API provider modifying only `accounts-http` does NOT block `accounts-events` consumer
+        prov = ps.CardSpec(
+            card_id="ACC-1", service="accounts", modifies_contract=True,
+            api="accounts-http", provides_apis=("accounts-http", "accounts-events"),
+        )
+        cons_http = ps.CardSpec(card_id="BILL-1", service="billing", consumes_apis=("accounts-http",))
+        cons_events = ps.CardSpec(card_id="NOTIF-1", service="notify", consumes_apis=("accounts-events",))
+        plan = ps.plan_schedule([prov, cons_http, cons_events], max_parallel=4)
+        self.assertEqual(plan.implicit_contract_edges, (("ACC-1", "BILL-1", "accounts-http"),))
+        self.assertEqual(plan.waves, (("ACC-1", "NOTIF-1"), ("BILL-1",)))
+
+        # Passing full card list with `completed_ids` skips completed cards instead of double-executing
+        ran: list[str] = []
+        res = ps.run_schedule(
+            [ps.CardSpec(card_id="A"), ps.CardSpec(card_id="B", depends_on=("A",))],
+            lambda c: ran.append(c.card_id) or c.card_id,
+            completed_ids=("A",),
+        )
+        self.assertEqual(ran, ["B"])
+        self.assertEqual(res.completed, ("B",))
+
+        # Bullet/bold markdown, null estimated_ms, invalid YAML / non-finite estimated_ms
+        spec = ps.parse_card_metadata(
+            "---\nestimated_ms: null\n---\n# CARD-9 — Test\n\n## Dependencies\n"
+            "- **depends_on:** [A, B]\n- touches: [services/x/a.py]\n"
+        )
+        self.assertEqual((spec.card_id, spec.depends_on, spec.touches, spec.estimated_ms), ("CARD-9", ("A", "B"), ("services/x/a.py",), 0.0))
+        with self.assertRaises(ps.SchedulerError):
+            ps.parse_card_metadata("---\nbad: [unclosed\n---\n# C\n")
+        with self.assertRaises(ps.SchedulerError):
+            ps.parse_card_metadata("---\nestimated_ms: .inf\n---\n# C\n")
+
+        # QuotaSnapshot + QuotaProbeError handling
+        snap = qs.QuotaSnapshot(buckets={
+            ("gemini", "five_hour"): qs.QuotaBucket("gemini", "five_hour", 80.0),
+            ("claude", "five_hour"): qs.QuotaBucket("claude", "five_hour", 80.0),
+        })
+        self.assertEqual(ps.run_schedule([ps.CardSpec(card_id="S1")], lambda c: c.card_id, quota_fn=lambda: snap).status, "completed")
+        def probe_err() -> qs.QuotaSnapshot:
+            raise qs.QuotaProbeError("agy down")
+        paused = ps.run_schedule([ps.CardSpec(card_id="S2")], lambda c: c.card_id, quota_fn=probe_err)
+        self.assertEqual((paused.status, paused.paused), ("quota_pause", ("S2",)))
+
+    def test_merge_queue_edge_cases_dirty_base_and_non_base_regen(self) -> None:
+        repo = self.tmp / "edge-repo"
+        wt_root = self.tmp / "edge-wt"
+        _init_git_repo(repo)
+        wt1 = _make_worktree_commit(repo, wt_root, "card/E1", {"e1.txt": "1\n"}, "E1")
+        wt2 = _make_worktree_commit(repo, wt_root, "card/E2", {"e2.txt": "2\n"}, "E2")
+
+        # 1. Uncontended merge reports lock_wait_ms == 0 and sets all wait span attrs
+        r1 = ps.merge_completed_worktree(repo, wt1, card_id="E1")
+        self.assertTrue(r1.merged)
+        self.assertEqual(r1.lock_wait_ms, 0)
+        m_span = [s for s in telemetry.read_spans() if s["attributes"]["agent_os.stage"] == "scheduler.merge"][-1]
+        self.assertEqual((m_span["attributes"]["agent_os.queue_wait_ms"], m_span["attributes"]["agent_os.quota_wait_ms"]), (0, 0))
+
+        # 2. Failed regenerate creating nested dirs cleans up completely; dirty base repo is never wiped
+        def bad_dir_regen(r: Path) -> None:
+            (r / "gen_dir" / "nested").mkdir(parents=True)
+            (r / "gen_dir" / "nested" / "x.txt").write_text("bad\n", encoding="utf-8")
+            raise RuntimeError("boom")
+        r_bad = ps.MergeQueue(repo, base_branch="main", regenerate_fn=bad_dir_regen).merge(wt2, card_id="E2")
+        self.assertFalse(r_bad.merged)
+        self.assertFalse((repo / "gen_dir").exists())
+
+        (repo / "base.txt").write_text("UNCOMMITTED USER EDIT\n", encoding="utf-8")
+        r_dirty = ps.MergeQueue(repo, base_branch="main", regenerate_fn=bad_dir_regen).merge(wt2, card_id="E2")
+        self.assertFalse(r_dirty.merged)
+        self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "UNCOMMITTED USER EDIT\n")
+        _git(repo, "checkout", "--", "base.txt")
+
+        # 3. Non-base checkout + regenerate_fn updates `main` without corrupting checked-out `other` branch
+        _git(repo, "checkout", "-b", "other")
+        (repo / "other.txt").write_text("other\n", encoding="utf-8")
+        _git(repo, "add", "other.txt")
+        _git(repo, "commit", "-m", "other")
+        other_sha = _git(repo, "rev-parse", "other").stdout.strip()
+        def ok_regen(r: Path) -> list[str]:
+            (r / "regen_out.txt").write_text("ok\n", encoding="utf-8")
+            return ["regen_out.txt"]
+        r_nonbase = ps.MergeQueue(repo, base_branch="main", regenerate_fn=ok_regen).merge(wt2, card_id="E2")
+        self.assertTrue(r_nonbase.merged and r_nonbase.regenerated)
+        self.assertEqual(_git(repo, "rev-parse", "other").stdout.strip(), other_sha)
+        main_files = _git(repo, "ls-tree", "--name-only", "main").stdout.splitlines()
+        self.assertIn("e2.txt", main_files)
+        self.assertIn("regen_out.txt", main_files)
+
+        # 4. Explicit base_branch kwarg is honored with MergeOptions; missing worktree returns MergeResult
+        r_missing_br = ps.merge_completed_worktree(repo, wt2, card_id="E2", base_branch="no-such-br", options=ps.MergeOptions(service="s"))
+        self.assertFalse(r_missing_br.merged)
+        r_missing_wt = ps.merge_completed_worktree(repo, self.tmp / "nonexistent-wt", card_id="MISSING")
+        self.assertFalse(r_missing_wt.merged)
+
+    def test_merge_queue_multiprocess_flock_serialization(self) -> None:
+        repo = self.tmp / "mp-repo"
+        wt_root = self.tmp / "mp-wt"
+        _init_git_repo(repo)
+        wt_p1 = _make_worktree_commit(repo, wt_root, "card/MP1", {"mp1.txt": "1\n"}, "MP1")
+        wt_p2 = _make_worktree_commit(repo, wt_root, "card/MP2", {"mp2.txt": "2\n"}, "MP2")
+        wt_p3 = _make_worktree_commit(repo, wt_root, "card/MP3", {"mp3.txt": "3\n"}, "MP3")
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(PROJECT_ROOT / "src"))
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c",
+                 f"from pathlib import Path; from agent_os import merge_queue as mq; "
+                 f"r = mq.MergeQueue(Path({str(repo)!r}), base_branch='main').merge(Path({str(w)!r}), card_id={cid!r}); "
+                 f"assert r.merged, r"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for cid, w in (("MP1", wt_p1), ("MP2", wt_p2), ("MP3", wt_p3))
+        ]
+        for proc in procs:
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, out + err)
+        final_main_files = _git(repo, "ls-tree", "--name-only", "main").stdout.splitlines()
+        self.assertTrue({"mp1.txt", "mp2.txt", "mp3.txt"}.issubset(final_main_files))
+
 
 if __name__ == "__main__":
     unittest.main()

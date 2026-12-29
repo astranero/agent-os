@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import math
+import shutil
 import subprocess
 import threading
 import time
@@ -19,6 +21,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
 from agent_os import run_ledger, telemetry
+from agent_os.paths import is_within_root
 
 _MERGE_LOCK_GUARD = threading.Lock()
 _MERGE_THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -64,21 +67,45 @@ def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
 
 
+def _acquire_thread_lock(tlock: threading.Lock) -> tuple[bool, int]:
+    if tlock.acquire(blocking=False):
+        return False, 0
+    t0 = time.monotonic_ns()
+    tlock.acquire()
+    return True, t0
+
+
+def _acquire_flock(fd: int, contended: bool, t0: int) -> tuple[bool, int]:
+    if _fcntl is None:
+        return contended, t0
+    if not contended:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            return False, 0
+        except BlockingIOError:
+            contended, t0 = True, time.monotonic_ns()
+    _fcntl.flock(fd, _fcntl.LOCK_EX)
+    return contended, t0
+
+
 @contextlib.contextmanager
 def _merge_lock(repo_root: Path) -> Iterator[int]:
     lock_file = run_ledger.runs_dir(repo_root) / ".merge-queue.lock"
     lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with _MERGE_LOCK_GUARD:
         tlock = _MERGE_THREAD_LOCKS.setdefault(lock_file.as_posix(), threading.Lock())
-    t0 = time.monotonic_ns()
-    with tlock, open(lock_file, "a+", encoding="utf-8") as handle:
-        if _fcntl is not None:
-            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
-        try:
-            yield _ns_to_ms(time.monotonic_ns() - t0)
-        finally:
-            if _fcntl is not None:
-                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+    contended, t0 = _acquire_thread_lock(tlock)
+    try:
+        with open(lock_file, "a+", encoding="utf-8") as handle:
+            contended, t0 = _acquire_flock(handle.fileno(), contended, t0)
+            wait_ms = _ns_to_ms(time.monotonic_ns() - t0) if contended else 0
+            try:
+                yield wait_ms
+            finally:
+                if _fcntl is not None:
+                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+    finally:
+        tlock.release()
 
 
 def _eval_reverify(reverify_fn: Callable[[Path], Any] | None, wt: Path) -> tuple[bool, str]:
@@ -95,56 +122,75 @@ def _eval_reverify(reverify_fn: Callable[[Path], Any] | None, wt: Path) -> tuple
     return bool(res), ""
 
 
-def _untracked_paths(repo: Path) -> set[str]:
-    return {
-        ln[3:] for ln in _run_git(repo, "status", "--porcelain").stdout.splitlines() if ln.startswith("?? ")
-    }
+def _untracked_paths(target: Path) -> set[str]:
+    proc = _run_git(target, "status", "--porcelain", "-z", "-uall")
+    return {entry[3:] for entry in proc.stdout.split("\0") if entry.startswith("?? ")}
 
 
-def _cleanup_new_untracked(repo: Path, before: set[str]) -> None:
-    for rel in _untracked_paths(repo) - before:
+def _prune_empty_parents(path: Path, stop_root: Path) -> None:
+    cur = path.parent
+    while cur != stop_root and is_within_root(cur, stop_root):
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _cleanup_new_untracked(target: Path, before: set[str]) -> None:
+    resolved_root = target.resolve()
+    for rel in sorted(_untracked_paths(target) - before, reverse=True):
+        candidate = target / rel
+        if not is_within_root(candidate, resolved_root):
+            continue
         with contextlib.suppress(OSError):
-            (repo / rel).unlink()
+            if candidate.is_dir() and not candidate.is_symlink():
+                shutil.rmtree(candidate)
+            else:
+                candidate.unlink(missing_ok=True)
+            _prune_empty_parents(candidate, resolved_root)
 
 
-def _stage_and_commit_regen(repo: Path, card_id: str, returned: Any) -> tuple[bool, str, str | None]:
+def _stage_regen_paths(target: Path, returned: Any, new_untracked: set[str]) -> bool:
     has_paths = isinstance(returned, Sequence) and not isinstance(returned, (str, bytes)) and bool(returned)
-    add_args = ["add", "--", *[str(p) for p in returned]] if has_paths else ["add", "-A"]
-    if _run_git(repo, *add_args).returncode != 0:
-        return False, "failed to stage regenerated artifacts", None
-    commit = _run_git(repo, "commit", "-m", f"chore: regenerate compiled artifacts after {card_id}")
+    if has_paths:
+        return _run_git(target, "add", "--", *[str(p) for p in returned]).returncode == 0
+    if _run_git(target, "add", "-u").returncode != 0:
+        return False
+    if new_untracked and _run_git(target, "add", "--", *sorted(new_untracked)).returncode != 0:
+        return False
+    return True
+
+
+def _stage_and_commit_regen(
+    target: Path, card_id: str, returned: Any, before: set[str]
+) -> tuple[bool, bool, str, str | None]:
+    new_untracked = _untracked_paths(target) - before
+    if not _stage_regen_paths(target, returned, new_untracked):
+        return False, False, "failed to stage regenerated artifacts", None
+    if not _run_git(target, "diff", "--cached", "--name-only").stdout.strip():
+        return True, False, "", _run_git(target, "rev-parse", "HEAD").stdout.strip()
+    commit = _run_git(target, "commit", "-m", f"chore: regenerate compiled artifacts after {card_id}")
     if commit.returncode != 0:
-        return False, commit.stderr.strip() or commit.stdout.strip(), None
-    return True, "", _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        return False, False, commit.stderr.strip() or commit.stdout.strip(), None
+    return True, True, "", _run_git(target, "rev-parse", "HEAD").stdout.strip()
 
 
-def _apply_regenerate(repo: Path, card_id: str, fn: Callable[[Path], Any]) -> tuple[bool, bool, str, str | None]:
-    before = _untracked_paths(repo)
+def _apply_regenerate(target: Path, card_id: str, fn: Callable[[Path], Any]) -> tuple[bool, bool, str, str | None]:
+    before = _untracked_paths(target)
     try:
-        returned = fn(repo)
+        returned = fn(target)
     except Exception as exc:  # noqa: BLE001 - regeneration failure must roll back cleanly
-        _cleanup_new_untracked(repo, before)
+        _cleanup_new_untracked(target, before)
         return False, False, f"regenerate failed: {exc}", None
-    if not _run_git(repo, "status", "--porcelain").stdout.strip():
-        return True, False, "", _run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    ok, detail, sha = _stage_and_commit_regen(repo, card_id, returned)
-    return ok, ok, detail, sha
-
-
-def _ff_or_rollback(
-    repo: Path, base_branch: str, target_sha: str, old_sha: str, *, rollback: bool = False
-) -> tuple[bool, str]:
-    on_base = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == base_branch
-    if rollback:
-        cmd = ["reset", "--hard", old_sha] if on_base else ["update-ref", f"refs/heads/{base_branch}", old_sha]
-    else:
-        cmd = (
-            ["merge", "--ff-only", target_sha]
-            if on_base
-            else ["update-ref", f"refs/heads/{base_branch}", target_sha, old_sha]
-        )
-    proc = _run_git(repo, *cmd)
-    return proc.returncode == 0, (proc.stderr.strip() or proc.stdout.strip())
+    new_untracked = _untracked_paths(target) - before
+    tracked_dirty = bool(_run_git(target, "status", "--porcelain", "--untracked-files=no").stdout.strip())
+    if not tracked_dirty and not new_untracked:
+        return True, False, "", _run_git(target, "rev-parse", "HEAD").stdout.strip()
+    ok, committed, detail, sha = _stage_and_commit_regen(target, card_id, returned, before)
+    if not ok:
+        _cleanup_new_untracked(target, before)
+    return ok, committed, detail, sha
 
 
 def _fail_result(
@@ -155,16 +201,60 @@ def _fail_result(
     return MergeResult(ctx.card_id, ctx.branch, False, reason, detail, None, False, ctx.lock_wait_ms)
 
 
+def _ff_on_checked_out_base(
+    repo: Path, wt: Path, shas: tuple[str, str, str], ctx: _MergeContext, opts: MergeOptions, sp: telemetry.Span
+) -> MergeResult:
+    base_sha, orig_sha, rebased_sha = shas
+    if _run_git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        _run_git(wt, "reset", "--hard", orig_sha)
+        return _fail_result(sp, ctx, "merge_conflict", "DirtyBaseRepo", "base repository has uncommitted changes")
+    ff = _run_git(repo, "merge", "--ff-only", rebased_sha)
+    if ff.returncode != 0:
+        _run_git(wt, "reset", "--hard", orig_sha)
+        return _fail_result(sp, ctx, "merge_conflict", "FastForwardFailed", ff.stderr.strip() or ff.stdout.strip())
+    final_sha, regen = rebased_sha, False
+    if opts.regenerate_fn is not None:
+        reg_ok, regen, reg_detail, reg_sha = _apply_regenerate(repo, ctx.card_id, opts.regenerate_fn)
+        if not reg_ok:
+            _run_git(repo, "reset", "--hard", base_sha)
+            _run_git(wt, "reset", "--hard", orig_sha)
+            return _fail_result(sp, ctx, "gate_failed", "RegenerateFailed", reg_detail)
+        final_sha = reg_sha or final_sha
+    sp.set("agent_os.regenerated", regen)
+    return MergeResult(ctx.card_id, ctx.branch, True, "merged", "", final_sha, regen, ctx.lock_wait_ms)
+
+
+def _ff_detached_base(
+    repo: Path, wt: Path, shas: tuple[str, str, str], ctx: _MergeContext, opts: MergeOptions, sp: telemetry.Span
+) -> MergeResult:
+    base_sha, orig_sha, rebased_sha = shas
+    target_sha, regen = rebased_sha, False
+    if opts.regenerate_fn is not None:
+        reg_ok, regen, reg_detail, reg_sha = _apply_regenerate(wt, ctx.card_id, opts.regenerate_fn)
+        if not reg_ok:
+            _run_git(wt, "reset", "--hard", orig_sha)
+            return _fail_result(sp, ctx, "gate_failed", "RegenerateFailed", reg_detail)
+        target_sha = reg_sha or target_sha
+    upd = _run_git(repo, "update-ref", f"refs/heads/{opts.base_branch}", target_sha, base_sha)
+    if upd.returncode != 0:
+        _run_git(wt, "reset", "--hard", orig_sha)
+        return _fail_result(sp, ctx, "merge_conflict", "FastForwardFailed", upd.stderr.strip() or upd.stdout.strip())
+    sp.set("agent_os.regenerated", regen)
+    return MergeResult(ctx.card_id, ctx.branch, True, "merged", "", target_sha, regen, ctx.lock_wait_ms)
+
+
 def _merge_steps(
     repo: Path, wt: Path, ctx: _MergeContext, opts: MergeOptions, sp: telemetry.Span
 ) -> MergeResult:
-    base_p = _run_git(repo, "rev-parse", f"refs/heads/{opts.base_branch}")
+    if not repo.is_dir() or not wt.is_dir():
+        return _fail_result(sp, ctx, "merge_conflict", "InvalidGitPath", f"missing repo or worktree: {wt}")
+    base_p = _run_git(repo, "rev-parse", "--verify", f"refs/heads/{opts.base_branch}")
     orig_p = _run_git(wt, "rev-parse", "HEAD")
     if base_p.returncode != 0 or orig_p.returncode != 0:
         err = base_p.stderr.strip() or orig_p.stderr.strip()
         return _fail_result(sp, ctx, "merge_conflict", "InvalidGitRef", err)
     base_sha, orig_sha = base_p.stdout.strip(), orig_p.stdout.strip()
-    rebase = _run_git(wt, "rebase", opts.base_branch)
+    rebase = _run_git(wt, "rebase", base_sha)
     if rebase.returncode != 0:
         _run_git(wt, "rebase", "--abort")
         return _fail_result(sp, ctx, "merge_conflict", "MergeConflict", rebase.stderr.strip() or rebase.stdout.strip())
@@ -173,20 +263,17 @@ def _merge_steps(
         _run_git(wt, "reset", "--hard", orig_sha)
         return _fail_result(sp, ctx, "gate_failed", "PostRebaseGateFailed", detail)
     rebased_sha = _run_git(wt, "rev-parse", "HEAD").stdout.strip()
-    ff_ok, ff_detail = _ff_or_rollback(repo, opts.base_branch, rebased_sha, base_sha)
-    if not ff_ok:
-        _run_git(wt, "reset", "--hard", orig_sha)
-        return _fail_result(sp, ctx, "merge_conflict", "FastForwardFailed", ff_detail)
-    final_sha, regen = rebased_sha, False
-    if opts.regenerate_fn is not None:
-        reg_ok, regen, reg_detail, reg_sha = _apply_regenerate(repo, ctx.card_id, opts.regenerate_fn)
-        if not reg_ok:
-            _ff_or_rollback(repo, opts.base_branch, rebased_sha, base_sha, rollback=True)
-            _run_git(wt, "reset", "--hard", orig_sha)
-            return _fail_result(sp, ctx, "gate_failed", "RegenerateFailed", reg_detail)
-        final_sha = reg_sha or final_sha
-    sp.set("agent_os.regenerated", regen)
-    return MergeResult(ctx.card_id, ctx.branch, True, "merged", "", final_sha, regen, ctx.lock_wait_ms)
+    on_base = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == opts.base_branch
+    shas = (base_sha, orig_sha, rebased_sha)
+    if on_base:
+        return _ff_on_checked_out_base(repo, wt, shas, ctx, opts, sp)
+    return _ff_detached_base(repo, wt, shas, ctx, opts, sp)
+
+
+def _resolve_merge_options(base_branch: str | None, options: MergeOptions | None) -> MergeOptions:
+    if options is None:
+        return MergeOptions(base_branch=base_branch or "main")
+    return dataclasses.replace(options, base_branch=base_branch) if base_branch is not None else options
 
 
 def merge_completed_worktree(
@@ -194,15 +281,15 @@ def merge_completed_worktree(
     worktree_path: Path,
     *,
     card_id: str,
-    base_branch: str = "main",
+    base_branch: str | None = None,
     options: MergeOptions | None = None,
 ) -> MergeResult:
     """Serially rebase `worktree_path` onto `base_branch`, re-verify gates, and fast-forward."""
-    opts = options if options is not None else MergeOptions(base_branch=base_branch)
+    opts = _resolve_merge_options(base_branch, options)
     repo, wt = Path(repo_root).resolve(), Path(worktree_path).resolve()
     with _merge_lock(repo) as wait_ms, telemetry.span("scheduler.merge", card_id=card_id, service=opts.service) as sp:
-        sp.set("agent_os.lock_wait_ms", wait_ms)
-        br = opts.branch or _run_git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        sp.update({"agent_os.queue_wait_ms": 0, "agent_os.lock_wait_ms": wait_ms, "agent_os.quota_wait_ms": 0})
+        br = opts.branch or (_run_git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() if wt.is_dir() else "")
         return _merge_steps(repo, wt, _MergeContext(card_id, br, wait_ms), opts, sp)
 
 
