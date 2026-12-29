@@ -32,7 +32,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_os import repo_guard_bridge, verify_diff_audit
+from agent_os import repo_guard_bridge, telemetry, verify_diff_audit
 from agent_os.paths import resolve_project_root
 from agent_os.verify_diff_audit import (
     GENERATED_DIFF_FILES,
@@ -212,6 +212,14 @@ def _run_tests_stage(root: Path, junit_path: Path | None) -> tuple[CheckResult, 
             temp_dir.cleanup()
 
 
+def _traced_tests_stage(root: Path, junit_path: Path | None) -> tuple[CheckResult, dict[str, Any]]:
+    with telemetry.span("gate.tests") as sp:
+        check, stats = _run_tests_stage(root, junit_path)
+        if check.status == "FAIL":
+            sp.fail("test_fail", error_type="TestFailure", message=check.summary)
+        return check, stats
+
+
 def _resolve_tool_cmd(root: Path, module_name: str) -> list[str]:
     """Prefer the target repo's `tools/<module>.py`, falling back to `python -m agent_os.<module>`."""
     local = root / "tools" / f"{module_name}.py"
@@ -235,9 +243,12 @@ def run_governance_checks(root: Path) -> list[CheckResult]:
         if not applicable:
             results.append(CheckResult(name, " ".join(cmd[1:]), "SKIP", 0, 0, "not applicable"))
             continue
-        code, stdout, stderr, elapsed_ms = verify_diff_audit.run_subprocess(cmd, root)
-        combined = stdout or stderr
-        last_line = combined.splitlines()[-1] if combined else ("OK" if code == 0 else "failed")
+        with telemetry.span(f"gate.{name}") as sp:
+            code, stdout, stderr, elapsed_ms = verify_diff_audit.run_subprocess(cmd, root)
+            combined = stdout or stderr
+            last_line = combined.splitlines()[-1] if combined else ("OK" if code == 0 else "failed")
+            if code != 0:
+                sp.fail("infra", error_type="GovernanceCheckFailed", message=last_line)
         results.append(
             CheckResult(name, " ".join(Path(c).name if i == 1 else c for i, c in enumerate(cmd)), "PASS" if code == 0 else "FAIL", code, elapsed_ms, last_line)
         )
@@ -279,38 +290,66 @@ def _build_unverified_surfaces(rg_info: dict[str, Any], diff_audit: dict[str, An
 
 def _run_jittest_check(repo_root: Path, diff_base: str | None) -> tuple[CheckResult, dict[str, Any]]:
     from agent_os import jittest_gate
-    jit = jittest_gate.run_jittest_gate(repo_root, diff_range=diff_base)
-    chk = CheckResult(
-        "jittest", "agent-os jittest", "PASS" if jit["passed"] else "FAIL",
-        0 if jit["passed"] else 1, int(jit.get("duration_ms", 0)),
-        f"{jit['mutants_killed']}/{jit['mutants_tested']} killed, {len(jit['shortcut_findings'])} shortcut(s)",
-    )
-    return chk, jit
+    with telemetry.span("gate.mutation") as sp:
+        jit = jittest_gate.run_jittest_gate(repo_root, diff_range=diff_base)
+        summary = f"{jit['mutants_killed']}/{jit['mutants_tested']} killed, {len(jit['shortcut_findings'])} shortcut(s)"
+        if not jit["passed"]:
+            cat = "tampering" if jit["shortcut_findings"] else "mutation_survived"
+            sp.fail(cat, error_type="JiTTestFailed", message=summary)
+        chk = CheckResult(
+            "jittest", "agent-os jittest", "PASS" if jit["passed"] else "FAIL",
+            0 if jit["passed"] else 1, int(jit.get("duration_ms", 0)), summary,
+        )
+        return chk, jit
+
+
+def _diff_hazard_category(hazards: list[str]) -> str:
+    joined = " ".join(hazards).lower()
+    if any(tok in joined for tok in ("skip", "tautological", "no assertions")):
+        return "tampering"
+    return "infra"
+
+
+def _verify_failure_category(checks: list[CheckResult], diff_audit: dict[str, Any]) -> str:
+    failed_names = {c.name for c in checks if c.status == "FAIL"}
+    if "unittest" in failed_names:
+        return "test_fail"
+    if diff_audit.get("hazards"):
+        return _diff_hazard_category(diff_audit["hazards"])
+    if "jittest" in failed_names:
+        return "mutation_survived"
+    return "infra"
 
 
 def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
     """Execute the full verification harness and return a structured report dictionary."""
     repo_root = Path(root).resolve()
     diff_base = options.get("diff_base")
-    test_check, test_stats = _run_tests_stage(repo_root, options.get("junit_path"))
-    checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
-    diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
-    rg_check, rg_info = run_repo_guard(repo_root, disabled=bool(options.get("no_repo_guard", False)), diff_range=options.get("repo_guard_diff"))
-    if rg_check is not None:
-        checks.append(rg_check)
-    jit_rep: dict[str, Any] | None = None
-    if options.get("run_jittest"):
-        jit_chk, jit_rep = _run_jittest_check(repo_root, diff_base)
-        checks.append(jit_chk)
-    failed = any(c.status == "FAIL" for c in checks) or bool(diff_audit["hazards"]) or (bool(options.get("strict_batch")) and diff_audit["hard_limit_exceeded"])
-    report: dict[str, Any] = {
-        "root": repo_root.as_posix(), "overall_status": "FAIL" if failed else "PASS",
-        "checks": [asdict(c) for c in checks], "tests": test_stats, "diff_audit": diff_audit,
-        "repo_guard": rg_info, "unverified_surface": _build_unverified_surfaces(rg_info, diff_audit, test_stats),
-    }
-    if jit_rep is not None:
-        report["jittest"] = jit_rep
-    return report
+    with telemetry.span("verify") as run_sp:
+        test_check, test_stats = _traced_tests_stage(repo_root, options.get("junit_path"))
+        checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
+        with telemetry.span("gate.diff_audit") as diff_sp:
+            diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
+            if diff_audit["hazards"]:
+                diff_sp.fail(_diff_hazard_category(diff_audit["hazards"]), error_type="DiffHazard", message=diff_audit["hazards"][0])
+        rg_check, rg_info = run_repo_guard(repo_root, disabled=bool(options.get("no_repo_guard", False)), diff_range=options.get("repo_guard_diff"))
+        if rg_check is not None:
+            checks.append(rg_check)
+        jit_rep: dict[str, Any] | None = None
+        if options.get("run_jittest"):
+            jit_chk, jit_rep = _run_jittest_check(repo_root, diff_base)
+            checks.append(jit_chk)
+        failed = any(c.status == "FAIL" for c in checks) or bool(diff_audit["hazards"]) or (bool(options.get("strict_batch")) and diff_audit["hard_limit_exceeded"])
+        if failed:
+            run_sp.fail(_verify_failure_category(checks, diff_audit), error_type="VerificationFailed", message="verification gate failed")
+        report: dict[str, Any] = {
+            "root": repo_root.as_posix(), "overall_status": "FAIL" if failed else "PASS",
+            "checks": [asdict(c) for c in checks], "tests": test_stats, "diff_audit": diff_audit,
+            "repo_guard": rg_info, "unverified_surface": _build_unverified_surfaces(rg_info, diff_audit, test_stats),
+        }
+        if jit_rep is not None:
+            report["jittest"] = jit_rep
+        return report
 
 
 def render_receipt_markdown(report: dict[str, Any]) -> str:

@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_os import telemetry
+
 SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SCORE_KEYS: tuple[str, ...] = ("quality", "security", "drift", "structure", "sbom", "architecture", "flow")
 SUMMARY_SCORE_LABELS: tuple[tuple[str, str], ...] = (
@@ -82,7 +84,7 @@ def _parse_json_output(stdout: str) -> dict[str, Any] | None:
 
 def _run_rg_command(cmd: list[str], cwd: Path, timeout_s: int) -> tuple[int, str, str, int]:
     """Run one list-form `repo-guard` subprocess safely with bytecode disabled."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env = telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -331,7 +333,22 @@ def _attach_fallback_value_stream(
     return vs_ms
 
 
-def run_repo_guard_check(
+def _rg_failure_category(result: dict[str, Any]) -> str:
+    """Classify a failed `repo-guard` result into a normalized telemetry failure category."""
+    detail = str(result.get("summary") or result.get("error") or "").lower()
+    if "timed out" in detail or "timeout" in detail:
+        return "timeout"
+    categories = " ".join(str(f.get("category") or "").lower() for f in (result.get("top_findings") or ()))
+    if "contract" in categories:
+        return "contract_break"
+    if "boundary" in categories:
+        return "boundary"
+    if "test_integrity" in categories or "tamper" in categories:
+        return "tampering"
+    return "infra"
+
+
+def _execute_repo_guard_check(
     root: Path | str,
     *,
     disabled: bool = False,
@@ -339,7 +356,6 @@ def run_repo_guard_check(
     include_value_stream: bool = True,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
-    """Run `repo-guard check` (with value-stream fallback on `--diff`) and return compact summary."""
     if disabled:
         return {"status": "skipped", "reason": "disabled via --no-repo-guard"}
     binary = shutil.which("repo-guard")
@@ -379,6 +395,26 @@ def run_repo_guard_check(
         "diff_range": diff_range,
         "summary": format_repo_guard_summary(normalized),
     }
+
+
+def run_repo_guard_check(
+    root: Path | str,
+    *,
+    disabled: bool = False,
+    diff_range: str | None = None,
+    include_value_stream: bool = True,
+    timeout_s: int = 120,
+) -> dict[str, Any]:
+    """Run `repo-guard check` (with value-stream fallback on `--diff`) and emit a telemetry span."""
+    with telemetry.span("gate.repo_guard") as sp:
+        result = _execute_repo_guard_check(
+            root, disabled=disabled, diff_range=diff_range, include_value_stream=include_value_stream, timeout_s=timeout_s
+        )
+        if result.get("status") == "skipped":
+            sp.set("agent_os.skipped_reason", result.get("reason"))
+        elif result.get("status") == "FAIL":
+            sp.fail(_rg_failure_category(result), error_type="RepoGuardFailed", message=str(result.get("summary") or ""))
+        return result
 
 
 def _value_stream_table_lines(vs: dict[str, Any]) -> list[str]:
