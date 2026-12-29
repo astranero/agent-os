@@ -559,6 +559,8 @@ def build_telemetry_parser() -> argparse.ArgumentParser:
     p_where.add_argument("--dir", dest="directory", type=Path, default=None)
     p_where.add_argument("--json", action="store_true", dest="as_json")
     p_where.set_defaults(func=_cmd_where)
+    from agent_os import telemetry_analytics
+    telemetry_analytics.add_context_subparser(sub)
     return parser
 
 
