@@ -15,6 +15,11 @@ from typing import Any
 from agent_os import telemetry
 
 _FINDING_LIMIT = 10
+_SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_BOUNDARY_TOKENS: tuple[str, ...] = (
+    "boundary", "cross-service-import", "shared-database-ownership", "undeclared-base-url-env", "outside-root",
+)
+_BREAK_TOKENS: tuple[str, ...] = ("breaking-change", "api-removed", "consumer-optional-field-removed")
 
 
 def _run_cmd(cmd: list[str], cwd: Path, timeout_s: int) -> tuple[int, str, str, int, bool]:
@@ -40,13 +45,17 @@ def _parse_json(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _valid_ref(ref: str | None) -> str | None:
+def validate_diff_base(ref: str | None) -> str | None:
+    """Validate an optional git base ref against flag injection and whitespace."""
     if ref is None:
         return None
     cleaned = str(ref).strip()
     if not cleaned or cleaned.startswith("-") or any(ch.isspace() for ch in cleaned):
         raise ValueError(f"invalid git base ref: {ref!r}")
     return cleaned
+
+
+_valid_ref = validate_diff_base
 
 
 def _probe_feature(binary: str, feature: str, cwd: Path, timeout_s: int) -> bool:
@@ -65,13 +74,39 @@ def detect_repo_guard_features(binary: str | None = None, *, cwd: Path | None = 
     return {f: bool(exe) and _probe_feature(exe, f, work, timeout_s) for f in ("contracts_catalog", "test_tampering")}
 
 
-def _compact_findings(raw: Any) -> list[dict[str, Any]]:
-    return [
-        {"severity": str(f.get("severity", "medium")).lower(), "category": str(f.get("category", "general")),
-         "rule_id": str(f.get("rule_id", "")), "file": str(f.get("file", "")),
-         "line": int(f.get("line", 0)) if not isinstance(f.get("line"), bool) else 0, "message": str(f.get("message", "")).strip()}
-        for f in (raw if isinstance(raw, list) else ())[:_FINDING_LIMIT] if isinstance(f, dict)
-    ]
+def _normalize_one_finding(f: dict[str, Any]) -> dict[str, Any]:
+    raw_line = f.get("line", 0)
+    return {
+        "severity": str(f.get("severity", "medium")).lower(),
+        "category": str(f.get("category", "general")),
+        "rule_id": str(f.get("rule_id", "")),
+        "file": str(f.get("file", "")),
+        "line": int(raw_line) if isinstance(raw_line, int) and not isinstance(raw_line, bool) else 0,
+        "message": str(f.get("message", "")).strip(),
+    }
+
+
+def _compact_findings(raw: Any) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+    items = [_normalize_one_finding(f) for f in (raw if isinstance(raw, list) else ()) if isinstance(f, dict)]
+    items.sort(key=lambda x: (_SEVERITY_RANK.get(x["severity"], 9), x["file"], x["line"], x["rule_id"], x["message"]))
+    return len(items), items[:_FINDING_LIMIT], items
+
+
+def _has_token(items: list[dict[str, Any]], tokens: tuple[str, ...]) -> bool:
+    for f in items:
+        hay = f"{f.get('category', '')} {f.get('rule_id', '')}".lower()
+        if any(tok in hay for tok in tokens):
+            return True
+    return False
+
+
+def _classify_contract_failure(all_findings: list[dict[str, Any]], timed_out: bool) -> str:
+    if timed_out:
+        return "timeout"
+    blocking = [f for f in all_findings if f.get("severity") in ("critical", "high")] or all_findings
+    if _has_token(blocking, _BOUNDARY_TOKENS) and not _has_token(blocking, _BREAK_TOKENS):
+        return "boundary"
+    return "contract_break"
 
 
 def _unverified_gate(sp: telemetry.Span, surf: str, command: str) -> dict[str, Any]:
@@ -82,21 +117,28 @@ def _unverified_gate(sp: telemetry.Span, surf: str, command: str) -> dict[str, A
 def _json_error(sp: telemetry.Span, err_type: str, display: str, run_out: tuple[int, str, str, int, bool]) -> dict[str, Any]:
     rc, _, err, ms, timed_out = run_out
     detail = err.splitlines()[-1] if err else f"{display.split()[1]} exited {rc} without valid JSON"
-    sp.fail("timeout" if timed_out else "infra", error_type=err_type, message=detail)
-    return {"status": "FAIL", "passed": False, "returncode": rc or 1, "duration_ms": ms, "command": display, "summary": detail, "findings": [], "error": detail}
+    cat = "timeout" if timed_out else "infra"
+    sp.fail(cat, error_type=err_type, message=detail)
+    return {"status": "FAIL", "passed": False, "returncode": rc or 1, "duration_ms": ms, "command": display, "summary": detail, "findings": [], "error": detail, "failure_category": cat}
 
 
 def _eval_contract_payload(sp: telemetry.Span, parsed: dict[str, Any], display: str, base: str, run_out: tuple[int, str, str, int, bool]) -> dict[str, Any]:
     rc, _, _, ms, timed_out = run_out
     cat = parsed.get("catalog") if isinstance(parsed.get("catalog"), dict) else {}
     s = cat.get("summary") if isinstance(cat.get("summary"), dict) else {}
-    findings = _compact_findings(cat.get("findings") or parsed.get("findings"))
+    total, findings, all_findings = _compact_findings(cat.get("findings") or parsed.get("findings"))
     passed = rc == 0 and bool(parsed.get("passed", cat.get("passed", True)))
-    summary = f"{'PASS' if passed else 'FAIL'} ({s.get('apis_checked', 0)}/{s.get('apis', 0)} APIs checked, {s.get('breaking_apis', 0)} breaking, {len(findings)} finding(s))"
+    summary = f"{'PASS' if passed else 'FAIL'} ({s.get('apis_checked', 0)}/{s.get('apis', 0)} APIs checked, {s.get('breaking_apis', 0)} breaking, {total} finding(s))"
+    out: dict[str, Any] = {
+        "status": "PASS" if passed else "FAIL", "passed": passed, "returncode": rc, "duration_ms": ms,
+        "command": display, "base": base, "degraded": bool(cat.get("degraded")), "summary": summary,
+        "counts": s, "total_findings": total, "findings": findings,
+    }
     if not passed:
-        tags = " ".join(f"{f.get('category', '')} {f.get('rule_id', '')}".lower() for f in findings)
-        sp.fail("timeout" if timed_out else ("boundary" if "boundary" in tags else "contract_break"), error_type="ContractDriftFailed", message=summary)
-    return {"status": "PASS" if passed else "FAIL", "passed": passed, "returncode": rc, "duration_ms": ms, "command": display, "base": base, "degraded": bool(cat.get("degraded")), "summary": summary, "counts": s, "findings": findings}
+        fail_cat = _classify_contract_failure(all_findings, timed_out)
+        out["failure_category"] = fail_cat
+        sp.fail(fail_cat, error_type="ContractDriftFailed", message=summary)
+    return out
 
 
 def run_contract_drift_check(root: Path | str, *, diff_base: str | None = None, timeout_s: int = 120, binary: str | None = None, **span_attrs: Any) -> dict[str, Any]:
@@ -104,7 +146,7 @@ def run_contract_drift_check(root: Path | str, *, diff_base: str | None = None, 
     repo = Path(root).expanduser().resolve()
     if not (repo / "catalog-info.yaml").is_file():
         return {"status": "skipped", "passed": True, "reason": "no catalog-info.yaml at repository root", "findings": []}
-    base = _valid_ref(diff_base)
+    base = validate_diff_base(diff_base)
     display = "repo-guard contracts . --catalog" + (f" --base {base}" if base else "") + " --json"
     with telemetry.span("gate.contract_drift", **span_attrs) as sp:
         exe = binary or shutil.which("repo-guard")
@@ -119,7 +161,7 @@ def run_contract_drift_check(root: Path | str, *, diff_base: str | None = None, 
 
 def run_test_tampering_check(root: Path | str, *, diff_base: str = "HEAD", timeout_s: int = 120, binary: str | None = None, **span_attrs: Any) -> dict[str, Any]:
     """Run `repo-guard test-tampering --base <ref> --json` and emit `gate.test_tampering`."""
-    repo, base = Path(root).expanduser().resolve(), _valid_ref(diff_base) or "HEAD"
+    repo, base = Path(root).expanduser().resolve(), validate_diff_base(diff_base) or "HEAD"
     display = f"repo-guard test-tampering . --base {base} --json"
     with telemetry.span("gate.test_tampering", **span_attrs) as sp:
         exe = binary or shutil.which("repo-guard")
@@ -131,11 +173,27 @@ def run_test_tampering_check(root: Path | str, *, diff_base: str = "HEAD", timeo
         if (parsed := _parse_json(run_out[1])) is None:
             return _json_error(sp, "TestTamperingError", display, run_out)
         s = parsed.get("summary") if isinstance(parsed.get("summary"), dict) else {}
-        findings, passed = _compact_findings(parsed.get("findings")), run_out[0] == 0 and bool(parsed.get("passed", True))
+        total, findings, _ = _compact_findings(parsed.get("findings"))
+        passed = run_out[0] == 0 and bool(parsed.get("passed", True))
         summary = f"{'PASS' if passed else 'FAIL'} ({s.get('deleted_tests', 0)} deleted, {s.get('newly_skipped', 0)} newly skipped, {s.get('assertions_removed', 0)} assertion drop(s))"
+        out: dict[str, Any] = {
+            "status": "PASS" if passed else "FAIL", "passed": passed, "returncode": run_out[0], "duration_ms": run_out[3],
+            "command": display, "base": base, "summary": summary, "counts": s, "total_findings": total, "findings": findings,
+        }
         if not passed:
-            sp.fail("timeout" if run_out[4] else "tampering", error_type="TestTamperingDetected", message=summary)
-        return {"status": "PASS" if passed else "FAIL", "passed": passed, "returncode": run_out[0], "duration_ms": run_out[3], "command": display, "base": base, "summary": summary, "counts": s, "findings": findings}
+            fail_cat = "timeout" if run_out[4] else "tampering"
+            out["failure_category"] = fail_cat
+            sp.fail(fail_cat, error_type="TestTamperingDetected", message=summary)
+        return out
+
+
+def extra_gate_failure_category(result: dict[str, Any]) -> str | None:
+    """Return failure category for a failed extra gate (`test_tampering` or `contract_drift`), if any."""
+    for key, default_cat in (("test_tampering", "tampering"), ("contract_drift", "contract_break")):
+        gate = result.get(key)
+        if isinstance(gate, dict) and gate.get("status") == "FAIL":
+            return str(gate.get("failure_category") or default_cat)
+    return None
 
 
 def attach_extra_gates(
@@ -143,21 +201,25 @@ def attach_extra_gates(
     summary_fn: Callable[[dict[str, Any]], str],
 ) -> None:
     """Attach feature-detected contract-drift and test-tampering gates to a check result."""
-    unverified, was_pass = [], bool(result.get("passed"))
+    unverified: list[str] = []
+    failed_gates: list[str] = []
     pairs = [
         *([] if not (repo_root / "catalog-info.yaml").is_file() else [("contract_drift", run_contract_drift_check(repo_root, diff_base=diff_base, timeout_s=timeout_s, binary=binary))]),
         *([] if not diff_base else [("test_tampering", run_test_tampering_check(repo_root, diff_base=diff_base, timeout_s=timeout_s, binary=binary))]),
     ]
     for key, gate in pairs:
         result[key] = gate
+        result["duration_ms"] = int(result.get("duration_ms", 0)) + int(gate.get("duration_ms", 0))
         if gate.get("unverified_surface"):
             unverified.append(str(gate["unverified_surface"]))
         elif gate.get("status") == "FAIL":
+            failed_gates.append(key)
             result["passed"], result["status"], result["returncode"] = False, "FAIL", result.get("returncode") or 1
     if unverified:
         result["unverified_surface"] = unverified
-    if was_pass and not result.get("passed"):
-        result["summary"] = summary_fn(result)
+    if failed_gates:
+        tags = " · ".join(f"{g}=FAIL" for g in failed_gates)
+        result["summary"] = f"{summary_fn(result)} · {tags}"
 
 
 def render_extra_gates_markdown(rg_info: dict[str, Any]) -> list[str]:

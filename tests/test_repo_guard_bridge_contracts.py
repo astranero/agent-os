@@ -93,6 +93,31 @@ class RepoGuardContractsBridgeTests(unittest.TestCase):
         if shutil.which("repo-guard"):
             self.assertEqual(set(repo_guard_bridge.detect_repo_guard_features(cwd=repo)), {"contracts_catalog", "test_tampering"})
 
+    def test_severity_sort_total_count_real_r4_boundary_and_parent_summary(self) -> None:
+        repo = self._repo(with_catalog=True)
+        many = [{"severity": "info", "category": "contracts", "rule_id": "repo-guard/contracts/info", "file": f"f{i}.yaml", "line": i, "message": f"info {i}"} for i in range(11)]
+        many.append({"severity": "high", "category": "contracts", "rule_id": "repo-guard/contracts/breaking-change", "file": "api.yaml", "line": 42, "message": "CRITICAL BREAK"})
+        many_payload = json.dumps({"passed": False, "catalog": {"has_catalog": True, "degraded": False, "passed": False, "summary": {"apis": 1, "apis_checked": 1, "breaking_apis": 1}, "findings": many}})
+        with mock.patch("shutil.which", return_value="/usr/local/bin/repo-guard"), mock.patch("subprocess.run", side_effect=lambda c, **_kw: subprocess.CompletedProcess(c, 0, NEW_CONTRACTS_HELP, "") if "--help" in c else subprocess.CompletedProcess(c, 1, many_payload, "")):
+            cd = repo_guard_bridge.run_contract_drift_check(repo, diff_base="main")
+        self.assertEqual(cd["findings"][0]["message"], "CRITICAL BREAK")
+        self.assertIn("12 finding(s)", cd["summary"])
+        r4_boundary = json.dumps({"passed": False, "catalog": {"has_catalog": True, "degraded": False, "passed": False, "summary": {"apis": 1, "apis_checked": 1, "breaking_apis": 0, "boundary_findings": 1}, "findings": [{"severity": "high", "category": "contracts", "rule_id": "repo-guard/contracts/cross-service-import", "file": "services/billing/app.py", "line": 3, "message": "Cross-service import"}]}})
+        def fake_r4(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if "--help" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, NEW_CONTRACTS_HELP, "")
+            if cmd[1] == "contracts":
+                return subprocess.CompletedProcess(cmd, 1, r4_boundary, "")
+            return subprocess.CompletedProcess(cmd, 0, CHECK_PASS, "")
+        with mock.patch("shutil.which", return_value="/usr/local/bin/repo-guard"), mock.patch("subprocess.run", side_effect=fake_r4):
+            res = repo_guard_bridge.run_repo_guard_check(repo, include_value_stream=False)
+        self.assertIn("contract_drift=FAIL", res["summary"])
+        by_stage = {s["attributes"]["agent_os.stage"]: s for s in telemetry.read_spans()[-2:]}
+        self.assertEqual((by_stage["gate.contract_drift"]["attributes"]["agent_os.failure_category"], by_stage["gate.repo_guard"]["attributes"]["agent_os.failure_category"]), ("boundary", "boundary"))
+        with mock.patch("shutil.which", return_value="/usr/local/bin/repo-guard"), mock.patch("subprocess.run", side_effect=AssertionError("must validate diff_base before running")):
+            with self.assertRaises(ValueError):
+                repo_guard_bridge.run_repo_guard_check(repo, diff_base="--evil")
+
 
 if __name__ == "__main__":
     unittest.main()

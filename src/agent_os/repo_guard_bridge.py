@@ -342,9 +342,8 @@ def _rg_failure_category(result: dict[str, Any]) -> str:
     detail = str(result.get("summary") or result.get("error") or "").lower()
     if "timed out" in detail or "timeout" in detail:
         return "timeout"
-    for key, cat in (("test_tampering", "tampering"), ("contract_drift", "contract_break")):
-        if _as_dict(result.get(key)).get("status") == "FAIL":
-            return cat
+    if extra_cat := repo_guard_gates.extra_gate_failure_category(result):
+        return extra_cat
     categories = " ".join(str(f.get("category") or "").lower() for f in (result.get("top_findings") or ()))
     for token, cat in (("contract", "contract_break"), ("boundary", "boundary"), ("test_integrity", "tampering"), ("tamper", "tampering")):
         if token in categories:
@@ -363,6 +362,7 @@ def _execute_repo_guard_check(
 ) -> dict[str, Any]:
     if disabled:
         return {"status": "skipped", "reason": "disabled via --no-repo-guard"}
+    diff_base = repo_guard_gates.validate_diff_base(diff_base)
     binary = shutil.which("repo-guard")
     if not binary:
         return {"status": "skipped", "reason": "repo-guard not installed on PATH"}
