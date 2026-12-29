@@ -7,7 +7,6 @@ stay fast and self-contained.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -286,6 +285,7 @@ def session_state_path(payload: dict[str, Any], repo_root: Path) -> Path:
         or payload.get("session_id")
         or repo_root.as_posix()
     )
+    import hashlib
     digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
     return Path(tempfile.gettempdir()) / "agent-os-hooks" / f"session-{digest}.json"
 

@@ -24,15 +24,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import hook_hazards, hook_policy, shell_safety, telemetry
-from agent_os.hook_hazards import (
-    JS_BLANKET_IGNORE_RE,
-    JS_TEST_SKIP_RE,
-    JS_TOKEN_RE,
-    PY_BLANKET_IGNORE_RE,
-    TROJAN_UNICODE_RE,
-    scan_file_hazards,
-)
+from agent_os import hook_policy, telemetry
 from agent_os.hook_policy import (
     ALWAYS_PROTECTED_FILES,
     ALWAYS_PROTECTED_PREFIXES,
@@ -46,6 +38,24 @@ from agent_os.hook_policy import (
     evaluate_role_write,
 )
 from agent_os.paths import resolve_project_root
+
+_LAZY_HAZARD_EXPORTS = frozenset({
+    "JS_BLANKET_IGNORE_RE", "JS_TEST_SKIP_RE", "JS_TOKEN_RE",
+    "PY_BLANKET_IGNORE_RE", "TROJAN_UNICODE_RE", "scan_file_hazards",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_HAZARD_EXPORTS:
+        from agent_os import hook_hazards
+        return getattr(hook_hazards, name)
+    if name == "hook_hazards":
+        from agent_os import hook_hazards
+        return hook_hazards
+    if name == "shell_safety":
+        from agent_os import shell_safety
+        return shell_safety
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SUPPORTED_FORMATS = ("antigravity", "claude", "cursor", "gemini")
 
@@ -229,6 +239,7 @@ def evaluate_pre_tool(payload: dict[str, Any], repo_root: Path) -> str | None:
     """Evaluate PreToolUse payload and return a denial reason, or None to allow."""
     tool_name, args = extract_tool_info(payload)
     if tool_name in SHELL_TOOLS:
+        from agent_os import shell_safety
         reason = shell_safety.evaluate_command(_first_string_arg(args, COMMAND_ARG_KEYS))
         if reason:
             return reason
@@ -272,6 +283,7 @@ def _record_written_file(
         state["needs_verify"] = True
         state["stop_prompted"] = False
 
+    from agent_os import hook_hazards
     hazards = hook_hazards.scan_file_hazards(resolved, skip_secret_and_unicode=dedupe_repo_guard)
     new_alerts = [f"{resolved.name}: {hazard}" for hazard in hazards]
     for alert in new_alerts:
@@ -295,10 +307,12 @@ def handle_post_tool(
             dedupe = detect_repo_guard_engine_hook(repo_root, home=home)
             for target in _extract_target_paths(tool_name, args):
                 new_alerts.extend(_record_written_file(state, target, repo_root, dedupe_repo_guard=dedupe))
-        elif tool_name in SHELL_TOOLS and shell_safety.is_verification_command(_first_string_arg(args, COMMAND_ARG_KEYS)):
-            state["dirty_files"] = []
-            state["needs_verify"] = False
-            state["stop_prompted"] = False
+        elif tool_name in SHELL_TOOLS:
+            from agent_os import shell_safety
+            if shell_safety.is_verification_command(_first_string_arg(args, COMMAND_ARG_KEYS)):
+                state["dirty_files"] = []
+                state["needs_verify"] = False
+                state["stop_prompted"] = False
 
     hook_policy.save_state(state_path, state)
     return new_alerts

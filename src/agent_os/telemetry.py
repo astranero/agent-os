@@ -40,19 +40,16 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import http.client
 import json
 import math
 import os
 import re
-import ssl
 import sys
 import threading
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 try:
     import fcntl as _fcntl
@@ -248,10 +245,35 @@ def export_request(otlp_spans: list[dict[str, Any]]) -> dict[str, Any]:
     return {"resourceSpans": [{"resource": resource, "scopeSpans": [{"scope": scope, "spans": otlp_spans}]}]}
 
 
+def __getattr__(name: str) -> Any:
+    """Lazily expose `http` / `ssl` for callers or test mocks without paying startup cost."""
+    if name == "http":
+        import http.client as _http_client
+        mod = sys.modules["http"]
+        globals()["http"] = mod
+        _ = _http_client
+        return mod
+    if name == "ssl":
+        import ssl as _ssl
+        globals()["ssl"] = _ssl
+        return _ssl
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _post_otlp_payload(parsed: Any, body: bytes, timeout_s: float) -> bool:
+    http_mod = globals().get("http")
+    if http_mod is None:
+        import http.client
+        http_mod = sys.modules["http"]
+        globals()["http"] = http_mod
+    ssl_mod = globals().get("ssl")
+    if ssl_mod is None:
+        import ssl as ssl_mod
+        globals()["ssl"] = ssl_mod
+
     target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    conn: http.client.HTTPConnection | None = None
+    conn_cls = http_mod.client.HTTPSConnection if parsed.scheme == "https" else http_mod.client.HTTPConnection
+    conn: Any = None
     try:
         conn = conn_cls(parsed.hostname, port=parsed.port, timeout=timeout_s)
         conn.request("POST", target, body=body, headers={"Content-Type": "application/json"})
@@ -261,7 +283,7 @@ def _post_otlp_payload(parsed: Any, body: bytes, timeout_s: float) -> bool:
             return True
         warn_once(f"OTLP endpoint returned HTTP {resp.status}")
         return False
-    except (OSError, ValueError, ssl.SSLError, http.client.HTTPException) as error:
+    except (OSError, ValueError, ssl_mod.SSLError, http_mod.client.HTTPException) as error:
         warn_once(f"OTLP export failed: {error}")
         return False
     finally:
@@ -276,6 +298,8 @@ def export_otlp_http(
     url = (endpoint if endpoint is not None else otlp_endpoint()).strip()
     if not url or not otlp_spans:
         return False
+    from urllib.parse import urlsplit
+
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         warn_once(f"invalid OTLP endpoint scheme/host ({parsed.scheme or 'missing'})")
@@ -415,14 +439,17 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 def _decode_attributes(raw_attrs: Any) -> dict[str, Any]:
-    attrs = {
-        str(item["key"]): _decode_value(item.get("value"))
-        for item in (raw_attrs if isinstance(raw_attrs, list) else ())
-        if isinstance(item, dict) and "key" in item
-    }
+    if not isinstance(raw_attrs, list):
+        return {}
+    attrs: dict[str, Any] = {}
+    for item in raw_attrs:
+        if not isinstance(item, dict) or "key" not in item:
+            continue
+        val = item.get("value")
+        attrs[str(item["key"])] = None if not val else _decode_value(val)
     for alias, canonical in _ALIAS_TO_CANONICAL.items():
-        if attrs.get(canonical) is None and attrs.get(alias) is not None:
-            attrs[canonical] = attrs[alias]
+        if attrs.get(canonical) is None and (aval := attrs.get(alias)) is not None:
+            attrs[canonical] = aval
     return attrs
 
 
@@ -475,24 +502,83 @@ def _iter_otlp_spans(line: str) -> Iterator[dict[str, Any]]:
             yield from _iter_scope_spans(resource_spans)
 
 
-def read_raw_otlp_spans(directory: Path | None = None) -> list[dict[str, Any]]:
+def _parse_flat_line(line: str) -> list[dict[str, Any]]:
+    return [_flatten(item) for item in _iter_otlp_spans(line)]
+
+
+def _append_raw_otlp_file(path: Path, needle: str | None, out: list[dict[str, Any]]) -> None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if needle is not None and needle not in line:
+                    continue
+                out.extend(item for item in _iter_otlp_spans(line) if needle is None or item.get("traceId") == needle)
+    except OSError as error:
+        _warn_once(str(error))
+
+
+def _append_flat_span_file(path: Path, since_ns: int | None, out: list[dict[str, Any]]) -> None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                for item in _iter_otlp_spans(line):
+                    flat = _flatten(item)
+                    if since_ns is None or flat["start_ns"] >= since_ns:
+                        out.append(flat)
+    except OSError as error:
+        _warn_once(str(error))
+
+
+def read_raw_otlp_spans(directory: Path | None = None, *, trace_id: str | None = None) -> list[dict[str, Any]]:
     """Read raw stored OTLP span dicts across all JSONL files (skipping corrupt/unreadable lines)."""
     store = directory or telemetry_dir()
     raw_spans: list[dict[str, Any]] = []
+    needle = trace_id.strip() if trace_id else None
     for path in sorted(store.glob("spans-*.jsonl")) if store.is_dir() else []:
-        try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    raw_spans.extend(_iter_otlp_spans(line))
-        except OSError as error:
-            _warn_once(str(error))
+        _append_raw_otlp_file(path, needle, raw_spans)
     return raw_spans
 
 
-def read_spans(directory: Path | None = None) -> list[dict[str, Any]]:
-    """Read every stored span as flat dicts sorted by start time (malformed lines skipped)."""
-    spans = [_flatten(item) for item in read_raw_otlp_spans(directory)]
+def read_spans(directory: Path | None = None, *, since_ns: int | None = None) -> list[dict[str, Any]]:
+    """Read stored spans as flat dicts sorted by start time (incremental SQLite index + streaming fallback)."""
+    store = directory or telemetry_dir()
+    if not store.is_dir():
+        return []
+    from agent_os import _telemetry_index
+
+    indexed = _telemetry_index.read_spans_indexed(store, _parse_flat_line, since_ns=since_ns)
+    if indexed is not None:
+        return indexed
+    spans: list[dict[str, Any]] = []
+    for path in _telemetry_index.eligible_span_files(store, since_ns):
+        _append_flat_span_file(path, since_ns, spans)
     return sorted(spans, key=lambda item: item["start_ns"])
+
+
+def find_trace_spans_fast(directory: Path | None, query: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """Resolve one trace directly via incremental index, falling back to `read_spans`."""
+    store = directory or telemetry_dir()
+    if not store.is_dir():
+        return None, []
+    from agent_os import _telemetry_index
+
+    indexed = _telemetry_index.query_trace_spans_indexed(store, query, _parse_flat_line)
+    if indexed is not None:
+        return indexed
+    return _telemetry_index.resolve_trace_spans_from_list(read_spans(store), query)
+
+
+def existing_span_keys(directory: Path | None, trace_id: str) -> set[tuple[str, str]]:
+    """Return existing `(trace_id, span_id)` pairs for one `trace_id` without decoding all history."""
+    store = directory or telemetry_dir()
+    if not store.is_dir():
+        return set()
+    from agent_os import _telemetry_index
+
+    indexed = _telemetry_index.existing_span_keys_indexed(store, trace_id, _parse_flat_line)
+    if indexed is not None:
+        return indexed
+    return {(str(s.get("traceId") or ""), str(s.get("spanId") or "")) for s in read_raw_otlp_spans(store, trace_id=trace_id)}
 
 
 def validate_span(flat: Mapping[str, Any]) -> list[str]:

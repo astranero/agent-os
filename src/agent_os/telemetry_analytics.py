@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import telemetry, telemetry_cli
+from agent_os import _yaml_fast, telemetry, telemetry_cli
 
 DEFAULT_MIN_WARN, DEFAULT_MIN_RECALIBRATE = 30, 80
 _BUCKET_ORDER = ("0-25k", "25k-50k", "50k-75k", ">75k", "unknown")
@@ -69,7 +69,7 @@ def _bucket_cx(loc: float | None, fc: float | None) -> str:
 def _load_sample_floors(policy_root: Path | str | None) -> tuple[int, int]:
     pol = Path(policy_root).expanduser().resolve() / ".ai" / "policies" / "context-budget.yaml" if policy_root else None
     try:
-        data = yaml.safe_load(pol.read_text(encoding="utf-8")) if pol and pol.is_file() else None
+        data = _yaml_fast.load_single(pol.read_text(encoding="utf-8")) if pol and pol.is_file() else None
     except (OSError, yaml.YAMLError):
         data = None
     cal = data.get("calibration") if isinstance(data, dict) and isinstance(data.get("calibration"), dict) else {}
@@ -269,17 +269,28 @@ def _join_attempts(spans: Sequence[dict[str, Any]], ledgers: Sequence[dict[str, 
     return [*span_rows, *ledger_rows]
 
 
+def _group_rows_duckdb(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    import duckdb
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE attempts (bucket VARCHAR, complexity VARCHAR, passed BOOLEAN, init_t DOUBLE, peak_t DOUBLE, ratio DOUBLE, nc DOUBLE, cr DOUBLE)")
+        params = [
+            [r["bucket"], r["complexity"], bool(r["passed"]), r["initial_tokens"], r["peak_tokens"], r["growth_ratio"], r["non_cached"], r["cache_read"]]
+            for r in rows
+        ]
+        if hasattr(con, "executemany"):
+            con.executemany("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params)
+        else:
+            for p in params:
+                con.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", p)
+        return list(con.execute("SELECT bucket, complexity, COUNT(*), SUM(CASE WHEN passed THEN 1 ELSE 0 END), MEDIAN(init_t), MEDIAN(peak_t), MEDIAN(ratio), SUM(nc), SUM(cr) FROM attempts GROUP BY bucket, complexity").fetchall())
+    finally:
+        con.close()
+
+
 def _group_rows(rows: list[dict[str, Any]], use_db: bool) -> list[tuple[Any, ...]]:
     if use_db:
-        import duckdb
-        con = duckdb.connect(":memory:")
-        try:
-            con.execute("CREATE TABLE attempts (bucket VARCHAR, complexity VARCHAR, passed BOOLEAN, init_t DOUBLE, peak_t DOUBLE, ratio DOUBLE, nc DOUBLE, cr DOUBLE)")
-            for r in rows:
-                con.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [r["bucket"], r["complexity"], bool(r["passed"]), r["initial_tokens"], r["peak_tokens"], r["growth_ratio"], r["non_cached"], r["cache_read"]])
-            return list(con.execute("SELECT bucket, complexity, COUNT(*), SUM(CASE WHEN passed THEN 1 ELSE 0 END), MEDIAN(init_t), MEDIAN(peak_t), MEDIAN(ratio), SUM(nc), SUM(cr) FROM attempts GROUP BY bucket, complexity").fetchall())
-        finally:
-            con.close()
+        return _group_rows_duckdb(rows)
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         grouped[(r["bucket"], r["complexity"])].append(r)
@@ -338,7 +349,9 @@ def _window_bounds(since: str, now_ns: Any) -> int | None:
 
 
 def _filtered_spans(spans: Sequence[dict[str, Any]] | None, cutoff_ns: int | None, telemetry_dir: Path | str | None) -> list[dict[str, Any]]:
-    raw = list(telemetry.read_spans(Path(telemetry_dir) if telemetry_dir else None) if spans is None else spans)
+    if spans is None:
+        return telemetry.read_spans(Path(telemetry_dir) if telemetry_dir else None, since_ns=cutoff_ns)
+    raw = list(spans)
     return raw if cutoff_ns is None else [s for s in raw if s.get("start_ns", 0) >= cutoff_ns]
 
 

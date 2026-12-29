@@ -90,6 +90,8 @@ def parse_planner_steps(transcript_path: Path) -> list[dict[str, Any]]:
     try:
         with open(transcript_path, encoding="utf-8", errors="replace") as handle:
             for raw in handle:
+                if "PLANNER_RESPONSE" not in raw:
+                    continue
                 text = raw.strip()
                 if not text:
                     continue
@@ -221,7 +223,7 @@ def ingest_transcript(
     transcript_path = Path(path).expanduser()
     parent = _resolve_parent_context(transcript_path, trace_id, parent_span_id)
     steps = parse_planner_steps(transcript_path)
-    existing_keys = {(s["trace_id"], s["span_id"]) for s in telemetry.read_spans(directory)}
+    existing_keys = telemetry.existing_span_keys(directory, parent[0])
     base_attrs = _normalize_run_attrs(run_attrs, transcript_path)
     new_otlp, skipped = _collect_new_spans(steps, parent, base_attrs, existing_keys, _file_fallback_ns(transcript_path))
     wrote = telemetry.write_otlp_spans(new_otlp, endpoint=endpoint, directory=directory) if new_otlp else True

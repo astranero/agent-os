@@ -192,13 +192,19 @@ def render_trace_waterfall(trace_id: str, trace_spans: list[dict[str, Any]]) -> 
 
 
 def _cmd_trace(options: argparse.Namespace) -> int:
-    spans = telemetry.read_spans(options.directory)
-    trace_id, trace_spans = find_trace_spans(spans, options.run)
+    from agent_os import _telemetry_index
+
+    store = options.directory or telemetry.telemetry_dir()
+    indexed = _telemetry_index.query_trace_spans_indexed(store, options.run, telemetry._parse_flat_line)
+    if indexed is not None:
+        trace_id, trace_spans = indexed
+    else:
+        trace_id, trace_spans = find_trace_spans(telemetry.read_spans(options.directory), options.run)
     if not trace_id:
         print(f"ERROR: no trace found matching '{options.run}'", file=sys.stderr)
         return 1
     if options.otlp_endpoint:
-        raw = [s for s in telemetry.read_raw_otlp_spans(options.directory) if s.get("traceId") == trace_id]
+        raw = telemetry.read_raw_otlp_spans(options.directory, trace_id=trace_id)
         if not telemetry.export_otlp_http(raw, options.otlp_endpoint):
             print(f"ERROR: OTLP export failed for endpoint '{options.otlp_endpoint}'", file=sys.stderr)
             return 1
@@ -509,8 +515,12 @@ def render_where_report(report: dict[str, Any]) -> str:
 
 def _cmd_where(options: argparse.Namespace) -> int:
     try:
+        since_sec = parse_since_seconds(options.since)
+        now_ns = time.time_ns()
+        cutoff_ns = None if since_sec is None else now_ns - since_sec * 1_000_000_000
         report = build_where_report(
-            telemetry.read_spans(options.directory), since=options.since, by=options.by, top=options.top
+            telemetry.read_spans(options.directory, since_ns=cutoff_ns),
+            since=options.since, by=options.by, top=options.top, now_ns=now_ns,
         )
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
@@ -520,6 +530,11 @@ def _cmd_where(options: argparse.Namespace) -> int:
     else:
         print(render_where_report(report))
     return 0
+
+
+def _cmd_context_lazy(options: argparse.Namespace) -> int:
+    from agent_os import telemetry_analytics
+    return int(telemetry_analytics.run_context_cli(options))
 
 
 def build_telemetry_parser() -> argparse.ArgumentParser:
@@ -559,8 +574,10 @@ def build_telemetry_parser() -> argparse.ArgumentParser:
     p_where.add_argument("--dir", dest="directory", type=Path, default=None)
     p_where.add_argument("--json", action="store_true", dest="as_json")
     p_where.set_defaults(func=_cmd_where)
-    from agent_os import telemetry_analytics
-    telemetry_analytics.add_context_subparser(sub)
+    p_ctx = sub.add_parser("context", help="Calibrated context-rot analytics (Wilson 95%% CIs, n>=30/80 gates)")
+    for flag, kw in (("--since", {"default": "30d"}), ("--dir", {"dest": "directory", "type": Path, "default": None}), ("--runs-dir", {"dest": "runs_dir", "type": Path, "default": None}), ("--json", {"action": "store_true", "dest": "as_json"})):
+        p_ctx.add_argument(flag, **kw)
+    p_ctx.set_defaults(func=_cmd_context_lazy)
     return parser
 
 
