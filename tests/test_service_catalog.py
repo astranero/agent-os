@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -18,6 +20,106 @@ except ImportError:  # pragma: no cover - reported via skip reason
     jsonschema = None
 
 SCHEMA_PATH = PROJECT_ROOT / ".ai" / "policies" / "service-catalog.schema.json"
+README = "# svc\n\n" + "".join(f"## {s}\n\nText.\n\n" for s in sc.README_REQUIRED_SECTIONS)
+
+ROOT_CATALOG = """\
+apiVersion: backstage.io/v1alpha1
+kind: Domain
+metadata: {name: commerce}
+spec: {owner: team-a}
+---
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: shop
+  annotations: {agent-os.dev/topology: modular-monolith}
+spec: {owner: team-a, domain: commerce}
+---
+apiVersion: backstage.io/v1alpha1
+kind: Location
+metadata: {name: services}
+spec:
+  type: file
+  targets: [./services/*/catalog-info.yaml]
+"""
+
+ACCOUNTS = """\
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata: {name: accounts}
+spec: {type: service, lifecycle: experimental, owner: team-a, system: shop,
+       providesApis: [accounts-http], consumesApis: []}
+---
+apiVersion: backstage.io/v1alpha1
+kind: API
+metadata: {name: accounts-http}
+spec:
+  type: openapi
+  lifecycle: experimental
+  owner: team-a
+  system: shop
+  definition: {$text: ./contracts/openapi.yaml}
+"""
+
+BILLING = """\
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: billing
+  annotations: {agent-os.dev/base-url-env: ACCOUNTS_BASE_URL}
+spec: {type: service, lifecycle: experimental, owner: team-b, system: shop,
+       providesApis: [], consumesApis: ["api:accounts-http"]}
+"""
+
+
+class CatalogFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.write("catalog-info.yaml", ROOT_CATALOG)
+        for svc, text in (("accounts", ACCOUNTS), ("billing", BILLING)):
+            self.write(f"services/{svc}/catalog-info.yaml", text)
+            self.write(f"services/{svc}/README.md", README)
+        self.write("services/accounts/contracts/openapi.yaml", "openapi: 3.1.0\n")
+
+    def write(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+        return path
+
+    def codes(self) -> list[str]:
+        return [issue.code for issue in sc.validate_catalog(self.root)]
+
+
+class LoadCatalogTests(CatalogFixture):
+    def test_valid_catalog_loads_every_kind_and_has_no_issues(self) -> None:
+        catalog = sc.load_catalog(self.root)
+        kinds = sorted({entity.kind for entity in catalog.entities})
+        self.assertEqual(kinds, ["API", "Component", "Domain", "Location", "System"])
+        self.assertEqual([e.name for e in catalog.by_kind("Component")], ["accounts", "billing"])
+        self.assertEqual(sc.validate_catalog(catalog), [])
+        self.assertEqual(catalog.get("System", "shop").annotations[sc.TOPOLOGY_ANNOTATION],
+                         "modular-monolith")
+
+    def test_entity_records_relative_source_and_service_dir(self) -> None:
+        billing = sc.load_catalog(self.root).get("Component", "billing")
+        self.assertEqual(billing.source, self.root / "services/billing/catalog-info.yaml")
+        self.assertEqual(billing.ref, "component:billing")
+
+    def test_text_definition_resolves_to_contract_file(self) -> None:
+        catalog = sc.load_catalog(self.root)
+        api = catalog.get("API", "accounts-http")
+        self.assertEqual(catalog.definition_path(api),
+                         self.root / "services/accounts/contracts/openapi.yaml")
+        self.assertEqual(catalog.definition_text(api), "openapi: 3.1.0\n")
+
+    def test_missing_root_file_raises_catalog_error(self) -> None:
+        (self.root / "catalog-info.yaml").unlink()
+        with self.assertRaises(sc.CatalogError):
+            sc.load_catalog(self.root)
+
 
 VALID_DOCS = [
     {"apiVersion": sc.API_VERSION, "kind": "Domain", "metadata": {"name": "d"}, "spec": {"owner": "o"}},
