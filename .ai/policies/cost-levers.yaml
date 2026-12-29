@@ -1,39 +1,114 @@
 # Cost-reduction lever registry (C1 — Cost Reduction Without Success Loss).
-# mode: strict allows ONLY Tier 0 (improves success + cost) and Tier 1 (lossless by construction).
+# mode: strict allows ONLY Tier 0 and Tier 1 levers.
 version: 0.1.0
 status: accepted
 mode: strict
 
 levers:
   # Tier 0: improves success and cost (enabled in strict mode)
-  fresh_card_context: { tier: 0, enabled_by_default: true, rationale: "Fresh <=100K per-card contexts replace 200K+ sessions." }
-  contract_only_context_pack: { tier: 0, enabled_by_default: true, rationale: "Load consumed contracts only, never other services' code." }
-  deduped_global_rules: { tier: 0, enabled_by_default: true, rationale: "Eliminate duplicate global rules (~1.25K tokens/call)." }
-  mode_aware_watchdog: { tier: 0, enabled_by_default: true, rationale: "Avoid ~24K-token polling turns during service-build." }
-  plan_then_execute: { tier: 0, enabled_by_default: true, rationale: "Small architect-scoped cards prevent 400-line reverts." }
-  fail_fast_parallel_gates: { tier: 0, enabled_by_default: true, rationale: "Red local gate stops attempt before LLM verifier runs." }
-  three_strike_and_quota_pause: { tier: 0, enabled_by_default: true, rationale: "Prevent runaway retry loops and quota exhaustion." }
+  fresh_card_context:
+    tier: 0
+    enabled_by_default: true
+    rationale: Fresh <=100K per-card contexts replace 200K+ sessions.
+  contract_only_context_pack:
+    tier: 0
+    enabled_by_default: true
+    rationale: Load consumed contracts only, never other services' code.
+  deduped_global_rules:
+    tier: 0
+    enabled_by_default: true
+    rationale: Eliminate duplicate global rules (~1.25K tokens/call).
+  mode_aware_watchdog:
+    tier: 0
+    enabled_by_default: true
+    rationale: Avoid ~24K-token polling turns during service-build.
+  plan_then_execute:
+    tier: 0
+    enabled_by_default: true
+    rationale: Small architect-scoped cards prevent 400-line reverts.
+  fail_fast_parallel_gates:
+    tier: 0
+    enabled_by_default: true
+    rationale: Red local gate stops attempt before LLM verifier runs.
+  three_strike_and_quota_pause:
+    tier: 0
+    enabled_by_default: true
+    rationale: Prevent runaway retry loops and quota exhaustion.
 
   # Tier 1: lossless by construction (enabled in strict mode)
-  static_first_prompt_layout: { tier: 1, enabled_by_default: true, rationale: "Same content ordered for prompt-cache prefix reuse." }
-  byte_identical_cache_prefix: { tier: 1, enabled_by_default: true, rationale: "No timestamps or run IDs above [CACHE BREAKPOINT]." }
-  no_mid_session_model_switch: { tier: 1, enabled_by_default: true, rationale: "Model switches happen only on fresh attempt sessions." }
-  gate_digest_with_full_log_pointer: { tier: 1, enabled_by_default: true, rationale: "Short structured digest plus full raw log path on demand." }
-  compact_markdown_context_pack: { tier: 1, enabled_by_default: true, rationale: "Markdown/CSV packs convey identical facts in fewer tokens." }
-  terse_structured_returns: { tier: 1, enabled_by_default: true, rationale: "Schema-checked <=1.5K summaries without altering code/tests." }
-  per_role_tool_allowlist: { tier: 1, enabled_by_default: true, rationale: "Omit only tools the role is already forbidden to invoke." }
-  exclude_lockfiles_from_pack: { tier: 1, enabled_by_default: true, rationale: "Keep lockfiles/build output out of default pack, readable on demand." }
-  off_peak_queue: { tier: 1, enabled_by_default: true, rationale: "Schedule non-urgent jobs in otherwise-idle quota windows." }
-  weighted_bpe_context_fit: { tier: 1, enabled_by_default: true, rationale: "Accurate token gate prevents silent context overruns." }
+  static_first_prompt_layout:
+    tier: 1
+    enabled_by_default: true
+    rationale: Same content ordered for prompt-cache prefix reuse.
+  byte_identical_cache_prefix:
+    tier: 1
+    enabled_by_default: true
+    rationale: No timestamps or run IDs above [CACHE BREAKPOINT].
+  no_mid_session_model_switch:
+    tier: 1
+    enabled_by_default: true
+    rationale: Model switches happen only on fresh attempt sessions.
+  gate_digest_with_full_log_pointer:
+    tier: 1
+    enabled_by_default: true
+    rationale: Short structured digest plus full raw log path on demand.
+  compact_markdown_context_pack:
+    tier: 1
+    enabled_by_default: true
+    rationale: Markdown/CSV packs convey identical facts in fewer tokens.
+  terse_structured_returns:
+    tier: 1
+    enabled_by_default: true
+    rationale: Schema-checked <=1.5K summaries without altering code/tests.
+  per_role_tool_allowlist:
+    tier: 1
+    enabled_by_default: true
+    rationale: Omit only tools the role is already forbidden to invoke.
+  exclude_lockfiles_from_pack:
+    tier: 1
+    enabled_by_default: true
+    rationale: Keep lockfiles/build output out of default pack, readable on demand.
+  off_peak_queue:
+    tier: 1
+    enabled_by_default: true
+    rationale: Schedule non-urgent jobs in otherwise-idle quota windows.
+  weighted_bpe_context_fit:
+    tier: 1
+    enabled_by_default: true
+    rationale: Accurate token gate prevents silent context overruns.
 
   # Tier 2: might affect success (OFF in strict mode; opt-in experiment only)
-  bonus_attempt_0_cheap_model: { tier: 2, enabled_by_default: false, rationale: "Cheap pre-ladder attempt may yield weaker passing code." }
-  lower_reasoning_effort: { tier: 2, enabled_by_default: false, rationale: "May reduce first-attempt pass rate." }
-  cheaper_verifier_model: { tier: 2, enabled_by_default: false, rationale: "More lenient verifier may miss defects." }
-  early_loop_kill: { tier: 2, enabled_by_default: false, rationale: "May terminate an attempt that would have recovered." }
-  third_party_output_compressor: { tier: 2, enabled_by_default: false, rationale: "Lossy compression can drop critical error clues." }
-  plugin_skill_trimming: { tier: 2, enabled_by_default: false, rationale: "A needed skill or plugin might be omitted." }
-  lazy_path_scoped_rules: { tier: 2, enabled_by_default: false, rationale: "A scoped rule might not load when required." }
+  bonus_attempt_0_cheap_model:
+    tier: 2
+    enabled_by_default: false
+    rationale: Cheap pre-ladder attempt may yield weaker passing code.
+  lower_reasoning_effort:
+    tier: 2
+    enabled_by_default: false
+    rationale: May reduce first-attempt pass rate.
+  cheaper_verifier_model:
+    tier: 2
+    enabled_by_default: false
+    rationale: More lenient verifier may miss defects.
+  early_loop_kill:
+    tier: 2
+    enabled_by_default: false
+    rationale: May terminate an attempt that would have recovered.
+  third_party_output_compressor:
+    tier: 2
+    enabled_by_default: false
+    rationale: Lossy compression can drop critical error clues.
+  plugin_skill_trimming:
+    tier: 2
+    enabled_by_default: false
+    rationale: A needed skill or plugin might be omitted.
+  lazy_path_scoped_rules:
+    tier: 2
+    enabled_by_default: false
+    rationale: A scoped rule might not load when required.
 
   # Rejected outright (never allowed in any mode)
-  compressed_rule_wording: { tier: rejected, enabled_by_default: false, rationale: "Published 18.8% quality drop; rejected outright." }
+  compressed_rule_wording:
+    tier: rejected
+    enabled_by_default: false
+    rationale: Published 18.8% quality drop; rejected outright.

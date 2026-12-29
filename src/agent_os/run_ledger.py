@@ -209,27 +209,40 @@ def build_attempt_entry(
     return {"number": number, "timestamp": timestamp, "hypothesis": hypothesis, "outcome": outcome, "error": error, **data}
 
 
+def _apply_attempt_span(
+    sp: telemetry.Span,
+    attempt_entry: Mapping[str, Any],
+    error_type: str | None,
+    message: str,
+) -> None:
+    """Attach attempt telemetry attributes and failure metadata to a ledger span."""
+    sp.update({
+        "agent_os.attempt": attempt_entry.get("number"),
+        "agent_os.levers": attempt_entry.get("levers"),
+        "agent_os.initial_context_tokens": attempt_entry.get("initial_context_tokens"),
+        "agent_os.peak_context_tokens": attempt_entry.get("peak_context_tokens"),
+        "gen_ai.usage.cache_read_input_tokens": attempt_entry.get("cache_read_tokens"),
+        "gen_ai.usage.cache_write_input_tokens": attempt_entry.get("cache_write_tokens"),
+        "gen_ai.request.model": attempt_entry.get("request_model"),
+        "gen_ai.response.model": attempt_entry.get("response_model"),
+    })
+    if attempt_entry.get("outcome") == "fail":
+        cat = str(attempt_entry.get("failure_category") or "infra")
+        err_msg = message or str(attempt_entry.get("error") or "")
+        sp.fail(cat, error_type=error_type or "AttemptFailed", message=err_msg)
+
+
 def emit_ledger_span(
     action: str, run: Mapping[str, Any], *,
     attempt_entry: Mapping[str, Any] | None = None, error_type: str | None = None, message: str = "",
 ) -> None:
     """Emit a schema-valid `ledger.record` telemetry span for a ledger mutation."""
-    strike = sum(1 for item in (run.get("attempts") or []) if isinstance(item, Mapping) and item.get("outcome") == "fail")
+    attempts = run.get("attempts") or []
+    strike = sum(1 for item in attempts if isinstance(item, Mapping) and item.get("outcome") == "fail")
     with telemetry.span("ledger.record", card_id=run.get("card_id"), role=run.get("role")) as sp:
         sp.update({"agent_os.ledger_action": action, "agent_os.ledger_status": run.get("status"), "agent_os.strike": strike})
         if attempt_entry is not None:
-            sp.update({
-                "agent_os.attempt": attempt_entry.get("number"), "agent_os.levers": attempt_entry.get("levers"),
-                "agent_os.initial_context_tokens": attempt_entry.get("initial_context_tokens"),
-                "agent_os.peak_context_tokens": attempt_entry.get("peak_context_tokens"),
-                "gen_ai.usage.cache_read_input_tokens": attempt_entry.get("cache_read_tokens"),
-                "gen_ai.usage.cache_write_input_tokens": attempt_entry.get("cache_write_tokens"),
-                "gen_ai.request.model": attempt_entry.get("request_model"),
-                "gen_ai.response.model": attempt_entry.get("response_model"),
-            })
-            if attempt_entry.get("outcome") == "fail":
-                cat = str(attempt_entry.get("failure_category") or "infra")
-                sp.fail(cat, error_type=error_type or "AttemptFailed", message=message or str(attempt_entry.get("error") or ""))
+            _apply_attempt_span(sp, attempt_entry, error_type, message)
         elif action == "quota_pause":
             sp.fail("quota_pause", error_type=error_type or "QuotaPause", message=message or "paused for quota")
 

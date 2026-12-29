@@ -66,16 +66,18 @@ class AssembledPrompt:
 
 
 def load_cost_policy(policy_path: Path | None = None, *, repo_root: Path | None = None) -> dict[str, Any]:
-    """Load `.ai/policies/cost-levers.yaml` from explicit path, repo, or bundled data."""
-    if policy_path is not None:
-        raw = Path(policy_path).read_text(encoding="utf-8")
-    elif repo_root is not None and (Path(repo_root) / POLICY_REL_PATH).is_file():
-        raw = (Path(repo_root) / POLICY_REL_PATH).read_text(encoding="utf-8")
-    else:
-        raw = resources.read_bundled_text(POLICY_REL_PATH)
+    """Load and validate `.ai/policies/cost-levers.yaml` from path, repo, or bundled data."""
+    source = Path(policy_path) if policy_path is not None else ((Path(repo_root) / POLICY_REL_PATH) if repo_root is not None else None)
+    raw = source.read_text(encoding="utf-8") if source is not None and source.is_file() else resources.read_bundled_text(POLICY_REL_PATH)
     data = yaml.safe_load(raw)
     if not isinstance(data, dict) or not isinstance(data.get("levers"), dict):
         raise CostPolicyError("invalid cost-levers.yaml: missing 'levers' mapping")
+    mode = str(data.get("mode") or "strict").strip().lower()
+    if mode not in ("strict", "experiment"):
+        raise CostPolicyError(f"invalid cost-levers.yaml mode: '{mode}'")
+    for name, spec in data["levers"].items():
+        if not isinstance(spec, Mapping) or spec.get("tier") not in (0, 1, 2, "rejected"):
+            raise CostPolicyError(f"invalid lever entry '{name}' in cost-levers.yaml")
     return data
 
 
@@ -218,27 +220,40 @@ def build_gate_digest(gate_name: str, log_path: str | Path, raw_output: str, max
     )
 
 
+def _format_mapping(key: str, value: Mapping[Any, Any]) -> str:
+    blocks: list[str] = []
+    for sub_key, sub_val in sorted(value.items(), key=lambda kv: str(kv[0])):
+        if key == "tools" and not isinstance(sub_val, str):
+            body = json.dumps(sub_val, sort_keys=True, separators=(",", ":"))
+        else:
+            body = _format_value(str(sub_key), sub_val)
+        if body:
+            blocks.append(f"### {sub_key}\n{body}")
+    return "\n\n".join(blocks)
+
+
+def _format_sequence(key: str, value: Sequence[Any]) -> str:
+    items = (
+        sorted(value, key=lambda x: str(x[0]) if isinstance(x, tuple) and x else str(x))
+        if key in ("tools", "service_files")
+        else list(value)
+    )
+    rendered = [
+        f"### {it[0]}\n{it[1]}" if isinstance(it, tuple) and len(it) == 2 else str(it)
+        for it in items
+    ]
+    return "\n".join(r.replace("\r\n", "\n").strip() for r in rendered if str(r).strip())
+
+
 def _format_value(key: str, value: Any) -> str:
     if value is None:
         return ""
     if isinstance(value, GateDigest):
         return value.summary_text
     if isinstance(value, Mapping):
-        if key == "tools":
-            blocks = [
-                f"### {k}\n{v.strip() if isinstance(v, str) else json.dumps(v, sort_keys=True, separators=(',', ':'))}"
-                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
-            ]
-        else:
-            blocks = [f"### {k}\n{_format_value(str(k), v)}" for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))]
-        return "\n\n".join(b for b in blocks if b.strip())
+        return _format_mapping(key, value)
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        if key in ("tools", "service_files"):
-            items = sorted(value, key=lambda x: str(x[0]) if isinstance(x, tuple) and x else str(x))
-        else:
-            items = list(value)
-        rendered = [f"### {it[0]}\n{it[1]}" if isinstance(it, tuple) and len(it) == 2 else str(it) for it in items]
-        return "\n".join(r.replace("\r\n", "\n").strip() for r in rendered if str(r).strip())
+        return _format_sequence(key, value)
     return str(value).replace("\r\n", "\n").strip()
 
 

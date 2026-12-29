@@ -99,14 +99,14 @@ class QuotaSchedulerTests(unittest.TestCase):
         self.assertEqual(qs.quota_slots(float("nan"), 80, max_parallel=4), 0)
 
         policy = qs.load_routing_policy(PROJECT_ROOT / ".ai" / "policies" / "model-routing.yaml")
-        ok = qs.check_quota("gemini", snapshot=qs.parse_agy_usage(REAL_AGY_OUTPUT), policy=policy, card_id="BILL-1")
+        ok = qs.check_quota("gemini", snapshot=qs.parse_agy_usage(REAL_AGY_OUTPUT), policy=policy, options=qs.QuotaCheckOptions(card_id="BILL-1"))
         self.assertEqual((ok.action, ok.reason), ("allow", "ok"))
-        low = qs.check_quota("gemini", snapshot=qs.parse_agy_usage(TAB_ISO_OUTPUT), policy=policy, card_id="BILL-2")
+        low = qs.check_quota("gemini", snapshot=qs.parse_agy_usage(TAB_ISO_OUTPUT), policy=policy, options=qs.QuotaCheckOptions(card_id="BILL-2"))
         self.assertEqual((low.action, low.reason, low.reset_at), ("pause", "quota_pause", "2026-12-30T05:00:00Z"))
-        zero_wk = qs.check_quota("claude", snapshot=qs.parse_agy_usage(REAL_AGY_OUTPUT), policy=policy, card_id="BILL-3")
+        zero_wk = qs.check_quota("claude", snapshot=qs.parse_agy_usage(REAL_AGY_OUTPUT), policy=policy, options=qs.QuotaCheckOptions(card_id="BILL-3"))
         self.assertEqual((zero_wk.action, zero_wk.reason, zero_wk.reset_at), ("pause", "quota_pause", "2027-01-05T05:14:00Z"))
         with mock.patch("agent_os.quota_scheduler.fetch_agy_usage", side_effect=qs.QuotaProbeError("agy missing")):
-            probed = qs.check_quota("gemini", policy=policy, card_id="BILL-4")
+            probed = qs.check_quota("gemini", policy=policy, options=qs.QuotaCheckOptions(card_id="BILL-4"))
         self.assertEqual((probed.action, probed.reason, probed.slots), ("pause", "probe_failed", 0))
 
         spans = [s for s in telemetry.read_spans() if s["attributes"]["agent_os.stage"] == "quota.check"]
