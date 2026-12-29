@@ -187,6 +187,11 @@ def run_test_tampering_check(root: Path | str, *, diff_base: str = "HEAD", timeo
         return out
 
 
+_RG_CATEGORY_MAP: tuple[tuple[str, str], ...] = (
+    ("contract", "contract_break"), ("boundary", "boundary"), ("test_integrity", "tampering"), ("tamper", "tampering"),
+)
+
+
 def extra_gate_failure_category(result: dict[str, Any]) -> str | None:
     """Return failure category for a failed extra gate (`test_tampering` or `contract_drift`), if any."""
     for key, default_cat in (("test_tampering", "tampering"), ("contract_drift", "contract_break")):
@@ -194,6 +199,17 @@ def extra_gate_failure_category(result: dict[str, Any]) -> str | None:
         if isinstance(gate, dict) and gate.get("status") == "FAIL":
             return str(gate.get("failure_category") or default_cat)
     return None
+
+
+def classify_repo_guard_failure(result: dict[str, Any]) -> str:
+    """Classify a failed `repo-guard` bridge result into a normalized telemetry failure category."""
+    detail = str(result.get("summary") or result.get("error") or "").lower()
+    if "timed out" in detail or "timeout" in detail:
+        return "timeout"
+    if extra_cat := extra_gate_failure_category(result):
+        return extra_cat
+    cats = " ".join(str(f.get("category") or "").lower() for f in (result.get("top_findings") or ()) if isinstance(f, dict))
+    return next((cat for tok, cat in _RG_CATEGORY_MAP if tok in cats), "infra")
 
 
 def attach_extra_gates(

@@ -339,16 +339,7 @@ def _attach_fallback_value_stream(
 
 def _rg_failure_category(result: dict[str, Any]) -> str:
     """Classify a failed `repo-guard` result into a normalized telemetry failure category."""
-    detail = str(result.get("summary") or result.get("error") or "").lower()
-    if "timed out" in detail or "timeout" in detail:
-        return "timeout"
-    if extra_cat := repo_guard_gates.extra_gate_failure_category(result):
-        return extra_cat
-    categories = " ".join(str(f.get("category") or "").lower() for f in (result.get("top_findings") or ()))
-    for token, cat in (("contract", "contract_break"), ("boundary", "boundary"), ("test_integrity", "tampering"), ("tamper", "tampering")):
-        if token in categories:
-            return cat
-    return "infra"
+    return repo_guard_gates.classify_repo_guard_failure(result)
 
 
 def _execute_repo_guard_check(
