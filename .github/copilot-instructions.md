@@ -40,4 +40,4 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 ## Available roles and workflow playbooks
 
 - **Roles:** project-manager, architect, backend-developer, frontend-developer, test-engineer, reviewer, security-reviewer (see `.github/agents/<role>.md`)
-- **Workflows:** code-review, documentation-and-adrs, harness-hardening, review-sweep, skill-creator, skill-security-audit, small-batch-delivery, systematic-debugging, test-driven-development, using-git-worktrees, verification-harness, vsm-bottleneck-audit (see `.agents/skills/<name>/SKILL.md`)
+- **Workflows:** code-review, contract-retrieval, documentation-and-adrs, harness-hardening, review-sweep, service-contracts, service-decomposition, skill-creator, skill-security-audit, small-batch-delivery, systematic-debugging, test-driven-development, using-git-worktrees, verification-harness, vsm-bottleneck-audit (see `.agents/skills/<name>/SKILL.md`)

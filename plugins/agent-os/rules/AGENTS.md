@@ -12,6 +12,7 @@ Universal engineering invariants applied across any workspace or coding harness.
 - **3-Strike Debugging Cap:** Test at most 3 distinct hypotheses per failure, then stop and escalate with a minimal reproducer, raw output, ruled-out hypotheses, and `git diff --stat`.
 - **Code Quality & Security (OWASP ASI01-ASI10):** Keep functions `<= 60` lines (CC `<= 12`, CogC `<= 15`), modules `<= 600` lines, cohesive classes (`LCOM4 == 1`), parameterized SQL, list-form `subprocess` (no `shell=True`), zero hardcoded secrets, zero Trojan Source Unicode, and zero remote pipe-to-shell commands.
 - **Reuse-First Order:** Prefer existing code -> proven open-source -> build -> paid (paid requires explicit human approval).
+- **Contract-First Services (when building a network backend or repo has `catalog-info.yaml`):** Keep bounded services under `services/<svc>/` with machine-readable contracts (`service-decomposition` / `service-contracts`), retrieve consumed contracts via `contract-retriever` (`contract-retrieval`) instead of reading sibling internals, and enforce `agent-os catalog validate --fit`.
 - **Human-Only Boundaries (`NEVER_GRANTABLE`):** `approve_own_pull_request`, `commit_to_paid_service`, `disable_security_workflows`, `downgrade_critical_finding`, `merge_pull_request`, `modify_branch_protection`, `suppress_security_finding`.
 
 ## Verification Discovery
@@ -22,9 +23,12 @@ Universal engineering invariants applied across any workspace or coding harness.
 ## Bundled Workflow Skills
 
 - `code-review` — Performs a structured adversarial pre-merge code review on a PR, branch diff, or working tree covering plan alignment, edge cases, security boundaries, complexity, and test integrity with prioritized findings.
+- `contract-retrieval` — Invokes the read-only contract-retriever subagent before any cross-service change to assemble a budgeted, static-first Context Pack with an explicit Gaps section and CLI fallback.
 - `documentation-and-adrs` — Authors and updates immutable Architecture Decision Records (ADRs), interface contracts, READMEs, and compiled agent instructions so documentation stays synchronized with code and architectural invariants.
 - `harness-hardening` — Buffers recurring antipatterns and agent mistakes, clusters root causes, promotes systemic fixes up the deterministic constraint ladder (types, linters, repo-guard rules, scripts, hooks), and prunes mechanical prose rules into code. Use when hardening a repo or fixing repeated failures.
 - `review-sweep` — Runs an autonomous multi-pass security, database, architecture, documentation, and AI-context drift review across a repository, applying mechanical fixes per pass while surfacing decision forks.
+- `service-contracts` — Governs spec-first service API contracts (OpenAPI 3.1, AsyncAPI 3, protobuf), expand-migrate-remove evolution, generated clients, Schemathesis conformance, and drift gates.
+- `service-decomposition` — Decomposes a product goal into bounded Domain/System services (modular-monolith or microservices) with ADRs, contract stubs, Ready cards with file leases, and hidden holdout tests.
 - `skill-creator` — Guides authoring and validating focused, portable agent skills from scratch, enforcing strict YAML frontmatter, line and byte budgets, router descriptions with negative triggers, and 16-20 prompt trigger eval sets.
 - `skill-security-audit` — Statically audits third-party agent skills, plugins, lifecycle hooks, and MCP server configs for data exfiltration combos, prompt injection, Trojan Source Unicode, secrets, and unscoped tools before installation.
 - `small-batch-delivery` — Enforces small-batch vertical slicing (<= 300 net LOC and <= 5 source files), separate prep-refactor vs. behavior commits, reuse-before-generate checks, and clean version-control checkpoints on multi-file changes.
