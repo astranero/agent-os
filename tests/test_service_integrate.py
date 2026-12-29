@@ -204,6 +204,177 @@ class ServiceIntegrateTests(unittest.TestCase):
         with self.assertRaises(si.IntegrationError):
             si.run_integration(self.root, options=si.IntegrationOptions(which=tools.get))
 
+    def test_port_parsing_health_fallback_and_input_validation(self) -> None:
+        from agent_os import service_integrate as si
+
+        compose = self.root / "custom-compose.yaml"
+        compose.write_text(
+            "services:\n"
+            "  bind_v4:\n    ports: ['127.0.0.1:8001:8000']\n"
+            "  bind_v6:\n    ports: ['[::1]:8002:8000/tcp']\n"
+            "  container_only:\n    ports: ['8000']\n"
+            "  second_valid:\n    ports: ['8000/tcp', '127.0.0.1:8003:8000/udp']\n"
+            "  long_range:\n    ports:\n      - target: 8000\n        published: '8004-8005'\n",
+            encoding="utf-8",
+        )
+        urls = si._compose_urls(compose)
+        self.assertEqual(
+            urls,
+            {
+                "bind_v4": "http://127.0.0.1:8001",
+                "bind_v6": "http://127.0.0.1:8002",
+                "second_valid": "http://127.0.0.1:8003",
+                "long_range": "http://127.0.0.1:8004",
+            },
+        )
+        self.assertFalse(si._default_health_probe("http://127.0.0.1:19999/health", -1.0))
+
+        mono_root = Path(self._tmp.name) / "mono_val"
+        mono_root.mkdir()
+        _make_repo(mono_root, "modular-monolith", with_flow=False)
+        seen_urls: list[str] = []
+
+        def capture_runner(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> si.CommandResult:
+            if "--url" in cmd:
+                seen_urls.append(cmd[cmd.index("--url") + 1])
+            return si.CommandResult(0, json.dumps({"passed": True, "findings": []}), "")
+
+        tools = {"schemathesis": "/usr/bin/schemathesis", "repo-guard": "/usr/bin/repo-guard"}
+        rec = si.run_integration(
+            mono_root,
+            health_url="http://127.0.0.1:9123/api/ready?check=1",
+            health_probe=lambda url, t: True,
+            runner=capture_runner,
+            which=tools.get,
+        )
+        self.assertTrue(rec.passed)
+        self.assertEqual(seen_urls, ["http://127.0.0.1:9123"])
+
+        with self.assertRaises(si.IntegrationError):
+            si.run_integration(mono_root, timeout_s=0, which={}.get)
+        with self.assertRaises(si.IntegrationError):
+            si.run_integration(mono_root, max_workers=0, which={}.get)
+
+        _make_repo(self.root, "microservices", with_flow=False)
+        with self.assertRaises(si.IntegrationError):
+            si.run_integration(self.root, compose_file="../outside.yaml", which={}.get)
+
+        # Relative compose_file resolves against root and multi-service Schemathesis checks ALL services
+        service_scaffold.scaffold_service(
+            self.root, service_scaffold.ServiceSpec("billing", "http", "py", topology="microservices")
+        )
+        (self.root / "deploy").mkdir(exist_ok=True)
+        (self.root / "deploy" / "compose.yaml").write_text(
+            "services:\n  accounts:\n    ports: ['127.0.0.1:8011:8000']\n"
+            "  billing:\n    ports: ['127.0.0.1:8012:8000']\n",
+            encoding="utf-8",
+        )
+        called_specs: list[str] = []
+
+        def multi_runner(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> si.CommandResult:
+            if cmd[0].endswith("schemathesis"):
+                url = cmd[cmd.index("--url") + 1]
+                called_specs.append(url)
+                return si.CommandResult(1 if "8011" in url else 0, "", "drift on accounts" if "8011" in url else "")
+            if cmd[0].endswith("repo-guard"):
+                payload = {"gate": {"passed": False}} if "check" in cmd else {"passed": True}
+                return si.CommandResult(0, json.dumps(payload), "")
+            return si.CommandResult(0, "ok", "")
+
+        m_tools = {k: f"/usr/bin/{k}" for k in ("docker", "schemathesis", "repo-guard")}
+        m_rec = si.run_integration(
+            self.root, compose_file="deploy/compose.yaml",
+            options=si.IntegrationOptions(runner=multi_runner, which=m_tools.get),
+        )
+        self.assertEqual(called_specs, ["http://127.0.0.1:8011", "http://127.0.0.1:8012"])
+        st_map = {s.name: s for s in m_rec.stages}
+        self.assertEqual((st_map["schemathesis"].status, len(st_map["schemathesis"].details)), ("failed", 2))
+        self.assertEqual((st_map["repo_guard"].status, len(st_map["repo_guard"].details)), ("failed", 2))
+
+    def test_boot_exception_teardown_rg_invalid_json_and_live_http_server(self) -> None:
+        from agent_os import service_integrate as si
+
+        # 1) Microservices exception mid-compose_up MUST still run compose down & clean overlay
+        _make_repo(self.root, "microservices", with_flow=False)
+        downs: list[list[str]] = []
+
+        def up_explodes(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> si.CommandResult:
+            if "down" in cmd:
+                downs.append(list(cmd))
+                return si.CommandResult(0, "cleaned", "")
+            raise RuntimeError("compose up crashed")
+
+        with self.assertRaises(RuntimeError):
+            si.run_integration(
+                self.root, otel_lgtm=True,
+                options=si.IntegrationOptions(runner=up_explodes, which={"docker": "/usr/bin/docker"}.get),
+            )
+        self.assertEqual(len(downs), 1)
+        self.assertIn("--remove-orphans", downs[0])
+
+        # 2) Monolith probe exception MUST still terminate started process; dead cmd fails fast
+        mono_root = Path(self._tmp.name) / "mono_live"
+        mono_root.mkdir()
+        _make_repo(mono_root, "modular-monolith", with_flow=False)
+        tracked: list[subprocess.Popen[bytes]] = []
+
+        def track_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+            p = subprocess.Popen(*args, **kwargs)  # type: ignore[arg-type]
+            tracked.append(p)
+            return p
+
+        with self.assertRaises(RuntimeError):
+            si.run_integration(
+                mono_root,
+                inprocess_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+                health_url="http://127.0.0.1:19997/health",
+                health_probe=lambda url, t: (_ for _ in ()).throw(RuntimeError("probe boom")),
+                popen=track_popen,
+                which={}.get,
+            )
+        self.assertEqual(len(tracked), 1)
+        self.assertIsNotNone(tracked[0].poll())
+
+        dead = si.run_integration(
+            mono_root,
+            timeout_s=15,
+            inprocess_cmd=[sys.executable, "-c", "import sys; sys.exit(2)"],
+            health_url="http://127.0.0.1:19996/health",
+            which={}.get,
+        )
+        self.assertEqual((dead.boot.status, dead.boot.failure_category), ("failed", "infra"))
+        self.assertLess(dead.boot.duration_ms, 5000)
+
+        # 3) Real local HTTP server + real _default_health_probe + real SIGTERM/SIGKILL teardown
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        srv_code = (
+            "import http.server, signal\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+            "    def log_message(self, *a): pass\n"
+            f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n"
+        )
+        bad_rg = lambda cmd, *a: si.CommandResult(0, "not-valid-json", "")
+        live_rec = si.run_integration(
+            mono_root,
+            timeout_s=10,
+            inprocess_cmd=[sys.executable, "-c", srv_code],
+            health_url=f"http://127.0.0.1:{port}/health",
+            runner=bad_rg,
+            which={"repo-guard": "/usr/bin/repo-guard"}.get,
+        )
+        self.assertEqual((live_rec.boot.status, live_rec.teardown.status), ("passed", "passed"))
+        rg_stage = next(s for s in live_rec.stages if s.name == "repo_guard")
+        self.assertEqual((rg_stage.status, rg_stage.failure_category), ("failed", "infra"))
+        self.assertEqual(len(rg_stage.details), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

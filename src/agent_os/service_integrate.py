@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import http.client
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -93,7 +94,7 @@ class _CmdOutcome:
     failure_category: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass
 class _BootState:
     stage: StageResult
     compose_base: tuple[str, ...] = ()
@@ -115,6 +116,7 @@ class _SpecStage:
 class _ExecCtx:
     root: Path
     timeout_s: float
+    otel_lgtm: bool
     runner: CommandRunner
     which: WhichFn
     probe: HealthProbeFn
@@ -125,8 +127,11 @@ def _ms(start: float) -> int:
     return int((time.monotonic() - start) * 1000)
 
 
-def _stage_env() -> dict[str, str]:
-    return telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+def _stage_env(otel_lgtm: bool = False) -> dict[str, str]:
+    base = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    if otel_lgtm and "OTEL_EXPORTER_OTLP_ENDPOINT" not in base:
+        base["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://127.0.0.1:4318"
+    return telemetry.child_env(base)
 
 
 def _default_runner(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> CommandResult:
@@ -134,32 +139,42 @@ def _default_runner(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: f
     return CommandResult(proc.returncode, proc.stdout, proc.stderr)
 
 
-def _default_health_probe(url: str, timeout_s: float) -> bool:
+def _probe_once(url: str, sock_timeout: float) -> bool:
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = conn_cls(parsed.hostname, port=parsed.port, timeout=sock_timeout)
+        conn.request("GET", target)
+        return 200 <= conn.getresponse().status < 300
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _default_health_probe(url: str, timeout_s: float) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    eff = max(0.1, float(timeout_s)) if math.isfinite(timeout_s) else 0.5
+    deadline = time.monotonic() + eff
     while time.monotonic() < deadline:
-        conn: http.client.HTTPConnection | None = None
-        try:
-            conn = conn_cls(parsed.hostname, port=parsed.port, timeout=min(2.0, timeout_s))
-            conn.request("GET", target)
-            if 200 <= conn.getresponse().status < 300:
-                return True
-        except (OSError, http.client.HTTPException):
-            pass
-        finally:
-            if conn is not None:
-                conn.close()
-        time.sleep(0.2)
+        if _probe_once(url, min(2.0, eff)):
+            return True
+        time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
     return False
 
 
 def _invoke(ctx: _ExecCtx, cmd: Sequence[str], fail_cat: str, timeout_s: float | None = None) -> _CmdOutcome:
     try:
-        res = ctx.runner(list(cmd), ctx.root, _stage_env(), ctx.timeout_s if timeout_s is None else timeout_s)
+        res = ctx.runner(
+            list(cmd), ctx.root, _stage_env(ctx.otel_lgtm), ctx.timeout_s if timeout_s is None else timeout_s
+        )
     except subprocess.TimeoutExpired as exc:
         return _CmdOutcome(CommandResult(124, "", str(exc)), "timeout")
     except OSError as exc:
@@ -167,12 +182,26 @@ def _invoke(ctx: _ExecCtx, cmd: Sequence[str], fail_cat: str, timeout_s: float |
     return _CmdOutcome(res, "" if res.returncode == 0 else fail_cat)
 
 
+def _valid_port(raw: str) -> str:
+    head = raw.strip().split("-", 1)[0]
+    return head if head.isdigit() and 1 <= int(head) <= 65535 else ""
+
+
+def _parse_port_entry(entry: Any) -> str:
+    if isinstance(entry, dict):
+        return _valid_port(str(entry.get("published", "")))
+    text = str(entry).strip().split("/", 1)[0]
+    return _valid_port(text.rsplit(":", 2)[-2]) if ":" in text else ""
+
+
 def _first_host_port(cfg: Any) -> str:
     ports = cfg.get("ports") if isinstance(cfg, dict) else None
-    if not isinstance(ports, list) or not ports:
-        return ""
-    pub = str(ports[0].get("published", "")) if isinstance(ports[0], dict) else str(ports[0]).split(":", 1)[0]
-    return pub if pub.isdigit() else ""
+    return next((p for e in ports if (p := _parse_port_entry(e))), "") if isinstance(ports, list) else ""
+
+
+def _base_url_from_health(health_url: str | None) -> str:
+    p = urlsplit(health_url or "")
+    return f"{p.scheme}://{p.netloc}" if p.scheme in ("http", "https") and p.netloc else "http://127.0.0.1:8000"
 
 
 def _compose_urls(compose_path: Path | None) -> dict[str, str]:
@@ -182,10 +211,10 @@ def _compose_urls(compose_path: Path | None) -> dict[str, str]:
         data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         return {}
-    services = data.get("services") if isinstance(data, dict) else None
-    if not isinstance(services, dict):
+    svcs = data.get("services") if isinstance(data, dict) else None
+    if not isinstance(svcs, dict):
         return {}
-    return {str(k): f"http://127.0.0.1:{p}" for k, v in services.items() if (p := _first_host_port(v))}
+    return {str(k): f"http://127.0.0.1:{p}" for k, v in svcs.items() if (p := _first_host_port(v))}
 
 
 def _arazzo_cmd(which: WhichFn, flow: Path) -> tuple[str, ...]:
@@ -230,7 +259,14 @@ def _build_arazzo_spec(ctx: _ExecCtx) -> _SpecStage:
 
 def _find_compose(root: Path, explicit: Path | str | None) -> Path | None:
     if explicit is not None:
-        return p if (p := Path(explicit).resolve()).is_file() else None
+        raw = Path(explicit)
+        if not raw.is_absolute():
+            candidate = (root / raw).resolve()
+            if not paths.is_within_root(candidate, root):
+                raise IntegrationError(f"compose_file escapes repository root: {explicit}")
+            return candidate if candidate.is_file() else None
+        resolved = raw.resolve()
+        return resolved if resolved.is_file() else None
     for name in COMPOSE_CANDIDATES:
         candidate = (root / name).resolve()
         if candidate.is_file() and paths.is_within_root(candidate, root):
@@ -247,12 +283,12 @@ def _load_plan(ctx: _ExecCtx, opts: IntegrationOptions) -> tuple[str, Path | Non
     topology = "microservices" if has_micro else "modular-monolith"
     compose_path = _find_compose(ctx.root, opts.compose_file) if topology == "microservices" else None
     url_map = {**_compose_urls(compose_path), **(dict(opts.service_urls) if opts.service_urls else {})}
-    fallback = opts.health_url.rsplit("/health", 1)[0] if opts.health_url else "http://127.0.0.1:8000"
+    fallback = _base_url_from_health(opts.health_url)
     st_spec = _build_schemathesis_spec(ctx, index, url_map, fallback)
     return topology, compose_path, st_spec, _build_arazzo_spec(ctx), len(index.services)
 
 
-def _boot_microservices(ctx: _ExecCtx, compose_path: Path | None, otel_lgtm: bool) -> _BootState:
+def _boot_microservices(ctx: _ExecCtx, compose_path: Path | None, otel_lgtm: bool, state: _BootState) -> None:
     start = time.monotonic()
     with telemetry.span("integrate.compose_up") as sp:
         sp.update({"agent_os.topology": "microservices", "agent_os.otel_lgtm": otel_lgtm})
@@ -260,50 +296,75 @@ def _boot_microservices(ctx: _ExecCtx, compose_path: Path | None, otel_lgtm: boo
         if not docker_bin or compose_path is None:
             msg = "docker not found on PATH" if not docker_bin else "compose.yaml not found"
             sp.fail("infra", error_type="BootPrerequisiteMissing", message=msg)
-            return _BootState(StageResult("compose_up", "failed", summary=msg, failure_category="infra"))
-        overlay_dir: tempfile.TemporaryDirectory[str] | None = None
+            state.stage = StageResult("compose_up", "failed", summary=msg, failure_category="infra")
+            return
         base = [docker_bin, "compose", "-f", str(compose_path)]
         if otel_lgtm:
             overlay_dir = tempfile.TemporaryDirectory(prefix="agent-os-lgtm-")
+            state.overlay_dir = overlay_dir
             ov = Path(overlay_dir.name) / "otel-lgtm.compose.yaml"
             ov.write_text(yaml.safe_dump(OTEL_LGTM_OVERLAY, sort_keys=False), encoding="utf-8")
             base.extend(["-f", str(ov)])
+        state.compose_base = tuple(base)
         up_cmd = (*base, "up", "-d", "--wait")
         out = _invoke(ctx, up_cmd, "infra")
         if out.failure_category:
             msg = out.result.stderr or f"compose up exited {out.result.returncode}"
             sp.fail(out.failure_category, error_type="ComposeUpFailed", message=msg)
-            st = StageResult(
+            state.stage = StageResult(
                 "compose_up", "failed", up_cmd, out.result.returncode, _ms(start), msg, out.failure_category
             )
-            return _BootState(st, tuple(base), overlay_dir)
-        ok = StageResult("compose_up", "passed", up_cmd, 0, _ms(start), "compose ready")
-        return _BootState(ok, tuple(base), overlay_dir)
+            return
+        state.stage = StageResult("compose_up", "passed", up_cmd, 0, _ms(start), "compose ready")
 
 
-def _boot_monolith(ctx: _ExecCtx, opts: IntegrationOptions) -> _BootState:
+def _probe_monolith(ctx: _ExecCtx, opts: IntegrationOptions, proc: Any) -> tuple[bool, str, str]:
+    assert opts.health_url is not None
+    limit = min(ctx.timeout_s, 30.0)
+    if opts.health_probe is not None or proc is None:
+        ok = ctx.probe(opts.health_url, limit)
+        return (True, "", "") if ok else (False, "timeout", f"unhealthy: {opts.health_url}")
+    deadline = time.monotonic() + max(0.1, limit)
+    while time.monotonic() < deadline:
+        if (rc := proc.poll()) is not None:
+            return False, "infra", f"in-process command exited early with code {rc}"
+        if _probe_once(opts.health_url, min(2.0, max(0.1, deadline - time.monotonic()))):
+            return True, "", ""
+        time.sleep(min(0.15, max(0.01, deadline - time.monotonic())))
+    return False, "timeout", f"unhealthy: {opts.health_url}"
+
+
+def _boot_monolith(ctx: _ExecCtx, opts: IntegrationOptions, state: _BootState) -> None:
     start = time.monotonic()
     with telemetry.span("integrate.compose_up") as sp:
         sp.set("agent_os.topology", "modular-monolith")
         if not opts.inprocess_cmd and not opts.health_url:
-            return _BootState(StageResult("compose_up", "unverified", summary="no inprocess_cmd or health_url"))
-        proc, cmd_t = None, tuple(str(c) for c in opts.inprocess_cmd) if opts.inprocess_cmd else ()
+            state.stage = StageResult("compose_up", "unverified", summary="no inprocess_cmd or health_url")
+            return
+        cmd_t = tuple(str(c) for c in opts.inprocess_cmd) if opts.inprocess_cmd else ()
         if opts.inprocess_cmd:
             try:
-                proc = ctx.popen(
-                    list(cmd_t), cwd=str(ctx.root), env=_stage_env(),
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                state.proc = ctx.popen(
+                    list(cmd_t), cwd=str(ctx.root), env=_stage_env(ctx.otel_lgtm),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
             except OSError as exc:
                 sp.fail("infra", error_type=type(exc).__name__, message=str(exc))
-                return _BootState(StageResult("compose_up", "failed", cmd_t, 1, _ms(start), str(exc), "infra"))
-        if opts.health_url and not ctx.probe(opts.health_url, min(ctx.timeout_s, 30.0)):
-            sp.fail("timeout", error_type="HealthProbeTimeout", message=f"health probe failed: {opts.health_url}")
-            st = StageResult(
-                "compose_up", "failed", cmd_t, 1, _ms(start), f"unhealthy: {opts.health_url}", "timeout"
-            )
-            return _BootState(st, proc=proc)
-        return _BootState(StageResult("compose_up", "passed", cmd_t, 0, _ms(start), "monolith ready"), proc=proc)
+                state.stage = StageResult("compose_up", "failed", cmd_t, 1, _ms(start), str(exc), "infra")
+                return
+        if opts.health_url:
+            ok, cat, reason = _probe_monolith(ctx, opts, state.proc)
+            if not ok:
+                err_t = "ProcessExitedEarly" if cat == "infra" else "HealthProbeTimeout"
+                sp.fail(cat, error_type=err_t, message=reason)
+                state.stage = StageResult("compose_up", "failed", cmd_t, 1, _ms(start), reason, cat)
+                return
+        elif state.proc is not None and (rc := state.proc.poll()) not in (None, 0):
+            msg = f"in-process command exited early with code {rc}"
+            sp.fail("infra", error_type="ProcessExitedEarly", message=msg)
+            state.stage = StageResult("compose_up", "failed", cmd_t, int(rc), _ms(start), msg, "infra")
+            return
+        state.stage = StageResult("compose_up", "passed", cmd_t, 0, _ms(start), "monolith ready")
 
 
 def _run_spec_stage(ctx: _ExecCtx, spec: _SpecStage, ready: bool) -> tuple[StageResult, list[str]]:
@@ -314,49 +375,71 @@ def _run_spec_stage(ctx: _ExecCtx, spec: _SpecStage, ready: bool) -> tuple[Stage
         if not ready or not spec.items[0][1]:
             msg = f"{spec.name}: runtime not started" if not ready else spec.missing_msg
             return StageResult(spec.name, "unverified", summary=msg), [msg]
-        details, last_cmd = [], ()
+        details, last_cmd, first_fail = [], (), None
         for label, cmd, meta in spec.items:
             last_cmd = cmd
             out = _invoke(ctx, cmd, "contract_break")
-            details.append({**meta, "returncode": out.result.returncode})
-            if out.failure_category:
+            failed = bool(out.failure_category)
+            details.append({**meta, "returncode": out.result.returncode, "passed": not failed})
+            if failed and first_fail is None:
                 msg = (out.result.stderr or out.result.stdout or f"exit {out.result.returncode}").strip()[:300]
-                sp.fail(out.failure_category, error_type=spec.fail_type, message=f"{label}: {msg}")
-                st = StageResult(
-                    spec.name, "failed", cmd, out.result.returncode,
-                    _ms(start), msg, out.failure_category, tuple(details),
-                )
-                return st, []
+                first_fail = (label, cmd, out.result.returncode, msg, out.failure_category)
+        if first_fail is not None:
+            label, cmd, rc, msg, cat = first_fail
+            sp.fail(cat, error_type=spec.fail_type, message=f"{label}: {msg}")
+            return StageResult(spec.name, "failed", cmd, rc, _ms(start), msg, cat, tuple(details)), []
         ok = StageResult(
             spec.name, "passed", last_cmd, 0, _ms(start), f"{len(spec.items)} verified", details=tuple(details)
         )
         return ok, []
 
 
-def _parse_rg_json(stdout: str) -> dict[str, Any]:
+def _parse_rg_json(stdout: str) -> dict[str, Any] | None:
     text = stdout.strip()
-    if not text or "{" not in text:
+    if not text:
         return {}
+    if "{" not in text:
+        return None
     try:
         obj = json.loads(text[text.find("{"):])
-        return obj if isinstance(obj, dict) else {}
+        return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
-        return {}
+        return None
 
 
-def _classify_rg_failure(is_contracts: bool, parsed: Mapping[str, Any]) -> str:
+def _rg_payload_failed(parsed: dict[str, Any] | None) -> bool:
+    if parsed is None or parsed.get("passed") is False:
+        return True
+    gate = parsed.get("gate")
+    return isinstance(gate, Mapping) and gate.get("passed") is False
+
+
+def _classify_rg_failure(is_contracts: bool, parsed: Mapping[str, Any] | None) -> str:
     if is_contracts:
         return "contract_break"
-    findings = parsed.get("findings") if isinstance(parsed.get("findings"), list) else []
+    raw_f = parsed.get("findings") if isinstance(parsed, Mapping) else None
+    findings = raw_f if isinstance(raw_f, list) else []
     cats = " ".join(str(f.get("category") or "").lower() for f in findings if isinstance(f, dict))
     cat_map = (
         ("contract", "contract_break"), ("boundary", "boundary"),
         ("tamper", "tampering"), ("test_integrity", "tampering"),
     )
-    for needle, cat in cat_map:
-        if needle in cats:
-            return cat
-    return "infra"
+    return next((cat for needle, cat in cat_map if needle in cats), "infra")
+
+
+def _rg_fail_info(
+    is_contracts: bool, cmd: tuple[str, ...], out: _CmdOutcome, parsed: dict[str, Any] | None
+) -> tuple[tuple[str, ...], int, str, str]:
+    if out.failure_category == "timeout":
+        final_cat = "timeout"
+    else:
+        final_cat = "infra" if parsed is None else _classify_rg_failure(is_contracts, parsed)
+    default_msg = (
+        f"repo-guard {cmd[1]} emitted invalid JSON"
+        if parsed is None and not out.failure_category
+        else f"repo-guard {cmd[1]} failed (exit {out.result.returncode})"
+    )
+    return cmd, out.result.returncode or 1, (out.result.stderr or default_msg).strip()[:300], final_cat
 
 
 def _run_repo_guard(ctx: _ExecCtx) -> tuple[StageResult, list[str]]:
@@ -370,25 +453,19 @@ def _run_repo_guard(ctx: _ExecCtx) -> tuple[StageResult, list[str]]:
             (False, (rg_bin, "check", ".", "--no-sca", "--format", "json")),
             (True, (rg_bin, "contracts", ".", "--catalog", "--json")),
         )
-        details = []
+        details, first_fail = [], None
         for is_contracts, cmd in cmds:
             out = _invoke(ctx, cmd, "contract_break" if is_contracts else "infra")
             parsed = _parse_rg_json(out.result.stdout)
-            failed = bool(out.failure_category) or parsed.get("passed") is False
+            failed = bool(out.failure_category) or _rg_payload_failed(parsed)
             details.append({"command": cmd[1], "returncode": out.result.returncode, "passed": not failed})
-            if failed:
-                is_to = out.failure_category == "timeout"
-                final_cat = "timeout" if is_to else _classify_rg_failure(is_contracts, parsed)
-                msg = (out.result.stderr or f"repo-guard {cmd[1]} failed (exit {out.result.returncode})").strip()[:300]
-                sp.fail(final_cat, error_type="RepoGuardFailed", message=msg)
-                st = StageResult(
-                    "repo_guard", "failed", cmd, out.result.returncode or 1,
-                    _ms(start), msg, final_cat, tuple(details),
-                )
-                return st, []
-        ok = StageResult(
-            "repo_guard", "passed", cmds[0][1], 0, _ms(start), "repo-guard passed", details=tuple(details)
-        )
+            if failed and first_fail is None:
+                first_fail = _rg_fail_info(is_contracts, cmd, out, parsed)
+        if first_fail is not None:
+            cmd, rc, msg, final_cat = first_fail
+            sp.fail(final_cat, error_type="RepoGuardFailed", message=msg)
+            return StageResult("repo_guard", "failed", cmd, rc, _ms(start), msg, final_cat, tuple(details)), []
+        ok = StageResult("repo_guard", "passed", cmds[0][1], 0, _ms(start), "repo-guard passed", details=tuple(details))
         return ok, []
 
 
@@ -465,6 +542,14 @@ def _build_receipt(
     )
 
 
+def _validate_run_args(timeout_s: int | float, max_workers: int | None) -> tuple[float, int]:
+    if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0:
+        raise IntegrationError("timeout_s must be a positive number")
+    if max_workers is not None and (isinstance(max_workers, bool) or max_workers < 1):
+        raise IntegrationError("max_workers must be >= 1")
+    return float(timeout_s), (3 if max_workers is None else int(max_workers))
+
+
 def run_integration(
     root: Path | str,
     *,
@@ -476,9 +561,10 @@ def run_integration(
 ) -> IntegrationReceipt:
     """Boot service topology, run Schemathesis + Arazzo + repo-guard concurrently, and tear down."""
     start = time.monotonic()
+    eff_timeout, workers = _validate_run_args(timeout_s, max_workers)
     opts = _resolve_options(options, overrides)
     ctx = _ExecCtx(
-        Path(root).resolve(), float(timeout_s), opts.runner or _default_runner,
+        Path(root).resolve(), eff_timeout, otel_lgtm, opts.runner or _default_runner,
         opts.which or shutil.which, opts.health_probe or _default_health_probe, opts.popen or subprocess.Popen,
     )
     with telemetry.span("integrate") as root_sp:
@@ -488,16 +574,15 @@ def run_integration(
         )
         boot_state, unverified, stages = _BootState(StageResult("compose_up", "skipped")), [], []
         try:
-            boot_state = (
-                _boot_microservices(ctx, compose_path, otel_lgtm)
-                if topology == "microservices"
-                else _boot_monolith(ctx, opts)
-            )
+            if topology == "microservices":
+                _boot_microservices(ctx, compose_path, otel_lgtm, boot_state)
+            else:
+                _boot_monolith(ctx, opts, boot_state)
             if boot_state.stage.status == "unverified":
                 unverified.append(f"runtime: {boot_state.stage.summary}")
             if boot_state.stage.status != "failed":
                 stages, uv = _run_concurrent_stages(
-                    ctx, st_spec, ar_spec, boot_state.stage.status == "passed", max_workers or 3
+                    ctx, st_spec, ar_spec, boot_state.stage.status == "passed", workers
                 )
                 unverified.extend(uv)
         finally:
