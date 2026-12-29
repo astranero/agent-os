@@ -40,10 +40,21 @@ class ContextBudgetPolicyAndTokenizerTests(unittest.TestCase):
         self.assertEqual((custom.green_max, custom.amber_max), (20000, 50000))
         self.assertEqual((custom.divisor_structured, custom.calibration_factor), (2.5, 1.25))
 
-        for bad in ("token_counting:\n  divisors:\n    code: 0\n", ":\n  - [\n"):
+        for bad in (
+            "token_counting:\n  divisors:\n    code: 0\n",
+            "token_counting:\n  method: chars_div_4\n",
+            ":\n  - [\n",
+        ):
             policy_file.write_text(bad, encoding="utf-8")
             with self.assertRaises(ValueError):
                 cf.load_budget_policy(self.root)
+
+        outside = self.root.parent / "outside-budget.yaml"
+        outside.write_text("service_tokens:\n  green_max: 999999\n  amber_max: 999999\n", encoding="utf-8")
+        policy_file.unlink()
+        policy_file.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            cf.load_budget_policy(self.root)
 
     def test_classify_file_type_and_weighted_divisors_never_chars_div_4(self) -> None:
         for ext in (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h"):
@@ -191,6 +202,27 @@ class CatalogContextFitEvaluationTests(unittest.TestCase):
         for n, expected in ((15, "green"), (16, "red")):
             self._make_catalog([(f"s{i}", [f"s{i}-api"], []) for i in range(n)])
             self.assertEqual(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).status, expected, f"services={n}")
+
+        # Inline API defined outside service_dir still counts toward service_tokens (>= public_surface_tokens)
+        self._fresh_root()
+        self._write(
+            "catalog-info.yaml",
+            "apiVersion: backstage.io/v1alpha1\nkind: System\nmetadata: {name: core}\nspec: {owner: team}\n---\n"
+            "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata: {name: inline-http}\n"
+            f"spec: {{type: openapi, lifecycle: experimental, owner: team, system: core, definition: '{'x' * 2800}'}}\n---\n"
+            "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata: {name: svcs}\n"
+            "spec: {type: file, targets: [./services/*/catalog-info.yaml]}\n",
+        )
+        self._write(
+            "services/ext/catalog-info.yaml",
+            "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata: {name: ext}\n"
+            "spec: {type: service, lifecycle: experimental, owner: team, system: core, providesApis: [inline-http]}\n",
+        )
+        readme = "# svc\n" + "".join(f"## {s}\nOk.\n" for s in ("Purpose", "Owns data", "Provides", "Consumes", "Invariants", "Failure modes", "Run/Test"))
+        self._write("services/ext/README.md", readme)
+        rep_inline = cf.evaluate_catalog_fit(self.root, prefer_bpe=False)
+        self.assertGreaterEqual(rep_inline.services[0].service_tokens, rep_inline.services[0].public_surface_tokens)
+        self.assertGreaterEqual(rep_inline.services[0].public_surface_tokens, 1000)
 
     def test_gate_context_fit_span_and_fit_red_category(self) -> None:
         from agent_os import telemetry

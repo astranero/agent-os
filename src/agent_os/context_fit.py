@@ -18,6 +18,7 @@ import yaml
 from agent_os import paths, resources, service_catalog, telemetry
 
 POLICY_REL_PATH = ".ai/policies/context-budget.yaml"
+SUPPORTED_COUNTING_METHODS: tuple[str, ...] = ("weighted", "bpe")
 CODE_EXTENSIONS = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java",
     ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".cs", ".rb", ".php", ".kt", ".swift", ".sh", ".bash", ".sql",
@@ -93,6 +94,10 @@ def _parse_policy_mapping(raw: dict[str, Any], base: ContextBudgetPolicy) -> Con
     fout, fin, sys_cfg = _subdict(raw, "fan_out"), _subdict(raw, "fan_in"), _subdict(raw, "system")
     tok = _subdict(raw, "token_counting")
     divs = _subdict(tok, "divisors")
+    raw_method = tok.get("method", base.counting_method)
+    counting_method = base.counting_method if raw_method is None else str(raw_method).strip().lower()
+    if counting_method not in SUPPORTED_COUNTING_METHODS:
+        raise ValueError(f"context-budget policy 'method' must be one of {SUPPORTED_COUNTING_METHODS}, got {raw_method!r}")
     policy = ContextBudgetPolicy(
         green_max=_pos_num(svc, "green_max", base.green_max, as_int=True),
         amber_max=_pos_num(svc, "amber_max", base.amber_max, as_int=True),
@@ -102,7 +107,7 @@ def _parse_policy_mapping(raw: dict[str, Any], base: ContextBudgetPolicy) -> Con
         consumed_by_warn=_pos_num(fin, "consumed_by_warn", base.consumed_by_warn, as_int=True),
         consumed_by_max=_pos_num(fin, "consumed_by_max", base.consumed_by_max, as_int=True),
         system_services_max=_pos_num(sys_cfg, "services_max", base.system_services_max, as_int=True),
-        counting_method=str(tok.get("method", base.counting_method) or base.counting_method),
+        counting_method=counting_method,
         bpe_encoding=str(tok.get("tokenizer", base.bpe_encoding) or base.bpe_encoding),
         divisor_code=_pos_num(divs, "code", base.divisor_code, as_int=False),
         divisor_structured=_pos_num(divs, "structured", base.divisor_structured, as_int=False),
@@ -135,7 +140,10 @@ def load_budget_policy(root: Path | str | None = None) -> ContextBudgetPolicy:
         pass
     if root is None:
         return base
-    repo_policy = Path(root).resolve() / POLICY_REL_PATH
+    resolved_root = Path(root).resolve()
+    repo_policy = resolved_root / POLICY_REL_PATH
+    if (repo_policy.exists() or repo_policy.is_symlink()) and not paths.is_within_root(repo_policy, resolved_root):
+        raise ValueError(f"context-budget policy escapes project root: {POLICY_REL_PATH}")
     if not repo_policy.is_file():
         return base
     return _parse_policy_mapping(_load_yaml_mapping(repo_policy.read_text(encoding="utf-8"), str(repo_policy)), base)
@@ -321,6 +329,23 @@ def _band_finding(
     return None
 
 
+def _count_external_inline_api_tokens(
+    index: service_catalog.CatalogIndex,
+    svc: service_catalog.ServiceRecord,
+    counted_files: set[Path],
+    policy: ContextBudgetPolicy,
+    prefer_bpe: bool,
+) -> int:
+    total = 0
+    for api_name in svc.provides_apis:
+        api = index.apis.get(api_name)
+        if api is None or api.definition_path is not None:
+            continue
+        if api.entity.source.resolve() not in counted_files and isinstance(api.entity.spec.get("definition"), str):
+            total += count_tokens(api.entity.spec["definition"], file_type="structured", policy=policy, prefer_bpe=prefer_bpe)
+    return total
+
+
 def evaluate_service_fit(
     index: service_catalog.CatalogIndex, service_name: str, *, policy: ContextBudgetPolicy | None = None, prefer_bpe: bool = True
 ) -> ServiceFitResult:
@@ -329,7 +354,9 @@ def evaluate_service_fit(
         raise service_catalog.CatalogError(f"unknown service '{service_name}'")
     cfg = policy or load_budget_policy(index.root)
     files = _collect_service_files(index, svc)
+    counted_files = {f.resolve() for f in files}
     svc_tokens = sum(count_file_tokens(f, policy=cfg, prefer_bpe=prefer_bpe) for f in files)
+    svc_tokens += _count_external_inline_api_tokens(index, svc, counted_files, cfg, prefer_bpe)
     pub_tokens = _count_public_surface(index, svc, cfg, prefer_bpe)
     fan_out, fan_in = len(svc.consumes_apis), len(svc.consumed_by_services)
     ref = ("component", svc.name)
