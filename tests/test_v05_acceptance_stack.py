@@ -105,15 +105,16 @@ class V05AcceptanceStackTests(unittest.TestCase):
         self.assertIn("telemetry disabled", err_buf.getvalue())
 
     def test_02_quota_falling_shrinks_parallel_concurrency_and_pauses(self) -> None:
-        for i in range(1, 5):
+        for i in range(1, 6):
             (self.repo / "cards" / f"ACC-Q{i}.md").write_text(
                 fx.ready_card(f"ACC-Q{i}", "accounts", [f"services/accounts/f{i}.py"], "python3 -c 'pass'"),
                 encoding="utf-8",
             )
         fx.git(self.repo, "add", ".")
-        fx.git(self.repo, "commit", "-q", "-m", "add 4 quota cards")
+        fx.git(self.repo, "commit", "-q", "-m", "add 5 quota cards")
 
-        levels = iter([60.0, 40.0, 20.0, 10.0, 10.0, 10.0, 10.0])
+        # Start at 40% (2 slots out of 4), drop to 20% (1 slot), then 10% (0 slots -> pause)
+        levels = iter([40.0, 40.0, 40.0, 20.0, 20.0, 10.0, 10.0, 10.0, 10.0])
 
         def falling_quota(family: str):
             pct = next(levels, 10.0)
@@ -126,6 +127,12 @@ class V05AcceptanceStackTests(unittest.TestCase):
         res = service_build.run_build(self.repo, "cards", runner=fx.ScriptedRunner(lambda r: fx.done_resp(r.model), fx.pass_verifier), config=cfg)
         self.assertEqual(res.status, "quota_pause")
         self.assertTrue(res.paused)
+        self.assertIsNotNone(res.schedule_result)
+        self.assertGreater(res.schedule_result.total_quota_wait_ms, 0)
+        self.assertEqual(res.schedule_result.concurrency_history[0], 2)
+        self.assertIn(0, res.schedule_result.concurrency_history)
+        where = telemetry_cli.build_where_report(telemetry.read_spans(self.tel_dir), by="stage")
+        self.assertGreater(where["waits_ms"]["quota_wait_ms"], 0)
 
     def test_03_mutation_unverified_c2_experiments_bench_integrate_and_antigravity_home(self) -> None:
         # Missing mutmut -> Unverified Surface (never silent pass)
@@ -201,6 +208,81 @@ class V05AcceptanceStackTests(unittest.TestCase):
         out = service_build.run_card_lifecycle(self.repo, spec, runner, config=cfg)
         self.assertEqual((out.status, out.failure_category), ("escalated", "tampering"))
         self.assertEqual(len(runner.verifier_reqs), 0)
+
+    def test_05_real_build_spans_mutation_strike_unverified_receipt_and_consumer_provider_parallel(self) -> None:
+        # 1. Mutation surviving mutants -> mutation_survived strike through service_build
+        (self.repo / "cards" / "BILL-MUT.md").write_text(
+            fx.ready_card("BILL-MUT", "billing", ["services/billing/fees.py"], "python3 -c 'pass'"),
+            encoding="utf-8",
+        )
+        fx.git(self.repo, "add", ".")
+        fx.git(self.repo, "commit", "-q", "-m", "add BILL-MUT")
+
+        def mut_fail(ctx: service_build_gates.GateContext) -> service_build_gates.GateOutcome:
+            p = ctx.log_dir / f"a{ctx.attempt}_mut.log"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("Mutation score 40.0% below threshold 70.0%\n", encoding="utf-8")
+            with telemetry.span("gate.mutation", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
+                sp.fail("mutation_survived", error_type="MutationScoreBelowThreshold", message="40% < 70%")
+            return service_build_gates.GateOutcome(
+                "gate.mutation", "failed", False, "mutation_survived", str(p),
+                service_build.cost_policy.build_gate_digest("gate.mutation", p, "Mutation score 40.0%"),
+            )
+
+        base_hooks = fx.ok_hooks()
+        mut_hooks = service_build_gates.GateHooks(
+            tests_fn=base_hooks.tests_fn, tampering_fn=base_hooks.tampering_fn,
+            contract_drift_fn=base_hooks.contract_drift_fn, repo_guard_diff_fn=base_hooks.repo_guard_diff_fn,
+            mutation_fn=mut_fail,
+        )
+        res_mut = service_build.run_build(
+            self.repo, "cards", runner=fx.ScriptedRunner(lambda r: fx.done_resp(r.model), fx.pass_verifier),
+            config=service_build.BuildConfig(cards_dir="cards", base_branch="main", max_attempts=1, quota_checker=fx.quota_fn(), gate_hooks=mut_hooks),
+        )
+        self.assertEqual(res_mut.outcomes["BILL-MUT"].failure_category, "mutation_survived")
+
+        # 2. Contract-drift boundary failure & missing mutmut surfaced in real Verification Receipt
+        (self.repo / "cards" / "ACC-PAR.md").write_text(
+            fx.ready_card("ACC-PAR", "accounts", ["services/accounts/par.py"], "python3 -c 'pass'"),
+            encoding="utf-8",
+        )
+        (self.repo / "cards" / "BILL-PAR.md").write_text(
+            fx.ready_card("BILL-PAR", "billing", ["services/billing/par.py"], "python3 -c 'pass'"),
+            encoding="utf-8",
+        )
+        fx.git(self.repo, "add", ".")
+        fx.git(self.repo, "commit", "-q", "-m", "add consumer + provider parallel cards")
+
+        def mut_unverified(ctx: service_build_gates.GateContext) -> service_build_gates.GateOutcome:
+            return service_build_gates.GateOutcome(
+                "gate.mutation", "unverified", True, unverified_surface="Mutation testing (mutmut not installed)",
+            )
+
+        par_hooks = service_build_gates.GateHooks(
+            tests_fn=base_hooks.tests_fn, tampering_fn=base_hooks.tampering_fn,
+            contract_drift_fn=base_hooks.contract_drift_fn, repo_guard_diff_fn=base_hooks.repo_guard_diff_fn,
+            mutation_fn=mut_unverified,
+        )
+        plan = service_build.build_plan(self.repo, "cards")
+        self.assertIn("ACC-PAR", plan.schedule.waves[0])
+        self.assertIn("BILL-PAR", plan.schedule.waves[0])
+        out_acc = service_build.run_card_lifecycle(
+            self.repo, plan.schedule.cards["ACC-PAR"],
+            fx.ScriptedRunner(lambda r: fx.done_resp(r.model), fx.pass_verifier),
+            config=service_build.BuildConfig(cards_dir="cards", base_branch="main", quota_checker=fx.quota_fn(), gate_hooks=par_hooks),
+        )
+        self.assertEqual(out_acc.status, "completed")
+        self.assertIn("mutmut not installed", Path(out_acc.receipt_path).read_text(encoding="utf-8"))
+
+        # 3. Validate EVERY real span emitted by service_build passes strict telemetry schema
+        real_spans = telemetry.read_spans(self.tel_dir)
+        self.assertTrue(real_spans)
+        for sp in real_spans:
+            self.assertEqual(telemetry.validate_span(sp), [])
+        where_stage = telemetry_cli.build_where_report(real_spans, by="stage")
+        self.assertTrue(any(row["key"] == "gate.mutation" for row in where_stage["funnel"]))
+        where_lever = telemetry_cli.build_where_report(real_spans, by="lever")
+        self.assertTrue(any("fresh_card_context" in row["key"] for row in where_lever["funnel"]))
 
 
 if __name__ == "__main__":
