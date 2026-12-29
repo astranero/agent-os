@@ -96,7 +96,7 @@ class HarnessAdapterAndSetupTests(unittest.TestCase):
             self.assertEqual(len(pre_hooks), 2)
             self.assertEqual(pre_hooks[0]["hooks"][0]["command"], "custom-user-hook.sh")
             self.assertEqual(len(list((claude_dir / "skills").glob("*/SKILL.md"))), 15)
-            self.assertEqual(len(list((claude_dir / "agents").glob("*.md"))), 7)
+            self.assertEqual(len(list((claude_dir / "agents").glob("*.md"))), 10)
             claude_md = (claude_dir / "CLAUDE.md").read_text(encoding="utf-8")
             self.assertIn("# My Personal Claude Rules", claude_md)
             self.assertIn(harness_templates.AGENTS_START_MARKER, claude_md)

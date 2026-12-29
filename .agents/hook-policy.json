@@ -1,5 +1,5 @@
 {
-  "digest": "29d25d85a7459bb4f167a2ec8d574d632fd4f2d6872bbd90af77765046a996c1",
+  "digest": "743a913e0044920c21dc9df2ad5f0ee0350357c7d375069049a084ec1b4d29d9",
   "never_grantable": [
     "approve_own_pull_request",
     "commit_to_paid_service",
@@ -67,6 +67,25 @@
         "downgrade_critical_finding",
         "merge_pull_request",
         "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "contract-retriever": {
+      "can": [
+        "read_issues",
+        "read_repository"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "push_feature_branch",
         "suppress_security_finding"
       ]
     },
@@ -170,6 +189,58 @@
         "implement_feature_code",
         "merge_pull_request",
         "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "service-coder": {
+      "can": [
+        "claim_ready_card",
+        "create_branch",
+        "implement_feature_code",
+        "open_draft_pull_request",
+        "push_feature_branch",
+        "read_issues",
+        "read_repository",
+        "run_contract_validator",
+        "run_coverage",
+        "run_dependency_scan",
+        "run_migration_checks",
+        "run_static_analysis",
+        "run_tests",
+        "update_own_pull_request"
+      ],
+      "cannot": [
+        "add_runtime_dependency",
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "suppress_security_finding"
+      ]
+    },
+    "service-verifier": {
+      "can": [
+        "approve_pull_request",
+        "comment_on_pull_request",
+        "read_issues",
+        "read_repository",
+        "request_changes"
+      ],
+      "cannot": [
+        "approve_own_pull_request",
+        "change_acceptance_criteria",
+        "change_architecture",
+        "commit_to_paid_service",
+        "disable_security_workflows",
+        "downgrade_critical_finding",
+        "implement_feature_code",
+        "merge_pull_request",
+        "modify_branch_protection",
+        "push_feature_branch",
         "suppress_security_finding"
       ]
     },

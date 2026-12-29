@@ -33,7 +33,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 - `.ai/` — Canonical principles (`v0.5.0`), roles, policies, templates, and workflows (do NOT delete).
 - `.agents/` — Compiled progressive-disclosure skills and Antigravity lifecycle hooks.
 - `tools/` & `tests/` — Validators, compilers, review-packet generators, and `unittest` suite.
-- **Roles (`.github/agents/*.md`):** `project-manager`, `architect`, `backend-developer`, `frontend-developer`, `test-engineer`, `reviewer`, `security-reviewer`.
+- **Roles (`.github/agents/*.md`):** `project-manager`, `architect`, `backend-developer`, `frontend-developer`, `test-engineer`, `reviewer`, `security-reviewer`, `service-coder`, `service-verifier`, `contract-retriever`.
 
 ## Progressive-Disclosure Skills
 
