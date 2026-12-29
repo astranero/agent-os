@@ -86,6 +86,66 @@ class MutationGateTests(unittest.TestCase):
             res_to = mutation_gate.run_mutation_gate(ts, base_ref="HEAD", timeout_s=5, card_id="TS-3")
         self.assertEqual((res_to.status, "timed out" in (res_to.unverified_surface or ""), telemetry.read_spans()[-1]["attributes"]["agent_os.failure_category"]), ("unverified", True, "timeout"))
 
+    def test_mutmut_multiline_progress_results_show_and_strict_matching(self) -> None:
+        repo = self._git_repo("src/calc.py", "def f(x):\n    return x\n", "def f(x):\n    if x < 0:\n        return 0\n    return x\n")
+        real_run = subprocess.run
+        progress = "⠋ 0/4  🎉 0  ⏰ 0  🤔 0  🙁 0\n⠋ 4/4  🎉 1  ⏰ 0  🤔 0  🙁 2\n"
+        results_out = "Survived 🙁 (2)\n---- src/calc.py (2) ----\n1, 2\n"
+        show_1 = "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -2,1 +2,1 @@\n-    if x < 0:\n+    if x <= 0:\n"
+        show_2 = "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1,1 +1,1 @@\n-def f(x):\n+def f(x=None):\n"
+        def fake_mutmut(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            if "mutmut" not in cmd[0]:
+                return real_run(cmd, **kw)
+            if cmd[1] == "run":
+                return subprocess.CompletedProcess(cmd, 2, progress, "")
+            if cmd[1] == "results":
+                return subprocess.CompletedProcess(cmd, 0, results_out, "")
+            if cmd[1:3] == ["show", "1"]:
+                return subprocess.CompletedProcess(cmd, 0, show_1, "")
+            if cmd[1:3] == ["show", "2"]:
+                return subprocess.CompletedProcess(cmd, 0, show_2, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch("shutil.which", return_value="/usr/local/bin/mutmut"), mock.patch("subprocess.run", side_effect=fake_mutmut):
+            res = mutation_gate.run_mutation_gate(repo, base_ref="HEAD", card_id="MM-1")
+        self.assertEqual((res.status, res.killed, res.survived, len(res.surviving_mutants)), ("failed", 1, 1, 1))
+        self.assertEqual((res.surviving_mutants[0].file, res.surviving_mutants[0].line), ("src/calc.py", 2))
+        self.assertIn("if x <= 0:", res.surviving_mutants[0].description)
+        bad_json = json.dumps({"mutants": [{"id": "z", "file": "src/calc.py", "line": 0, "status": "survived", "description": "no line"}, {"id": "o", "file": "other/calc.py", "line": 2, "status": "survived", "description": "wrong dir"}]})
+        self.assertEqual(mutation_gate._parse_mutmut_output(bad_json, {"calc.py": {2}}), (0, []))
+
+    def test_threshold_validation_multilang_auto_and_stryker_ranges(self) -> None:
+        repo = self._git_repo("src/calc.py", "def f(x):\n    return x\n", "def f(x):\n    if x < 0:\n        return 0\n    return x\n")
+        (repo / "src" / "types.d.ts").write_text("export type A = number;\n", encoding="utf-8")
+        (repo / "src" / "pay.ts").write_text("export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add ts"], cwd=repo, check=True)
+        (repo / "src" / "calc.py").write_text("def f(x):\n    if x <= 0:\n        return 0\n    return x\n", encoding="utf-8")
+        (repo / "src" / "types.d.ts").write_text("export type A = string;\n", encoding="utf-8")
+        (repo / "src" / "pay.ts").write_text("export const a = 10;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 50;\n", encoding="utf-8")
+        changed = mutation_gate.extract_changed_production_lines(repo, "HEAD")
+        self.assertNotIn("src/types.d.ts", changed)
+        self.assertEqual(changed["src/pay.ts"], {1, 5})
+        with self.assertRaises(ValueError):
+            mutation_gate.run_mutation_gate(repo, base_ref="HEAD", tool="bogus")
+        seen_cmds: list[list[str]] = []
+        real_run = subprocess.run
+        def fake_both(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            if "mutmut" in cmd[0]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"mutants": [{"id": "1", "file": "src/calc.py", "line": 2, "status": "killed", "description": "d"}]}), "")
+            if "stryker" in cmd[0]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": {"src/pay.ts": {"mutants": [{"id": "s1", "mutatorName": "Lit", "replacement": "0", "location": {"start": {"line": 1}}, "status": "Killed"}, {"id": "s2", "mutatorName": "Lit", "replacement": "0", "location": {"start": {"line": 5}}, "status": "Killed"}]}}}), "")
+            return real_run(cmd, **kw)
+        with mock.patch("shutil.which", side_effect=lambda name: f"/bin/{name}"), mock.patch("subprocess.run", side_effect=fake_both):
+            ok = mutation_gate.run_mutation_gate(repo, base_ref="HEAD", threshold=80)
+        self.assertEqual((ok.status, ok.threshold, ok.killed, ok.survived), ("passed", 0.80, 3, 0))
+        stryker_cmd = next(c for c in seen_cmds if "stryker" in c[0])
+        self.assertIn("src/pay.ts:1-1,src/pay.ts:5-5", stryker_cmd)
+        with mock.patch("shutil.which", side_effect=lambda name: "/bin/mutmut" if name == "mutmut" else None), mock.patch("subprocess.run", side_effect=fake_both):
+            partial = mutation_gate.run_mutation_gate(repo, base_ref="HEAD")
+        self.assertEqual(partial.status, "unverified")
+        self.assertIn("stryker not installed", partial.unverified_surface or "")
+
 
 if __name__ == "__main__":
     unittest.main()

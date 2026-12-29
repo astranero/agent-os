@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -21,10 +22,15 @@ from agent_os import telemetry
 DEFAULT_MIN_SCORE, DEFAULT_TIMEOUT_S = 0.70, 120
 _PY_EXTS, _JS_EXTS = frozenset({".py"}), frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
 _SKIP_DIRS = frozenset({"tests", "test", "__tests__", "node_modules", ".venv", "venv"})
-_TEST_SUFFIXES = ("_test.py", ".test.ts", ".spec.ts", ".test.js", ".spec.js", ".test.tsx", ".spec.tsx")
+_TEST_SUFFIXES = (
+    "_test.py", ".test.ts", ".spec.ts", ".test.js", ".spec.js",
+    ".test.tsx", ".spec.tsx", ".test.jsx", ".spec.jsx", ".test.mjs", ".spec.mjs",
+)
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _MUTMUT_LINE_RE = re.compile(r"^([^\s:]+\.py):(\d+):\s*(killed|survived)\b(?:\s*\(?([^)]*)\)?)?", re.IGNORECASE)
 _SUMMARY_RE = re.compile(r"(?:🎉\s*(\d+).*?🙁\s*(\d+))|(?:killed\s*[:=]\s*(\d+).*?survived\s*[:=]\s*(\d+))", re.IGNORECASE)
+_V3_SURVIVED_RE = re.compile(r"^(?:survived\s*:\s*(\S+)|(\S+?)\s*:\s*survived)\s*$", re.IGNORECASE)
+_MAX_MUTMUT_SHOW = 50
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,17 @@ class MutationResult:
     changed_files: tuple[str, ...] = ()
 
 
+def _normalize_threshold(raw: Any, *, strict: bool = False) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        if strict:
+            raise ValueError(f"invalid mutation threshold: {raw!r}")
+        return DEFAULT_MIN_SCORE
+    val = float(raw)
+    if strict and (val < 0.0 or val > 100.0):
+        raise ValueError(f"mutation threshold out of range [0, 100]: {raw!r}")
+    return min(1.0, max(0.0, val / 100.0 if val > 1.0 else val))
+
+
 def load_mutation_threshold(repo_root: Path | str) -> float:
     """Read minimum mutation score threshold from `.ai/policies/context-budget.yaml` (default 0.70)."""
     policy = Path(repo_root).expanduser().resolve() / ".ai" / "policies" / "context-budget.yaml"
@@ -65,17 +82,22 @@ def load_mutation_threshold(repo_root: Path | str) -> float:
     mut = data.get("mutation") if isinstance(data, dict) and isinstance(data.get("mutation"), dict) else {}
     gates = data.get("gates") if isinstance(data, dict) and isinstance(data.get("gates"), dict) else {}
     raw = mut.get("min_score", mut.get("threshold", gates.get("mutation_min_score")))
-    return DEFAULT_MIN_SCORE if isinstance(raw, bool) or not isinstance(raw, (int, float)) else min(1.0, max(0.0, float(raw) / 100.0 if float(raw) > 1.0 else float(raw)))
+    return _normalize_threshold(raw, strict=False)
 
 
 def _is_prod_file(rel: str) -> bool:
     p, low = Path(rel), Path(rel).name.lower()
-    return p.suffix.lower() in (_PY_EXTS | _JS_EXTS) and not ({s.lower() for s in p.parts} & _SKIP_DIRS) and not (low.startswith("test_") or low.endswith(_TEST_SUFFIXES) or low == "conftest.py")
+    if low.endswith(".d.ts") or p.suffix.lower() not in (_PY_EXTS | _JS_EXTS):
+        return False
+    if {s.lower() for s in p.parts} & _SKIP_DIRS:
+        return False
+    return not (low.startswith("test_") or low.endswith(_TEST_SUFFIXES) or low == "conftest.py")
 
 
 def parse_diff_changed_lines(diff_text: str) -> dict[str, set[int]]:
     """Parse `git diff -U0` output into `{rel_path: {1-based changed lines}}` for production files."""
-    changed, current = {}, None
+    changed: dict[str, set[int]] = {}
+    current: str | None = None
     for line in diff_text.splitlines():
         if line.startswith("+++ "):
             current = rel if line.startswith("+++ b/") and _is_prod_file(rel := line[6:].strip()) else None
@@ -91,7 +113,10 @@ def extract_changed_production_lines(repo_root: Path | str, base_ref: str = "HEA
     ref = str(base_ref or "").strip()
     if not ref or ref.startswith("-") or any(ch.isspace() for ch in ref):
         raise ValueError(f"invalid git base ref: {base_ref!r}")
-    proc = subprocess.run(["git", "diff", ref, "-U0", "--no-color"], cwd=str(Path(repo_root).resolve()), capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", ref, "-U0", "--no-color"],
+        cwd=str(Path(repo_root).resolve()), capture_output=True, text=True, timeout=30, check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"git diff failed (exit {proc.returncode})")
     return parse_diff_changed_lines(proc.stdout)
@@ -106,41 +131,176 @@ def _decode_json_dict(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _collect_mutants(items: list[tuple[str, str, int, str, str]], tool: str, changed: dict[str, set[int]]) -> tuple[int, list[SurvivingMutant]]:
+def _norm_rel_path(fpath: str, repo: Path | None) -> str:
+    raw = fpath.strip().replace("\\", "/")
+    if repo is not None and Path(raw).is_absolute():
+        try:
+            return Path(raw).resolve().relative_to(repo).as_posix()
+        except ValueError:
+            return raw
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw
+
+
+def _collect_mutants(
+    items: list[tuple[str, str, int, str, str]], tool: str, changed: dict[str, set[int]], repo: Path | None = None,
+) -> tuple[int, list[SurvivingMutant]]:
     killed, survivors = 0, []
     for mid, fpath, line, status, desc in items:
-        norm = fpath.replace("\\", "/").lstrip("./")
-        rel = next((k for k, ls in changed.items() if (norm == k or norm.endswith("/" + k)) and (line == 0 or line in ls)), None)
-        if rel is not None and status.lower() in ("killed", "timeout"):
+        norm = _norm_rel_path(fpath, repo)
+        lines = changed.get(norm)
+        if lines is None or line <= 0 or line not in lines:
+            continue
+        low = status.lower()
+        if low in ("killed", "timeout"):
             killed += 1
-        elif rel is not None and status.lower() in ("survived", "nocoverage"):
-            survivors.append(SurvivingMutant(mid, rel, line, desc or "mutant survived", tool))
+        elif low in ("survived", "nocoverage"):
+            survivors.append(SurvivingMutant(mid, norm, line, desc or "mutant survived", tool))
     return killed, survivors
 
 
-def _parse_stryker_json(raw: str, changed: dict[str, set[int]]) -> tuple[int, list[SurvivingMutant]] | None:
+def _parse_stryker_json(raw: str, changed: dict[str, set[int]], repo: Path | None = None) -> tuple[int, list[SurvivingMutant]] | None:
     obj = _decode_json_dict(raw)
     files = obj.get("files") if isinstance(obj, dict) else None
     if not isinstance(files, dict):
         return None
-    rows = [(str(m.get("id", "?")), str(fp), int(m.get("location", {}).get("start", {}).get("line", 0)), str(m.get("status", "")), f"{m.get('mutatorName', 'Mutator')}: {m.get('replacement', '')}".strip(": ")) for fp, fd in files.items() if isinstance(fd, dict) for m in fd.get("mutants", []) if isinstance(m, dict)]
-    return _collect_mutants(rows, "stryker", changed)
+    rows = [
+        (str(m.get("id", "?")), str(fp), int(m.get("location", {}).get("start", {}).get("line", 0)),
+         str(m.get("status", "")), f"{m.get('mutatorName', 'Mutator')}: {m.get('replacement', '')}".strip(": "))
+        for fp, fd in files.items() if isinstance(fd, dict)
+        for m in fd.get("mutants", []) if isinstance(m, dict)
+    ]
+    return _collect_mutants(rows, "stryker", changed, repo)
 
 
-def _parse_mutmut_text(stdout: str, changed: dict[str, set[int]]) -> tuple[int, list[SurvivingMutant]] | None:
-    rows = [(f"{m.group(1)}:{m.group(2)}", m.group(1), int(m.group(2)), m.group(3), (m.group(4) or "").strip()) for ln in stdout.splitlines() if (m := _MUTMUT_LINE_RE.match(ln.strip()))]
-    if rows:
-        return _collect_mutants(rows, "mutmut", changed)
-    if m := _SUMMARY_RE.search(stdout):
-        return int(m.group(1) or m.group(3)), [SurvivingMutant(f"mutmut-{i + 1}", next(iter(changed), ""), 0, "mutant survived", "mutmut") for i in range(int(m.group(2) or m.group(4)))]
-    return None
+def _parse_mutmut_summary_counts(stdout: str) -> tuple[int, int] | None:
+    matches = list(_SUMMARY_RE.finditer(stdout))
+    if not matches:
+        return None
+    last = matches[-1]
+    return int(last.group(1) or last.group(3)), int(last.group(2) or last.group(4))
 
 
-def _parse_mutmut_output(stdout: str, changed: dict[str, set[int]]) -> tuple[int, list[SurvivingMutant]] | None:
+def _parse_mutmut_structured(stdout: str, changed: dict[str, set[int]], repo: Path | None = None) -> tuple[int, list[SurvivingMutant]] | None:
     obj = _decode_json_dict(stdout)
     if obj and isinstance(obj.get("mutants"), list):
-        return _collect_mutants([(str(i.get("id", "?")), str(i.get("file", "")), int(i.get("line", 0)), str(i.get("status", "")), str(i.get("description", ""))) for i in obj["mutants"] if isinstance(i, dict)], "mutmut", changed)
-    return _parse_mutmut_text(stdout, changed)
+        rows = [
+            (str(i.get("id", "?")), str(i.get("file", "")), int(i.get("line", 0)),
+             str(i.get("status", "")), str(i.get("description", "")))
+            for i in obj["mutants"] if isinstance(i, dict)
+        ]
+        return _collect_mutants(rows, "mutmut", changed, repo)
+    text_rows = [
+        (f"{m.group(1)}:{m.group(2)}", m.group(1), int(m.group(2)), m.group(3), (m.group(4) or "").strip())
+        for ln in stdout.splitlines() if (m := _MUTMUT_LINE_RE.match(ln.strip()))
+    ]
+    return _collect_mutants(text_rows, "mutmut", changed, repo) if text_rows else None
+
+
+def _parse_mutmut_output(stdout: str, changed: dict[str, set[int]], repo: Path | None = None) -> tuple[int, list[SurvivingMutant]] | None:
+    structured = _parse_mutmut_structured(stdout, changed, repo)
+    if structured is not None:
+        return structured
+    counts = _parse_mutmut_summary_counts(stdout)
+    if counts is None:
+        return None
+    killed, survived = counts
+    return killed, [SurvivingMutant(f"mutmut-{i + 1}", next(iter(changed), ""), 0, "mutant survived", "mutmut") for i in range(survived)]
+
+
+def _expand_id_tokens(line: str) -> list[str]:
+    ids: list[str] = []
+    for tok in re.split(r"[,\s]+", line.strip()):
+        if re.fullmatch(r"\d+", tok):
+            ids.append(tok)
+        elif m := re.fullmatch(r"(\d+)-(\d+)", tok):
+            lo, hi = int(m.group(1)), int(m.group(2))
+            ids.extend(str(n) for n in range(lo, min(hi, lo + _MAX_MUTMUT_SHOW) + 1))
+    return ids
+
+
+def _parse_mutmut_results_ids(text: str) -> list[str]:
+    ids: list[str] = []
+    in_survived = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if m := _V3_SURVIVED_RE.match(line):
+            ids.append(m.group(1) or m.group(2))
+            continue
+        low = line.lower()
+        if low.startswith("survived"):
+            in_survived = True
+            continue
+        if in_survived and (low.startswith(("killed", "timeout", "suspicious", "skipped", "incompetent"))):
+            in_survived = False
+        elif in_survived and not line.startswith("----"):
+            ids.extend(_expand_id_tokens(line))
+    return ids[:_MAX_MUTMUT_SHOW]
+
+
+def _first_diff_line(lines: list[str], prefix: str, skip: str) -> str:
+    for raw in lines:
+        if raw.startswith(prefix) and not raw.startswith(skip):
+            return raw[1:].strip()
+    return ""
+
+
+def _parse_mutmut_show(mutant_id: str, diff_text: str) -> tuple[str, str, int, str, str] | None:
+    lines = diff_text.splitlines()
+    fpath, line = "", 0
+    for raw in lines:
+        if raw.startswith("+++ "):
+            cand = raw[4:].strip().split("\t", 1)[0]
+            fpath = "" if cand == "/dev/null" else cand.removeprefix("b/")
+        elif m := _HUNK_RE.match(raw):
+            line = int(m.group(1))
+    if not fpath or line <= 0:
+        return None
+    old_ln = _first_diff_line(lines, "-", "--- ")
+    new_ln = _first_diff_line(lines, "+", "+++ ")
+    return (mutant_id, fpath, line, "survived", f"{old_ln} -> {new_ln}".strip(" ->") or "mutant survived")
+
+
+def _query_mutmut_survivors(
+    repo: Path, binary: str, env: dict[str, str], scoped: dict[str, set[int]], deadline: float,
+) -> list[SurvivingMutant] | None:
+    rem = max(1.0, deadline - time.monotonic())
+    res_proc = subprocess.run([binary, "results"], cwd=str(repo), env=env, capture_output=True, text=True, timeout=rem, check=False)
+    ids = _parse_mutmut_results_ids(res_proc.stdout)
+    if not ids:
+        return None
+    rows: list[tuple[str, str, int, str, str]] = []
+    for mid in ids:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise subprocess.TimeoutExpired([binary, "show", mid], 0)
+        show = subprocess.run([binary, "show", mid], cwd=str(repo), env=env, capture_output=True, text=True, timeout=rem, check=False)
+        if parsed := _parse_mutmut_show(mid, show.stdout):
+            rows.append(parsed)
+    return _collect_mutants(rows, "mutmut", scoped, repo)[1] if rows else None
+
+
+def _contiguous_ranges(lines: set[int]) -> list[tuple[int, int]]:
+    ordered = sorted(lines)
+    if not ordered:
+        return []
+    ranges: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for ln in ordered[1:]:
+        if ln == prev + 1:
+            prev = ln
+        else:
+            ranges.append((start, prev))
+            start = prev = ln
+    ranges.append((start, prev))
+    return ranges
+
+
+def _stryker_mutate_arg(scoped: dict[str, set[int]]) -> str:
+    return ",".join(f"{f}:{lo}-{hi}" for f, ls in sorted(scoped.items()) for lo, hi in _contiguous_ranges(ls))
 
 
 def format_mutation_digest(result: MutationResult) -> str:
@@ -151,21 +311,53 @@ def format_mutation_digest(result: MutationResult) -> str:
     return "\n".join([head, *(f"- {m.file}:{m.line} [id={m.mutant_id}]: {m.description}" for m in result.surviving_mutants[:20])])
 
 
-def _exec_mutation_tool(repo: Path, tool: str, binary: str, scoped: dict[str, set[int]], timeout_s: int) -> tuple[int, list[SurvivingMutant]] | None:
+def _exec_mutation_tool(repo: Path, tool: str, binary: str, scoped: dict[str, set[int]], deadline: float) -> tuple[int, list[SurvivingMutant]] | None:
     env = telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    rem = max(1.0, deadline - time.monotonic())
     with tempfile.TemporaryDirectory(prefix="agent-os-mut-") as tmp:
         rep = Path(tmp) / "mutation.json"
-        cmd = [binary, "run", "--paths-to-mutate", ",".join(sorted(scoped))] if tool == "mutmut" else [binary, "run", "--mutate", ",".join(f"{f}:{min(ls)}-{max(ls)}" for f, ls in sorted(scoped.items())), "--reporters", "json", "--jsonReporter.fileName", str(rep)]
-        proc = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, timeout=max(1, int(timeout_s)), check=False)
-        return _parse_stryker_json(rep.read_text(encoding="utf-8") if rep.is_file() else proc.stdout, scoped) if tool == "stryker" else _parse_mutmut_output(proc.stdout, scoped)
+        cmd = (
+            [binary, "run", "--paths-to-mutate", ",".join(sorted(scoped))]
+            if tool == "mutmut"
+            else [binary, "run", "--mutate", _stryker_mutate_arg(scoped), "--reporters", "json", "--jsonReporter.fileName", str(rep)]
+        )
+        proc = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, timeout=rem, check=False)
+        if tool == "stryker":
+            return _parse_stryker_json(rep.read_text(encoding="utf-8") if rep.is_file() else proc.stdout, scoped, repo)
+        structured = _parse_mutmut_structured(proc.stdout, scoped, repo)
+        if structured is not None:
+            return structured
+        counts = _parse_mutmut_summary_counts(proc.stdout)
+        if counts is None:
+            return None
+        killed, survived = counts
+        if survived > 0:
+            queried = _query_mutmut_survivors(repo, binary, env, scoped, deadline)
+            if queried is not None:
+                return killed, queried
+        return killed, [SurvivingMutant(f"mutmut-{i + 1}", next(iter(scoped), ""), 0, "mutant survived", "mutmut") for i in range(survived)]
 
 
-def _resolve_target(repo: Path, changed: dict[str, set[int]], tool: str) -> tuple[str, dict[str, set[int]], str | None]:
+def _tool_binary(repo: Path, chosen: str) -> str | None:
+    local_s = repo / "node_modules" / ".bin" / "stryker"
+    return str(local_s) if (chosen == "stryker" and local_s.is_file()) else shutil.which(chosen)
+
+
+def _resolve_targets(repo: Path, changed: dict[str, set[int]], tool: str) -> list[tuple[str, dict[str, set[int]], str | None]]:
+    if tool not in ("auto", "mutmut", "stryker"):
+        raise ValueError(f"unsupported mutation tool: {tool!r} (expected 'auto', 'mutmut', or 'stryker')")
     py_map = {k: v for k, v in changed.items() if Path(k).suffix.lower() in _PY_EXTS}
     js_map = {k: v for k, v in changed.items() if Path(k).suffix.lower() in _JS_EXTS}
-    chosen, scoped = ("mutmut", py_map) if (tool == "mutmut" or (tool == "auto" and py_map)) else ("stryker", js_map)
-    local_s = repo / "node_modules" / ".bin" / "stryker"
-    return chosen, scoped, str(local_s) if (chosen == "stryker" and local_s.is_file()) else shutil.which(chosen)
+    if tool == "mutmut":
+        return [("mutmut", py_map, _tool_binary(repo, "mutmut"))] if py_map else []
+    if tool == "stryker":
+        return [("stryker", js_map, _tool_binary(repo, "stryker"))] if js_map else []
+    targets: list[tuple[str, dict[str, set[int]], str | None]] = []
+    if py_map:
+        targets.append(("mutmut", py_map, _tool_binary(repo, "mutmut")))
+    if js_map:
+        targets.append(("stryker", js_map, _tool_binary(repo, "stryker")))
+    return targets
 
 
 def _unverified(sp: telemetry.Span, tool: str, min_score: float, surf: str, elapsed: int, files: tuple[str, ...] = ()) -> MutationResult:
@@ -183,27 +375,45 @@ def _score_result(sp: telemetry.Span, chosen: str, min_score: float, parsed: tup
     return res
 
 
+def _run_targets(
+    sp: telemetry.Span, repo: Path, targets: list[tuple[str, dict[str, set[int]], str | None]],
+    min_score: float, timeout_s: int, start: float,
+) -> MutationResult:
+    ms = lambda: int((time.monotonic() - start) * 1000)
+    label = "+".join(t[0] for t in targets)
+    all_files = tuple(sorted({f for _, sc, _ in targets for f in sc}))
+    missing = [t[0] for t in targets if not t[2]]
+    if missing:
+        return _unverified(sp, label, min_score, f"Mutation testing ({', '.join(missing)} not installed)", ms(), all_files)
+    deadline, killed, survivors = start + max(1, int(timeout_s)), 0, []
+    for chosen, scoped, binary in targets:
+        try:
+            parsed = _exec_mutation_tool(repo, chosen, str(binary), scoped, deadline)
+        except subprocess.TimeoutExpired:
+            surf = f"Mutation testing ({chosen} timed out after {timeout_s}s)"
+            sp.fail("timeout", error_type="TimeoutExpired", message=surf)
+            return replace(_unverified(sp, label, min_score, surf, ms(), all_files), failure_digest=surf)
+        if parsed is None:
+            surf = f"Mutation testing ({chosen} produced no parseable results)"
+            sp.fail("infra", error_type="MutationParseError", message=surf)
+            return replace(_unverified(sp, label, min_score, surf, ms(), all_files), failure_digest=surf)
+        killed += parsed[0]
+        survivors.extend(parsed[1])
+    return _score_result(sp, label, min_score, (killed, survivors), ms(), all_files)
+
+
 def run_mutation_gate(repo_root: Path | str, *, base_ref: str = "HEAD", tool: str = "auto", timeout_s: int = DEFAULT_TIMEOUT_S, threshold: float | None = None, **span_attrs: Any) -> MutationResult:
     """Run diff-scoped mutation testing on changed production lines and emit `gate.mutation` span."""
     repo, start = Path(repo_root).expanduser().resolve(), time.monotonic()
-    min_score, ms = (load_mutation_threshold(repo) if threshold is None else float(threshold)), (lambda: int((time.monotonic() - start) * 1000))
+    min_score = load_mutation_threshold(repo) if threshold is None else _normalize_threshold(threshold, strict=True)
+    if tool not in ("auto", "mutmut", "stryker"):
+        raise ValueError(f"unsupported mutation tool: {tool!r} (expected 'auto', 'mutmut', or 'stryker')")
     with telemetry.span("gate.mutation", **span_attrs) as sp:
         try:
             changed = extract_changed_production_lines(repo, base_ref)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            return _unverified(sp, "none", min_score, f"Mutation testing (git diff unavailable: {exc})", ms())
-        chosen, scoped, binary = _resolve_target(repo, changed, tool)
-        if not scoped:
-            return MutationResult("passed", chosen, 1.0, min_score, 0, 0, (), None, "", ms())
-        files = tuple(sorted(scoped))
-        if not binary:
-            return _unverified(sp, chosen, min_score, f"Mutation testing ({chosen} not installed)", ms(), files)
-        try:
-            parsed = _exec_mutation_tool(repo, chosen, binary, scoped, timeout_s)
-        except subprocess.TimeoutExpired:
-            sp.fail("timeout", error_type="TimeoutExpired", message=(surf := f"Mutation testing ({chosen} timed out after {timeout_s}s)"))
-            return replace(_unverified(sp, chosen, min_score, surf, ms(), files), failure_digest=surf)
-        if parsed is None:
-            sp.fail("infra", error_type="MutationParseError", message=(surf := f"Mutation testing ({chosen} produced no parseable results)"))
-            return replace(_unverified(sp, chosen, min_score, surf, ms(), files), failure_digest=surf)
-        return _score_result(sp, chosen, min_score, parsed, ms(), files)
+            return _unverified(sp, "none", min_score, f"Mutation testing (git diff unavailable: {exc})", int((time.monotonic() - start) * 1000))
+        targets = _resolve_targets(repo, changed, tool)
+        if not targets:
+            return MutationResult("passed", tool if tool != "auto" else "none", 1.0, min_score, 0, 0, (), None, "", int((time.monotonic() - start) * 1000))
+        return _run_targets(sp, repo, targets, min_score, timeout_s, start)
