@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
 import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -58,13 +61,38 @@ def validate_diff_base(ref: str | None) -> str | None:
 _valid_ref = validate_diff_base
 
 
+_ORIG_RUN_CMD = _run_cmd
+_FEATURE_CACHE_LOCK = threading.Lock()
+_FEATURE_CACHE: dict[tuple[str, int, int, str], bool] = {}
+
+
+def _feature_cache_key(binary: str, feature: str) -> tuple[str, int, int, str] | None:
+    if _run_cmd is not _ORIG_RUN_CMD:
+        return None
+    try:
+        resolved = Path(binary).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (str(resolved), st.st_mtime_ns, st.st_size, feature)
+
+
 def _probe_feature(binary: str, feature: str, cwd: Path, timeout_s: int) -> bool:
+    cache_key = _feature_cache_key(binary, feature)
+    if cache_key is not None:
+        with _FEATURE_CACHE_LOCK:
+            if cache_key in _FEATURE_CACHE:
+                return _FEATURE_CACHE[cache_key]
     sub = "contracts" if feature == "contracts_catalog" else "test-tampering"
     rc, out, err, _, timed_out = _run_cmd([binary, sub, "--help"], cwd, timeout_s)
     combined = f"{out}\n{err}"
-    if timed_out or rc != 0 or "unknown command" in combined.lower():
-        return False
-    return ("--catalog" in combined and "--base" in combined) if feature == "contracts_catalog" else ("--base" in combined)
+    supported = False if (timed_out or rc != 0 or "unknown command" in combined.lower()) else (
+        ("--catalog" in combined and "--base" in combined) if feature == "contracts_catalog" else ("--base" in combined)
+    )
+    if cache_key is not None and not timed_out:
+        with _FEATURE_CACHE_LOCK:
+            _FEATURE_CACHE[cache_key] = supported
+    return supported
 
 
 def detect_repo_guard_features(binary: str | None = None, *, cwd: Path | None = None, timeout_s: int = 10) -> dict[str, bool]:
@@ -212,18 +240,29 @@ def classify_repo_guard_failure(result: dict[str, Any]) -> str:
     return next((cat for tok, cat in _RG_CATEGORY_MAP if tok in cats), "infra")
 
 
+def _execute_gate_tasks(
+    tasks: list[tuple[str, Callable[[], dict[str, Any]]]],
+) -> list[tuple[str, dict[str, Any]]]:
+    if len(tasks) <= 1:
+        return [(key, fn()) for key, fn in tasks]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futs = [(key, pool.submit(contextvars.copy_context().run, fn)) for key, fn in tasks]
+        return [(key, fut.result()) for key, fut in futs]
+
+
 def attach_extra_gates(
     binary: str, repo_root: Path, result: dict[str, Any], diff_base: str | None, timeout_s: int,
     summary_fn: Callable[[dict[str, Any]], str],
 ) -> None:
-    """Attach feature-detected contract-drift and test-tampering gates to a check result."""
+    """Attach feature-detected contract-drift and test-tampering gates concurrently."""
     unverified: list[str] = []
     failed_gates: list[str] = []
-    pairs = [
-        *([] if not (repo_root / "catalog-info.yaml").is_file() else [("contract_drift", run_contract_drift_check(repo_root, diff_base=diff_base, timeout_s=timeout_s, binary=binary))]),
-        *([] if not diff_base else [("test_tampering", run_test_tampering_check(repo_root, diff_base=diff_base, timeout_s=timeout_s, binary=binary))]),
-    ]
-    for key, gate in pairs:
+    tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
+    if (repo_root / "catalog-info.yaml").is_file():
+        tasks.append(("contract_drift", lambda: run_contract_drift_check(repo_root, diff_base=diff_base, timeout_s=timeout_s, binary=binary)))
+    if diff_base:
+        tasks.append(("test_tampering", lambda: run_test_tampering_check(repo_root, diff_base=diff_base, timeout_s=timeout_s, binary=binary)))
+    for key, gate in _execute_gate_tasks(tasks):
         result[key] = gate
         result["duration_ms"] = int(result.get("duration_ms", 0)) + int(gate.get("duration_ms", 0))
         if gate.get("unverified_surface"):
@@ -234,8 +273,7 @@ def attach_extra_gates(
     if unverified:
         result["unverified_surface"] = unverified
     if failed_gates:
-        tags = " · ".join(f"{g}=FAIL" for g in failed_gates)
-        result["summary"] = f"{summary_fn(result)} · {tags}"
+        result["summary"] = f"{summary_fn(result)} · {' · '.join(f'{g}=FAIL' for g in failed_gates)}"
 
 
 def render_extra_gates_markdown(rg_info: dict[str, Any]) -> list[str]:

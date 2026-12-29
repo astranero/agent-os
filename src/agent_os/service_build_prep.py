@@ -105,17 +105,54 @@ def _read_snapshot_content(repo_root: Path, ref: str, rel: str) -> str | None:
     return disk.read_text(encoding="utf-8", errors="replace")[:16_000] if disk.is_file() else None
 
 
+def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str]:
+    """Read multiple `<ref>:<rel>` blobs in one `git cat-file --batch` subprocess."""
+    if not rels:
+        return {}
+    stdin_bytes = ("\n".join(f"{ref}:{rel}" for rel in rels) + "\n").encode("utf-8")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    buf, pos, total = proc.stdout, 0, len(proc.stdout)
+    out: dict[str, str] = {}
+    for rel in rels:
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = buf[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        parts = header.split()
+        if len(parts) >= 2 and parts[-1] == "missing":
+            continue
+        if len(parts) < 3 or not parts[2].isdigit():
+            break
+        size = int(parts[2])
+        raw = buf[pos : pos + size]
+        pos = min(total, pos + size + 1)
+        if parts[1] == "blob":
+            out[rel] = raw[:65536].decode("utf-8", errors="replace")[:16_000]
+    return out
+
+
 def read_service_files_snapshot(repo_root: Path, service: str | None, ref: str) -> tuple[tuple[str, str], ...]:
     """Read byte-stable target-service files at git `ref`, excluding `PROGRESS.md` and lockfiles."""
     if not service:
         return ()
     prefix = f"services/{service}"
+    wanted = [
+        rel for rel in _list_service_paths(repo_root, prefix, ref)
+        if (sub := Path(rel).relative_to(prefix)).name != "PROGRESS.md" and not context_fit.is_excluded_path(sub)
+    ]
+    batched = _batch_git_show(repo_root, ref, wanted)
     files: list[tuple[str, str]] = []
-    for rel in _list_service_paths(repo_root, prefix, ref):
-        sub = Path(rel).relative_to(prefix)
-        if sub.name == "PROGRESS.md" or context_fit.is_excluded_path(sub):
-            continue
-        if (content := _read_snapshot_content(repo_root, ref, rel)) is not None:
+    for rel in wanted:
+        content = batched.get(rel)
+        if content is None:
+            disk = repo_root / rel
+            content = disk.read_text(encoding="utf-8", errors="replace")[:16_000] if disk.is_file() else None
+        if content is not None:
             files.append((rel, content))
     return tuple(files)
 

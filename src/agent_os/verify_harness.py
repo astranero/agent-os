@@ -20,8 +20,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import contextvars
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -252,8 +255,21 @@ def _governance_summary(name: str, code: int, combined: str) -> str:
     return lines[-1]
 
 
+def _run_one_governance_check(root: Path, name: str, cmd: list[str]) -> CheckResult:
+    with telemetry.span(f"gate.{name}") as sp:
+        code, stdout, stderr, elapsed_ms = verify_diff_audit.run_subprocess(cmd, root)
+        combined = "\n".join(part for part in (stdout, stderr) if part)
+        summary = _governance_summary(name, code, combined)
+        if code != 0:
+            sp.fail(_governance_failure_category(name, combined), error_type="GovernanceCheckFailed", message=summary)
+    return CheckResult(
+        name, " ".join(Path(c).name if i == 1 else c for i, c in enumerate(cmd)),
+        "PASS" if code == 0 else "FAIL", code, elapsed_ms, summary,
+    )
+
+
 def run_governance_checks(root: Path) -> list[CheckResult]:
-    """Run all applicable Agent OS governance, drift, rules, and security checks."""
+    """Run all applicable Agent OS governance, drift, rules, and security checks concurrently."""
     cmd_for = lambda mod: _resolve_tool_cmd(root, mod)
     specs: list[tuple[str, bool, list[str]]] = [
         ("constitution", (root / ".ai").is_dir(), [*cmd_for("validate_constitution"), str(root / ".ai")]),
@@ -263,21 +279,26 @@ def run_governance_checks(root: Path) -> list[CheckResult]:
         ("agent-surface-audit", True, [*cmd_for("audit_agent_surface"), "--root", str(root)]),
         ("service-catalog", (root / "catalog-info.yaml").is_file(), [sys.executable, "-m", "agent_os.catalog_query", "validate", "--fit", "--root", str(root)]),
     ]
-    results: list[CheckResult] = []
-    for name, applicable, cmd in specs:
+    slots: list[CheckResult | None] = [None] * len(specs)
+    active: list[tuple[int, str, list[str]]] = []
+    for idx, (name, applicable, cmd) in enumerate(specs):
         if not applicable:
-            results.append(CheckResult(name, " ".join(cmd[1:]), "SKIP", 0, 0, "not applicable"))
-            continue
-        with telemetry.span(f"gate.{name}") as sp:
-            code, stdout, stderr, elapsed_ms = verify_diff_audit.run_subprocess(cmd, root)
-            combined = "\n".join(part for part in (stdout, stderr) if part)
-            summary = _governance_summary(name, code, combined)
-            if code != 0:
-                sp.fail(_governance_failure_category(name, combined), error_type="GovernanceCheckFailed", message=summary)
-        results.append(
-            CheckResult(name, " ".join(Path(c).name if i == 1 else c for i, c in enumerate(cmd)), "PASS" if code == 0 else "FAIL", code, elapsed_ms, summary)
-        )
-    return results
+            slots[idx] = CheckResult(name, " ".join(cmd[1:]), "SKIP", 0, 0, "not applicable")
+        else:
+            active.append((idx, name, cmd))
+    if len(active) > 1:
+        workers = min(len(active), max(2, os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                idx: pool.submit(contextvars.copy_context().run, _run_one_governance_check, root, name, cmd)
+                for idx, name, cmd in active
+            }
+            for idx, fut in futs.items():
+                slots[idx] = fut.result()
+    elif len(active) == 1:
+        idx, name, cmd = active[0]
+        slots[idx] = _run_one_governance_check(root, name, cmd)
+    return [r for r in slots if r is not None]
 
 
 def run_repo_guard(
