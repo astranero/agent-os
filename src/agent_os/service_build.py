@@ -329,11 +329,13 @@ def _finalize_passing_attempt(
         dest_rel = f"services/{st.card.service}/tests/acceptance/{st.card.card_id}" if st.card.service else f"tests/acceptance/{st.card.card_id}"
         holdout.promote_holdout_tests(st.holdout_path, st.worktree, dest_rel)
     out = passed.coder_resp.structured_output or {}
-    service_build_gates.append_progress_note(st.worktree, st.card.service, st.card.card_id, str(out.get("progress_note") or out.get("summary") or "Completed."))
-    service_build_prep.commit_worktree_changes(st.worktree, st.card.card_id, st.card.service)
+    summary = str(out.get("progress_note") or out.get("summary") or "Completed.")
     merged_sha: str | None = None
     if merge_queue is not None and not cfg.skip_merge:
-        mres = merge_queue.merge(st.worktree, card_id=st.card.card_id, branch=st.run.get("branch"), service=st.card.service)
+        mres = service_build_prep.merge_with_progress(
+            merge_queue, st.worktree, (st.card.card_id, st.card.service, st.run.get("branch"), summary),
+            service_build_gates.append_progress_note,
+        )
         if not mres.merged:
             log_p = st.log_dir / f"attempt{attempt}_merge.log"
             log_p.parent.mkdir(parents=True, exist_ok=True)
@@ -341,6 +343,9 @@ def _finalize_passing_attempt(
             st.last_digest = cost_policy.build_gate_digest("merge_queue", log_p, f"{mres.reason}\n{mres.detail}")
             return _record_strike(st, attempt, "test_fail" if mres.reason == "gate_failed" else "infra", st.last_digest.summary_text, passed.coder_resp.usage)
         merged_sha = mres.merged_sha
+    else:
+        service_build_gates.append_progress_note(st.worktree, st.card.service, st.card.card_id, summary)
+        service_build_prep.commit_worktree_changes(st.worktree, st.card.card_id, st.card.service)
     receipt_path = service_build_gates.write_verification_receipt(
         st.log_dir / "verification-receipt.md", card_id=st.card.card_id, service=st.card.service,
         gate_result=passed.gate_res, review_result=passed.review_res,

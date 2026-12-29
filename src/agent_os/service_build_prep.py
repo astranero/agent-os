@@ -164,3 +164,26 @@ def commit_worktree_changes(wt: Path, card_id: str, service: str | None) -> None
     git(wt, "add", "-A", "--", ".", ":!.agent-os")
     if git(wt, "diff", "--cached", "--name-only").stdout.strip():
         git(wt, "commit", "-m", f"feat({service or 'repo'}): complete {card_id}")
+
+
+def merge_with_progress(
+    merge_queue: parallel_scheduler.MergeQueue,
+    wt: Path,
+    card_meta: tuple[str, str | None, str | None, str],
+    progress_fn: Callable[[Path, str | None, str, str], Any],
+) -> parallel_scheduler.MergeResult:
+    """Commit card edits and run serial MergeQueue, appending `PROGRESS.md` inside the merge lock."""
+    card_id, service, branch, summary = card_meta
+    commit_worktree_changes(wt, card_id, service)
+    user_regen = merge_queue.regenerate_fn
+
+    def _regen(target: Path) -> None:
+        progress_fn(target, service, card_id, summary)
+        if user_regen is not None:
+            user_regen(target)
+
+    opts = parallel_scheduler.MergeOptions(
+        base_branch=merge_queue.base_branch, branch=branch, service=service,
+        reverify_fn=merge_queue.reverify_fn, regenerate_fn=_regen,
+    )
+    return parallel_scheduler.merge_completed_worktree(merge_queue.repo_root, wt, card_id=card_id, options=opts)
