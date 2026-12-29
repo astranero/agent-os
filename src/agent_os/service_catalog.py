@@ -19,48 +19,18 @@ import yaml
 
 from agent_os import paths
 from agent_os.service_catalog_schema import (
-    API_TYPES,
-    API_VERSION,
-    BASE_URL_ENV_ANNOTATION,
-    DEFAULT_CATALOG_FILE,
-    DEFAULT_TOPOLOGY,
-    ENV_VAR_PATTERN,
-    H2_HEADING_PATTERN,
-    MAX_NAME_LENGTH,
-    NAME_PATTERN,
-    README_REQUIRED_SECTIONS,
-    SUPPORTED_KINDS,
-    SUPPORTED_TOPOLOGIES,
-    TOPOLOGY_ANNOTATION,
-    CatalogError,
-    CatalogIssue,
-    is_nonempty_str,
-    parse_entity_ref,
-    validate_document,
+    API_TYPES, API_VERSION, BASE_URL_ENV_ANNOTATION, DEFAULT_CATALOG_FILE, DEFAULT_TOPOLOGY,
+    ENV_VAR_PATTERN, H2_HEADING_PATTERN, MAX_NAME_LENGTH, NAME_PATTERN, README_REQUIRED_SECTIONS,
+    SUPPORTED_KINDS, SUPPORTED_TOPOLOGIES, TOPOLOGY_ANNOTATION,
+    CatalogError, CatalogIssue, is_nonempty_str, parse_entity_ref, validate_document,
 )
 
 __all__ = [
-    "API_TYPES",
-    "API_VERSION",
-    "BASE_URL_ENV_ANNOTATION",
-    "DEFAULT_CATALOG_FILE",
-    "DEFAULT_TOPOLOGY",
-    "ENV_VAR_PATTERN",
-    "H2_HEADING_PATTERN",
-    "MAX_NAME_LENGTH",
-    "NAME_PATTERN",
-    "README_REQUIRED_SECTIONS",
-    "SUPPORTED_KINDS",
-    "SUPPORTED_TOPOLOGIES",
-    "TOPOLOGY_ANNOTATION",
-    "Catalog",
-    "CatalogError",
-    "CatalogIssue",
-    "Entity",
-    "load_catalog",
-    "parse_entity_ref",
-    "validate_catalog",
-    "validate_document",
+    "API_TYPES", "API_VERSION", "BASE_URL_ENV_ANNOTATION", "DEFAULT_CATALOG_FILE",
+    "DEFAULT_TOPOLOGY", "ENV_VAR_PATTERN", "H2_HEADING_PATTERN", "MAX_NAME_LENGTH",
+    "NAME_PATTERN", "README_REQUIRED_SECTIONS", "SUPPORTED_KINDS", "SUPPORTED_TOPOLOGIES",
+    "TOPOLOGY_ANNOTATION", "Catalog", "CatalogError", "CatalogIssue", "Entity",
+    "load_catalog", "parse_entity_ref", "validate_catalog", "validate_document",
 ]
 
 
@@ -174,17 +144,28 @@ def _expand_location_target(
     return found, issues
 
 
+def _str_field(mapping: dict[str, Any], key: str) -> str:
+    val = mapping.get(key)
+    return val if isinstance(val, str) else ""
+
+
+def _dict_field(mapping: dict[str, Any], key: str) -> dict[str, Any]:
+    val = mapping.get(key)
+    return val if isinstance(val, dict) else {}
+
+
 def _parse_entity(doc: dict[str, Any], file_path: Path) -> Entity:
-    kind = doc.get("kind") if isinstance(doc.get("kind"), str) else ""
-    meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
-    name = meta.get("name") if isinstance(meta.get("name"), str) else ""
-    raw_ann = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+    kind = _str_field(doc, "kind")
+    meta = _dict_field(doc, "metadata")
+    name = _str_field(meta, "name")
+    raw_ann = _dict_field(meta, "annotations")
     anns = {k: v for k, v in raw_ann.items() if isinstance(k, str) and isinstance(v, str)}
-    spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
-    desc = meta.get("description") if isinstance(meta.get("description"), str) else ""
-    ver = doc.get("apiVersion") if isinstance(doc.get("apiVersion"), str) else ""
-    return Entity(kind, name, file_path, f"{kind.lower()}:{name}" if kind and name else "",
-                  file_path.parent, ver, desc, anns, spec, doc)
+    ref = f"{kind.lower()}:{name}" if kind and name else ""
+    return Entity(
+        kind, name, file_path, ref, file_path.parent,
+        _str_field(doc, "apiVersion"), _str_field(meta, "description"),
+        anns, _dict_field(doc, "spec"), doc,
+    )
 
 
 def _resolve_entry_file(root_or_file: Path | str) -> tuple[Path, Path]:
@@ -283,6 +264,27 @@ def _check_single_ref(
     return ref_name, None
 
 
+def _check_parent_ref(
+    entity: Entity, domains: set[str], systems: set[str], rel: str
+) -> list[CatalogIssue]:
+    if entity.kind == "System":
+        _, issue = _check_single_ref(entity.spec.get("domain"), "Domain", domains, "domain", rel, entity.ref)
+        return [issue] if issue else []
+    if entity.kind in ("Component", "API"):
+        _, issue = _check_single_ref(entity.spec.get("system"), "System", systems, "system", rel, entity.ref)
+        return [issue] if issue else []
+    return []
+
+
+def _check_duplicate_providers(providers: dict[str, list[Entity]], root: Path) -> list[CatalogIssue]:
+    issues: list[CatalogIssue] = []
+    for api_name, owners in sorted(providers.items()):
+        for extra in owners[1:]:
+            msg = f"API '{api_name}' provided by multiple components (first: {owners[0].name})"
+            issues.append(CatalogIssue("api-multiple-providers", msg, _rel_source(extra.source, root), extra.ref))
+    return issues
+
+
 def _check_references(catalog: Catalog) -> list[CatalogIssue]:
     domains = {e.name for e in catalog.by_kind("Domain") if e.name}
     systems = {e.name for e in catalog.by_kind("System") if e.name}
@@ -291,21 +293,10 @@ def _check_references(catalog: Catalog) -> list[CatalogIssue]:
     issues: list[CatalogIssue] = []
     for entity in catalog.entities:
         rel = _rel_source(entity.source, catalog.root)
-        if entity.kind == "System":
-            _, issue = _check_single_ref(entity.spec.get("domain"), "Domain", domains, "domain", rel, entity.ref)
-            if issue:
-                issues.append(issue)
-        elif entity.kind in ("Component", "API"):
-            _, issue = _check_single_ref(entity.spec.get("system"), "System", systems, "system", rel, entity.ref)
-            if issue:
-                issues.append(issue)
+        issues.extend(_check_parent_ref(entity, domains, systems, rel))
         if entity.kind == "Component":
             issues.extend(_check_component_api_refs(entity, apis, providers, rel))
-    for api_name, owners in sorted(providers.items()):
-        for extra in owners[1:]:
-            msg = f"API '{api_name}' provided by multiple components (first: {owners[0].name})"
-            rel_extra = _rel_source(extra.source, catalog.root)
-            issues.append(CatalogIssue("api-multiple-providers", msg, rel_extra, extra.ref))
+    issues.extend(_check_duplicate_providers(providers, catalog.root))
     return issues
 
 
