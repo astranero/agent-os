@@ -199,7 +199,8 @@ class PluginAgentsIntegrationTests(unittest.TestCase):
 
     def test_default_bundled_user_bundle_ships_agent_and_prune_skips_directories(self) -> None:
         default_bundle = harness_adapters.build_user_bundle()
-        self.assertIn("agents/contract-retriever.md", default_bundle.plugin_files)
+        for agent_rel in ("agents/contract-retriever.md", "agents/service-coder.md", "agents/service-verifier.md"):
+            self.assertIn(agent_rel, default_bundle.plugin_files)
 
         home = self.base / "home-dir-edge"
         stray_dir = home / ".gemini" / "config" / "plugins" / "agent-os" / "agents" / "stray.md"

@@ -176,7 +176,7 @@ class RealRepositoryProviderTests(unittest.TestCase):
         self.assertTrue((plugin_root / "hooks.json").is_file())
         self.assertTrue((plugin_root / "hooks" / "run_hook.py").is_file())
         self.assertEqual(len(list((plugin_root / "skills").glob("*/SKILL.md"))), 15)
-        self.assertEqual(len(list((plugin_root / "agents").glob("*.md"))), 1)
+        self.assertEqual(len(list((plugin_root / "agents").glob("*.md"))), 3)
 
 
 if __name__ == "__main__":
