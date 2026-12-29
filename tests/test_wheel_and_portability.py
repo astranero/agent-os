@@ -31,7 +31,7 @@ class WheelAndPortabilityTests(unittest.TestCase):
         with resources.bundled_ai_root() as ai_root:
             self.assertEqual(validate_constitution.validate_control_tree(ai_root), [])
             workflows = compile_providers.load_workflows(ai_root)
-            self.assertEqual(len(workflows), 15)
+            self.assertEqual(len(workflows), 16)
             names = {wf["name"] for wf in workflows}
             self.assertTrue(
                 {
@@ -43,6 +43,7 @@ class WheelAndPortabilityTests(unittest.TestCase):
                     "service-decomposition",
                     "service-contracts",
                     "contract-retrieval",
+                    "service-build",
                 }.issubset(names)
             )
 

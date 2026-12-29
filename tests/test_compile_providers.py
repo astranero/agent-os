@@ -57,7 +57,7 @@ class ProviderCompilerTests(unittest.TestCase):
     def test_compiled_skills_have_strict_yaml_and_matching_folder_names(self):
         compiler.write_all(self.root, targets=("skills",))
         skill_files = sorted((self.root / ".agents" / "skills").glob("*/SKILL.md"))
-        self.assertEqual(len(skill_files), 15)
+        self.assertEqual(len(skill_files), 16)
         for skill_path in skill_files:
             with self.subTest(skill=skill_path.parent.name):
                 text = skill_path.read_text(encoding="utf-8")
@@ -175,7 +175,7 @@ class RealRepositoryProviderTests(unittest.TestCase):
         self.assertTrue((plugin_root / "rules" / "AGENTS.md").is_file())
         self.assertTrue((plugin_root / "hooks.json").is_file())
         self.assertTrue((plugin_root / "hooks" / "run_hook.py").is_file())
-        self.assertEqual(len(list((plugin_root / "skills").glob("*/SKILL.md"))), 15)
+        self.assertEqual(len(list((plugin_root / "skills").glob("*/SKILL.md"))), 16)
         self.assertEqual(len(list((plugin_root / "agents").glob("*.md"))), 3)
 
 
