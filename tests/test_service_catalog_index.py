@@ -84,6 +84,7 @@ class CatalogIndexTests(unittest.TestCase):
         self.assertEqual(index.systems["shop"].services, ("accounts", "billing", "orders"))
         self.assertEqual(index.systems["shop"].apis, ("accounts-http", "billing-events"))
         self.assertEqual(index.services["accounts"].consumed_by_services, ("billing", "orders"))
+        self.assertEqual(index.services["accounts"].depends_on_services, ())
         self.assertEqual(index.services["orders"].depends_on_services, ("accounts", "billing"))
         self.assertEqual(index.services["orders"].consumes_apis, ("accounts-http", "billing-events"))
         self.assertEqual(index.services["billing"].base_url_env, "ACCOUNTS_BASE_URL")
@@ -97,6 +98,86 @@ class CatalogIndexTests(unittest.TestCase):
             ("orders", "accounts-http", "accounts"),
             ("orders", "billing-events", "billing"),
         ))
+
+    def test_default_topology_standalone_component_and_domain_only_catalog(self) -> None:
+        self.write("catalog-info.yaml", """\
+            apiVersion: backstage.io/v1alpha1
+            kind: System
+            metadata: {name: solo}
+            spec: {owner: team-a}
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: app}
+            spec: {type: service, lifecycle: experimental, owner: team-a, system: solo}
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Component
+            metadata: {name: standalone}
+            spec: {type: service, lifecycle: experimental, owner: team-a}
+            """)
+        self.write("README.md", README)
+        index = sc.build_index(self.root)
+        self.assertEqual(index.systems["solo"].topology, sc.DEFAULT_TOPOLOGY)
+        self.assertEqual(index.services["app"].topology, sc.DEFAULT_TOPOLOGY)
+        self.assertEqual(index.services["app"].readme_path, self.root / "README.md")
+        self.assertIsNone(index.services["standalone"].system)
+        self.assertEqual(index.services["standalone"].topology, sc.DEFAULT_TOPOLOGY)
+        self.assertEqual(index.edges, ())
+        self.write("catalog-info.yaml", (
+            "apiVersion: backstage.io/v1alpha1\nkind: Domain\nmetadata: {name: empty}\nspec: {owner: team-a}\n"
+        ))
+        empty = sc.build_index(self.root)
+        self.assertEqual((list(empty.domains), empty.systems, empty.services, empty.apis, empty.edges),
+                         (["empty"], {}, {}, {}, ()))
+
+    def test_unresolved_api_wrong_kind_ref_and_missing_text_are_handled(self) -> None:
+        (self.root / "services/accounts/contracts/openapi.yaml").unlink()
+        self.write("services/orders/catalog-info.yaml",
+                   SVC_ORDERS.replace("billing-events", "component:accounts"))
+        issues = sc.validate_catalog(self.root)
+        self.assertTrue(any(i.code == "unresolved-ref" and "component:accounts" in i.message for i in issues))
+        index = sc.build_index(self.root)
+        self.assertIsNone(index.apis["accounts-http"].definition_path)
+        self.assertIn("component:accounts", index.services["orders"].consumes_apis)
+        self.assertEqual(index.services["orders"].depends_on_services, ("accounts",))
+
+    def test_symlink_escapes_are_blocked_for_readme_text_and_location(self) -> None:
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        secret = Path(outside_dir.name) / "secret.txt"
+        secret.write_text("secret", encoding="utf-8")
+        (self.root / "services/billing/README.md").unlink()
+        (self.root / "services/billing/README.md").symlink_to(secret)
+        (self.root / "services/accounts/contracts/openapi.yaml").unlink()
+        (self.root / "services/accounts/contracts/openapi.yaml").symlink_to(secret)
+        outside_cat = Path(outside_dir.name) / "outside.yaml"
+        outside_cat.write_text(SVC_BILLING, encoding="utf-8")
+        (self.root / "services/rogue").mkdir(parents=True, exist_ok=True)
+        (self.root / "services/rogue/catalog-info.yaml").symlink_to(outside_cat)
+        codes = [i.code for i in sc.validate_catalog(self.root)]
+        self.assertGreaterEqual(codes.count("path-outside-root"), 3)
+        index = sc.build_index(self.root)
+        self.assertIsNone(index.services["billing"].readme_path)
+        self.assertIsNone(index.apis["accounts-http"].definition_path)
+        with self.assertRaises(sc.CatalogError):
+            sc.load_catalog(self.root).definition_path("accounts-http")
+
+    def test_string_lookup_empty_glob_non_dict_yaml_and_trailing_newline(self) -> None:
+        catalog = sc.load_catalog(self.root)
+        self.assertEqual(catalog.definition_text("billing-events"), "asyncapi: 3.0.0")
+        with self.assertRaises(sc.CatalogError):
+            catalog.definition_text("does-not-exist")
+        self.write("services/orders/catalog-info.yaml", "- not-a-mapping\n")
+        self.assertIn("invalid-field", [i.code for i in sc.validate_catalog(self.root)])
+        self.write("catalog-info.yaml", MULTI_ROOT.replace("./services/*/catalog-info.yaml", "./none/*/catalog-info.yaml"))
+        self.assertIn("location-target-missing", [i.code for i in sc.validate_catalog(self.root)])
+        bad_doc = {
+            "apiVersion": sc.API_VERSION, "kind": "Component",
+            "metadata": {"name": "ok\n", "annotations": {sc.BASE_URL_ENV_ANNOTATION: "GOOD_URL\n"}},
+            "spec": {"type": "service", "lifecycle": "x", "owner": "o"},
+        }
+        self.assertGreaterEqual(len(sc.validate_document(bad_doc)), 2)
 
 
 if __name__ == "__main__":
