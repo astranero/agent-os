@@ -62,6 +62,15 @@ def resolve_harness_selection(
     return selected
 
 
+def _stale_gemini_migrations(
+    scope: str, selected: list[str], home: Path, *, dry_run: bool
+) -> list[dict[str, Any]]:
+    """Clean stale `~/.gemini` Agent OS artifacts in user scope unless Gemini CLI was selected."""
+    if scope != "user" or "gemini" in selected:
+        return []
+    return harness_adapters.cleanup_stale_gemini(home, dry_run=dry_run)
+
+
 def run_setup(
     *,
     harness: str = "auto",
@@ -93,6 +102,7 @@ def run_setup(
         "root": str(resolved_root),
         "selected": selected,
         "results": results,
+        "migrations": _stale_gemini_migrations(scope, selected, resolved_home, dry_run=dry_run),
     }
     if repo_guard is not None:
         eff_opts = companion_setup.RepoGuardSetupOptions(
@@ -129,7 +139,7 @@ def format_setup_report(report: dict[str, Any]) -> str:
     """Render human-readable summary lines for a setup execution report."""
     prefix = "[DRY-RUN] " if report["dry_run"] else ""
     target = report["home"] if report["scope"] == "user" else report["root"]
-    if not report["selected"] and not report.get("repo_guard"):
+    if not report["selected"] and not report.get("repo_guard") and not report.get("migrations"):
         return (
             f"{prefix}No existing harness directories detected under {target}.\n"
             "Pass --harness all or specify harnesses explicitly (e.g. --harness antigravity,claude)."
@@ -137,6 +147,8 @@ def format_setup_report(report: dict[str, Any]) -> str:
     lines = [f"{prefix}Agent OS setup ({report['scope']} scope -> {target})"]
     for item in report["results"]:
         lines.append(f"  - {item['display_name']} ({item['harness']}): {_summarize_actions(item['actions'])}")
+    for item in report.get("migrations") or []:
+        lines.append(f"  - stale Gemini CLI artifact: {item['action']} {item['path']}")
     if isinstance(report.get("repo_guard"), dict):
         lines.append(companion_setup.format_companion_report(report["repo_guard"]))
     lines.append("Next step: run `agent-os doctor` to verify fail-closed hooks across every harness.")

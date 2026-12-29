@@ -69,6 +69,7 @@ class HarnessSpec:
     agents_rel: str | None
     rules_rel: str | None
     is_plugin: bool = False
+    detect_binary: str | None = None
 
 
 def build_user_bundle(ai_root: Path | None = None) -> UserBundle:
@@ -291,7 +292,9 @@ class HarnessAdapter:
         self.spec = spec
 
     def detect(self, home: Path | str) -> bool:
-        """Return True if this harness's user directory exists under `home`."""
+        """Return True if this harness's binary is on PATH (when declared) or its user dir exists."""
+        if self.spec.detect_binary:
+            return shutil.which(self.spec.detect_binary) is not None
         return (Path(home).expanduser() / self.spec.detect_rel).is_dir()
 
     def install_user(
@@ -417,6 +420,9 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         skills_rel=None,
         agents_rel=None,
         rules_rel=".gemini/GEMINI.md",
+        # `~/.gemini` (and even leftover `tmp/`, `installation_id`, `google_accounts.json`)
+        # exists on every Antigravity install, so only the `gemini` binary proves Gemini CLI.
+        detect_binary="gemini",
     ),
     "copilot": HarnessSpec(
         name="copilot",
@@ -455,3 +461,87 @@ def list_adapters() -> list[HarnessAdapter]:
 def detect_harnesses(home: Path | str) -> list[str]:
     """Auto-detect installed harness names under `home`."""
     return [adapter.spec.name for adapter in list_adapters() if adapter.detect(home)]
+
+
+def _write_or_remove(path: Path, content: str, *, dry_run: bool) -> dict[str, Any]:
+    """Rewrite `path` with `.bak` backup, or remove it (keeping `.bak`) when nothing remains."""
+    if content:
+        return _atomic_write_text(path, content, dry_run=dry_run, backup_existing=True)
+    backup = path.with_name(path.name + ".bak")
+    if not dry_run:
+        shutil.copy2(path, backup)
+        path.unlink()
+    return {"path": str(path), "action": "remove", "backup": str(backup)}
+
+
+def _strip_managed_block(text: str) -> str:
+    """Return `text` without its single Agent OS marker block (raises `MarkerError` if malformed)."""
+    start_marker, end_marker = harness_templates.AGENTS_START_MARKER, harness_templates.AGENTS_END_MARKER
+    if text.count(start_marker) != 1 or text.count(end_marker) != 1:
+        raise harness_templates.MarkerError("expected exactly one Agent OS start and end marker")
+    start, end = text.index(start_marker), text.index(end_marker)
+    if end < start:
+        raise harness_templates.MarkerError("end marker before start marker")
+    remaining = f"{text[:start].rstrip()}\n\n{text[end + len(end_marker):].lstrip()}".strip()
+    return remaining + "\n" if remaining else ""
+
+
+def _cleanup_gemini_md(path: Path, *, dry_run: bool) -> dict[str, Any] | None:
+    """Remove the stale Agent OS block from `~/.gemini/GEMINI.md` (Antigravity reads it too)."""
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    if not harness_templates.has_agents_markers(text):
+        return None
+    try:
+        remaining = _strip_managed_block(text)
+    except harness_templates.MarkerError as error:
+        return {"path": str(path), "action": "skip", "backup": None, "reason": str(error)}
+    return _write_or_remove(path, remaining, dry_run=dry_run)
+
+
+def _drop_managed_hooks(hooks: dict[str, Any]) -> dict[str, Any]:
+    """Return `hooks` without Agent OS entries, dropping events that become empty."""
+    kept_hooks: dict[str, Any] = {}
+    for event, items in hooks.items():
+        kept = [item for item in items if not _is_managed_hook_entry(item)] if isinstance(items, list) else items
+        if kept:
+            kept_hooks[event] = kept
+    return kept_hooks
+
+
+def _cleanup_gemini_settings(path: Path, *, dry_run: bool) -> dict[str, Any] | None:
+    """Remove Agent OS hook entries from `~/.gemini/settings.json`, preserving everything else."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return {"path": str(path), "action": "skip", "backup": None, "reason": f"unparseable JSON: {error}"}
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return None
+    kept_hooks = _drop_managed_hooks(hooks)
+    if kept_hooks == hooks:
+        return None
+    cleaned = {key: value for key, value in data.items() if key != "hooks"}
+    if kept_hooks:
+        cleaned["hooks"] = kept_hooks
+    content = json.dumps(cleaned, indent=2) + "\n" if cleaned else ""
+    return _write_or_remove(path, content, dry_run=dry_run)
+
+
+def cleanup_stale_gemini(home: Path | str, *, dry_run: bool = False) -> list[dict[str, Any]]:
+    """Migrate away stale Gemini CLI artifacts written by the old `~/.gemini` misdetection.
+
+    No-op when Gemini CLI is actually installed. Never raises on malformed files (reports `skip`).
+    """
+    resolved_home = Path(home).expanduser()
+    if ADAPTER_REGISTRY["gemini"].detect(resolved_home):
+        return []
+    gemini_root = resolved_home / ".gemini"
+    results = [
+        _cleanup_gemini_md(gemini_root / "GEMINI.md", dry_run=dry_run),
+        _cleanup_gemini_settings(gemini_root / "settings.json", dry_run=dry_run),
+    ]
+    return [item for item in results if item is not None]

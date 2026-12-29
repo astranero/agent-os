@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -38,7 +39,13 @@ class HarnessAdapterAndSetupTests(unittest.TestCase):
             self.assertEqual(harness_adapters.detect_harnesses(home), [])
             for rel in (".gemini/config", ".claude", ".codex", ".cursor", ".copilot"):
                 (home / rel).mkdir(parents=True, exist_ok=True)
-            detected = harness_adapters.detect_harnesses(home)
+            # Gemini CLI is detected by its `gemini` binary, not by `~/.gemini` (shared with Antigravity).
+            bin_dir = Path(directory) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "gemini").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bin_dir / "gemini").chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                detected = harness_adapters.detect_harnesses(home)
             self.assertEqual(detected, list(harness_adapters.HARNESS_ORDER))
 
     def test_install_user_all_harnesses_is_non_destructive_idempotent_and_probes_fail_closed(self) -> None:
