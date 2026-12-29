@@ -1,0 +1,46 @@
+# Context-rot budgets for contract-first services (constitution Rule 18).
+# Defaults from the v0.5 plan; recalibrate only after
+# `calibration.min_samples_recalibrate` finished cards per bucket.
+version: 0.1.0
+status: accepted
+
+worker:
+  peak_context_tokens_max: 100000   # absolute ceiling per fresh card agent
+  return_tokens_max: 1500           # schema-validated worker -> orchestrator return
+
+service_tokens:                     # src + tests + contract + README
+  green_max: 25000
+  amber_max: 50000                  # > amber_max is red: split the service
+
+public_surface_tokens:              # contract excerpt + README map
+  default_max: 3000
+  hard_max: 5000
+
+card:
+  net_loc_max: 300
+  files_max: 5
+  human_minutes_target: 30
+
+fan_out:
+  consumes_apis_max: 5
+
+fan_in:
+  consumed_by_warn: 5
+  consumed_by_max: 8
+
+system:
+  services_max: 15                  # per System (Domain -> System -> Component)
+
+token_counting:
+  # Never chars/4: it undercounts code ~21% and YAML/JSON/OpenAPI ~43%.
+  method: weighted                  # weighted | bpe (auto when tiktoken is installed)
+  tokenizer: o200k_base
+  divisors:                         # characters per token by file type
+    code: 3.2
+    structured: 2.8                 # JSON, YAML, OpenAPI, AsyncAPI
+    markdown: 4.2
+  calibration_factor: 1.0
+
+calibration:
+  min_samples_warn: 30
+  min_samples_recalibrate: 80
