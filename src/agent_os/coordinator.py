@@ -2,8 +2,8 @@
 """Git-native coordinator for Agent OS card claiming, worktrees, and run ledgers.
 
 Enforces card readiness, role capability (`claim_ready_card`), single active
-owner per card, 3-strike self-healing retry cap, and isolated git worktrees
-under `/tmp/agent-os-worktrees/` (avoiding cloud-drive sync bloat).
+owner per card, 3-strike self-healing retry cap, atomic local-disk run ledgers,
+and isolated git worktrees under `~/.local/state/agent-os/worktrees/`.
 """
 
 from __future__ import annotations
@@ -13,23 +13,21 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent_os import telemetry, validate_card
+from agent_os import run_ledger, telemetry, validate_card
 from agent_os import validate_constitution as constitution
 from agent_os.paths import resolve_project_root
 
 DEFAULT_MAX_ATTEMPTS = 3
-DEFAULT_WORKTREE_BASE = Path("/tmp/agent-os-worktrees")
+DEFAULT_WORKTREE_BASE = run_ledger.default_worktree_root()
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
-SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-class CoordinatorError(ValueError):
+class CoordinatorError(run_ledger.LedgerError):
     """Raised when a card claim, role policy, worktree, or run transition fails."""
 
 
@@ -43,64 +41,25 @@ class ClaimOptions:
 
     use_worktree: bool = False
     branch: str | None = None
-    worktree_base: Path = DEFAULT_WORKTREE_BASE
+    worktree_base: Path | None = None
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
-
-
-def _utc_now() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    claim_id: str | None = None
 
 
 def _sanitize_id(raw: str) -> str:
     """Convert an arbitrary card stem or branch into a safe filename token."""
-    cleaned = SAFE_ID_RE.sub("-", raw.strip()).strip("-.")
-    if not cleaned:
-        raise CoordinatorError("identifier cannot be empty")
-    return cleaned
-
-
-def _runs_dir(root: Path) -> Path:
-    """Return the per-repo `.agent-os/runs` directory."""
-    return Path(root).resolve() / ".agent-os" / "runs"
-
-
-def _active_run_file(root: Path) -> Path:
-    """Return the per-repo `.agent-os/active-run.json` pointer file."""
-    return Path(root).resolve() / ".agent-os" / "active-run.json"
-
-
-def _run_path(root: Path, card_id: str) -> Path:
-    """Return the JSON ledger file path for `card_id`."""
-    return _runs_dir(root) / f"{_sanitize_id(card_id)}.json"
-
-
-def _load_run(root: Path, card_id: str) -> dict[str, Any]:
-    """Load an existing run ledger or raise CoordinatorError if missing."""
-    path = _run_path(root, card_id)
-    if not path.is_file():
-        raise CoordinatorError(f"no run ledger found for card '{card_id}'")
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _save_run(root: Path, run: dict[str, Any]) -> None:
-    """Write a run ledger JSON file under `.agent-os/runs/`."""
-    path = _run_path(root, run["card_id"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
-
-
-def _clear_active_if_matches(root: Path, card_id: str) -> None:
-    """Remove `.agent-os/active-run.json` when it points to `card_id`."""
-    active_file = _active_run_file(root)
-    if not active_file.is_file():
-        return
     try:
-        current = json.loads(active_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return
-    if isinstance(current, dict) and current.get("card_id") == card_id:
-        active_file.unlink(missing_ok=True)
+        return run_ledger.sanitize_id(raw)
+    except run_ledger.LedgerError as exc:
+        raise CoordinatorError(str(exc)) from exc
+
+
+def _load_run_or_raise(root: Path, card_id: str) -> dict[str, Any]:
+    """Load an existing run ledger or raise CoordinatorError if missing."""
+    run = run_ledger.load_run(root, card_id)
+    if run is None:
+        raise CoordinatorError(f"no run ledger found for card '{card_id}'")
+    return run
 
 
 def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -144,14 +103,15 @@ def create_worktree(
     branch: str,
     *,
     base_ref: str = "HEAD",
-    worktree_base: Path = DEFAULT_WORKTREE_BASE,
+    worktree_base: Path | None = None,
 ) -> Path:
     """Create an isolated git worktree under `worktree_base` for `branch`."""
     repo_root = Path(root).resolve()
     if not SAFE_BRANCH_RE.match(branch) or ".." in branch or branch.startswith(("/", "-")):
         raise CoordinatorError(f"invalid branch name '{branch}'")
     safe_branch = _sanitize_id(branch.replace("/", "-"))
-    target = Path(worktree_base).resolve() / f"{repo_root.name}-{safe_branch}"
+    resolved_base = Path(worktree_base).resolve() if worktree_base is not None else run_ledger.default_worktree_root()
+    target = resolved_base / f"{repo_root.name}-{safe_branch}"
     if target.exists():
         raise CoordinatorError(f"worktree directory already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -239,41 +199,39 @@ def _claim_card_impl(
         raise CoordinatorError("card failed Ready validation: " + "; ".join(card_errors))
     _verify_role_can_claim(repo_root, role)
 
-    ledger_path = _run_path(repo_root, card_id)
-    if ledger_path.is_file():
-        existing = json.loads(ledger_path.read_text(encoding="utf-8"))
-        if existing.get("status") == "in_progress":
+    with run_ledger.card_lock(repo_root, card_id):
+        existing = run_ledger.load_run(repo_root, card_id)
+        if existing is not None and existing.get("status") == "in_progress":
+            if opts.claim_id and existing.get("claim_id") == opts.claim_id and existing.get("role") == role:
+                return existing
             raise CoordinatorError(
                 f"card '{card_id}' is already claimed by active role '{existing.get('role')}' (one owner enforced)"
             )
 
-    branch_name = opts.branch or f"card/{card_id}"
-    worktree_path: str | None = None
-    if opts.use_worktree:
-        worktree_path = str(create_worktree(repo_root, branch_name, worktree_base=opts.worktree_base))
+        branch_name = opts.branch or f"card/{card_id}"
+        worktree_path: str | None = None
+        if opts.use_worktree:
+            worktree_path = str(create_worktree(repo_root, branch_name, worktree_base=opts.worktree_base))
 
-    now = _utc_now()
-    run: dict[str, Any] = {
-        "card_id": card_id,
-        "card_path": str(card_path),
-        "role": role,
-        "status": "in_progress",
-        "branch": branch_name,
-        "worktree_path": worktree_path,
-        "started_at": now,
-        "last_heartbeat_at": now,
-        "max_attempts": opts.max_attempts,
-        "attempts": [],
-        "heartbeats": [],
-        "receipt_path": None,
-    }
-    _save_run(repo_root, run)
-    active_file = _active_run_file(repo_root)
-    active_file.parent.mkdir(parents=True, exist_ok=True)
-    active_file.write_text(
-        json.dumps({"card_id": card_id, "role": role, "branch": branch_name, "worktree_path": worktree_path}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        now = run_ledger.utc_now()
+        run: dict[str, Any] = {
+            "card_id": card_id,
+            "card_path": str(card_path),
+            "role": role,
+            "status": "in_progress",
+            "branch": branch_name,
+            "worktree_path": worktree_path,
+            "claim_id": opts.claim_id,
+            "started_at": now,
+            "last_heartbeat_at": now,
+            "max_attempts": opts.max_attempts,
+            "attempts": [],
+            "heartbeats": [],
+            "receipt_path": None,
+        }
+        run_ledger.save_run(repo_root, run)
+        run_ledger.write_run_pointer(repo_root, run)
+    run_ledger.emit_ledger_span("claim", run)
     return run
 
 
@@ -294,14 +252,16 @@ def claim_card(
 
 def record_heartbeat(root: Path, card_id: str, note: str = "") -> dict[str, Any]:
     """Update last heartbeat timestamp and optional progress note on an active run."""
-    run = _load_run(root, card_id)
-    if run.get("status") != "in_progress":
-        raise CoordinatorError(f"cannot heartbeat card '{card_id}' with status '{run.get('status')}'")
-    now = _utc_now()
-    run["last_heartbeat_at"] = now
-    if note:
-        run.setdefault("heartbeats", []).append({"timestamp": now, "note": note})
-    _save_run(root, run)
+    with run_ledger.card_lock(root, card_id):
+        run = _load_run_or_raise(root, card_id)
+        if run.get("status") != "in_progress":
+            raise CoordinatorError(f"cannot heartbeat card '{card_id}' with status '{run.get('status')}'")
+        now = run_ledger.utc_now()
+        run["last_heartbeat_at"] = now
+        if note:
+            run.setdefault("heartbeats", []).append({"timestamp": now, "note": note})
+        run_ledger.save_run(root, run)
+    run_ledger.emit_ledger_span("heartbeat", run)
     return run
 
 
@@ -311,73 +271,76 @@ def record_attempt(
     hypothesis: str,
     outcome: str,
     error: str = "",
+    *,
+    metrics: run_ledger.AttemptTelemetry | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a hypothesis test attempt and enforce the 3-strike self-healing cap."""
-    run = _load_run(root, card_id)
-    if run.get("status") != "in_progress":
-        raise CoordinatorError(f"cannot record attempt on card '{card_id}' with status '{run.get('status')}'")
-    now = _utc_now()
-    attempts = run.setdefault("attempts", [])
-    attempts.append(
-        {
-            "number": len(attempts) + 1,
-            "timestamp": now,
-            "hypothesis": hypothesis,
-            "outcome": outcome,
-            "error": error,
-        }
-    )
-    run["last_heartbeat_at"] = now
-    failed_count = sum(1 for item in attempts if item.get("outcome") == "fail")
-    max_attempts = int(run.get("max_attempts") or DEFAULT_MAX_ATTEMPTS)
-    if outcome == "fail" and failed_count >= max_attempts:
-        run["status"] = "escalated"
-        _save_run(root, run)
-        _clear_active_if_matches(root, card_id)
-        raise RetryCapError(
-            f"3-strike retry cap reached for '{card_id}' ({failed_count}/{max_attempts} failed attempts); run escalated"
-        )
-    _save_run(root, run)
+    escalated_msg: str | None = None
+    with run_ledger.card_lock(root, card_id):
+        run = _load_run_or_raise(root, card_id)
+        if run.get("status") != "in_progress":
+            raise CoordinatorError(f"cannot record attempt on card '{card_id}' with status '{run.get('status')}'")
+        now = run_ledger.utc_now()
+        attempts = run.setdefault("attempts", [])
+        entry = run_ledger.build_attempt_entry(len(attempts) + 1, now, hypothesis, outcome, error, metrics)
+        attempts.append(entry)
+        run["last_heartbeat_at"] = now
+        failed_count = sum(1 for item in attempts if item.get("outcome") == "fail")
+        max_attempts = int(run.get("max_attempts") or DEFAULT_MAX_ATTEMPTS)
+        if outcome == "fail" and failed_count >= max_attempts:
+            run["status"] = "escalated"
+            run_ledger.save_run(root, run)
+            run_ledger.clear_run_pointers(root, run)
+            escalated_msg = (
+                f"3-strike retry cap reached for '{card_id}' ({failed_count}/{max_attempts} failed attempts); run escalated"
+            )
+        else:
+            run_ledger.save_run(root, run)
+    if escalated_msg is not None:
+        run_ledger.emit_ledger_span("attempt", run, attempt_entry=entry, error_type="RetryCapError", message=escalated_msg)
+        raise RetryCapError(escalated_msg)
+    run_ledger.emit_ledger_span("attempt", run, attempt_entry=entry)
     return run
 
 
 def complete_run(root: Path, card_id: str, receipt_path: Path) -> dict[str, Any]:
     """Mark an active run completed after verifying a non-empty Verification Receipt exists."""
-    run = _load_run(root, card_id)
-    if run.get("status") != "in_progress":
-        raise CoordinatorError(f"cannot complete card '{card_id}' with status '{run.get('status')}'")
     resolved = Path(receipt_path).resolve()
     if not resolved.is_file() or not resolved.read_text(encoding="utf-8").strip():
         raise CoordinatorError(f"verification receipt is missing or empty: {receipt_path}")
-    run["status"] = "completed"
-    run["completed_at"] = _utc_now()
-    run["receipt_path"] = str(resolved)
-    _save_run(root, run)
-    _clear_active_if_matches(root, card_id)
+    with run_ledger.card_lock(root, card_id):
+        run = _load_run_or_raise(root, card_id)
+        if run.get("status") != "in_progress":
+            raise CoordinatorError(f"cannot complete card '{card_id}' with status '{run.get('status')}'")
+        run["status"] = "completed"
+        run["completed_at"] = run_ledger.utc_now()
+        run["receipt_path"] = str(resolved)
+        run_ledger.save_run(root, run)
+        run_ledger.clear_run_pointers(root, run)
+    run_ledger.emit_ledger_span("complete", run)
     return run
 
 
 def abort_run(root: Path, card_id: str, reason: str) -> dict[str, Any]:
     """Abort an active run with a recorded reason and release active ownership."""
-    run = _load_run(root, card_id)
-    if run.get("status") not in ("in_progress", "escalated"):
-        raise CoordinatorError(f"cannot abort card '{card_id}' with status '{run.get('status')}'")
-    run["status"] = "aborted"
-    run["aborted_at"] = _utc_now()
-    run["abort_reason"] = reason
-    _save_run(root, run)
-    _clear_active_if_matches(root, card_id)
+    with run_ledger.card_lock(root, card_id):
+        run = _load_run_or_raise(root, card_id)
+        if run.get("status") not in ("in_progress", "escalated", "quota_pause"):
+            raise CoordinatorError(f"cannot abort card '{card_id}' with status '{run.get('status')}'")
+        run["status"] = "aborted"
+        run["aborted_at"] = run_ledger.utc_now()
+        run["abort_reason"] = reason
+        run_ledger.save_run(root, run)
+        run_ledger.clear_run_pointers(root, run)
+    run_ledger.emit_ledger_span("abort", run)
     return run
 
 
 def get_status(root: Path, card_id: str | None = None) -> list[dict[str, Any]]:
     """Return run ledger dictionaries for one card or all tracked runs."""
     if card_id:
-        return [_load_run(root, card_id)]
-    runs_folder = _runs_dir(root)
-    if not runs_folder.is_dir():
-        return []
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(runs_folder.glob("*.json"))]
+        return [_load_run_or_raise(root, card_id)]
+    return run_ledger.list_runs(root)
 
 
 def _add_worktree_subparser(subparsers: Any) -> None:
@@ -387,7 +350,7 @@ def _add_worktree_subparser(subparsers: Any) -> None:
     wt_create = wt_cmds.add_parser("create", help="create an isolated worktree")
     wt_create.add_argument("branch")
     wt_create.add_argument("--base", default="HEAD")
-    wt_create.add_argument("--worktree-base", type=Path, default=DEFAULT_WORKTREE_BASE)
+    wt_create.add_argument("--worktree-root", "--worktree-base", dest="worktree_base", type=Path, default=None)
     wt_create.add_argument("--root", type=Path, default=None)
     wt_list = wt_cmds.add_parser("list", help="list attached worktrees")
     wt_list.add_argument("--root", type=Path, default=None)
@@ -407,8 +370,9 @@ def build_coordinator_parser() -> argparse.ArgumentParser:
     claim.add_argument("--role", required=True)
     claim.add_argument("--worktree", action="store_true")
     claim.add_argument("--branch", default=None)
-    claim.add_argument("--worktree-base", type=Path, default=DEFAULT_WORKTREE_BASE)
+    claim.add_argument("--worktree-root", "--worktree-base", dest="worktree_base", type=Path, default=None)
     claim.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
+    claim.add_argument("--claim-id", default=None)
     claim.add_argument("--root", type=Path, default=None)
 
     _add_worktree_subparser(cmds)
@@ -423,6 +387,14 @@ def build_coordinator_parser() -> argparse.ArgumentParser:
     att.add_argument("--hypothesis", required=True)
     att.add_argument("--outcome", choices=("pass", "fail"), required=True)
     att.add_argument("--error", default="")
+    att.add_argument("--initial-context-tokens", type=int, default=None)
+    att.add_argument("--peak-context-tokens", type=int, default=None)
+    att.add_argument("--cache-read-tokens", type=int, default=None)
+    att.add_argument("--cache-write-tokens", type=int, default=None)
+    att.add_argument("--request-model", default=None)
+    att.add_argument("--response-model", default=None)
+    att.add_argument("--levers", default=None)
+    att.add_argument("--failure-category", default=None)
     att.add_argument("--root", type=Path, default=None)
 
     comp = cmds.add_parser("complete", help="complete an active run with a receipt")
@@ -480,6 +452,7 @@ def _dispatch_lifecycle(options: argparse.Namespace) -> int:
             branch=options.branch,
             worktree_base=options.worktree_base,
             max_attempts=options.max_attempts,
+            claim_id=options.claim_id,
         )
         run = claim_card(options.root, options.card, options.role, opts)
         print(f"OK: claimed '{run['card_id']}' as '{run['role']}' (branch={run['branch']})")
@@ -489,7 +462,17 @@ def _dispatch_lifecycle(options: argparse.Namespace) -> int:
         print(f"OK: heartbeat recorded for '{run['card_id']}' at {run['last_heartbeat_at']}")
         return 0
     if options.command == "attempt":
-        run = record_attempt(options.root, options.card_id, options.hypothesis, options.outcome, options.error)
+        metrics = run_ledger.coerce_attempt_telemetry({
+            "initial_context_tokens": options.initial_context_tokens,
+            "peak_context_tokens": options.peak_context_tokens,
+            "cache_read_tokens": options.cache_read_tokens,
+            "cache_write_tokens": options.cache_write_tokens,
+            "request_model": options.request_model,
+            "response_model": options.response_model,
+            "levers": options.levers,
+            "failure_category": options.failure_category,
+        })
+        run = record_attempt(options.root, options.card_id, options.hypothesis, options.outcome, options.error, metrics=metrics)
         print(f"OK: recorded attempt #{len(run['attempts'])} ({options.outcome}) for '{run['card_id']}'")
         return 0
     if options.command == "complete":

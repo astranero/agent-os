@@ -29,4 +29,8 @@ WORKFLOW_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "claim": lambda rest: coordinator.main(["claim", *rest]),
     "worktree": lambda rest: coordinator.main(["worktree", *rest]),
     "status": lambda rest: coordinator.main(["status", *rest]),
+    "attempt": lambda rest: coordinator.main(["attempt", *rest]),
+    "complete": lambda rest: coordinator.main(["complete", *rest]),
+    "heartbeat": lambda rest: coordinator.main(["heartbeat", *rest]),
+    "abort": lambda rest: coordinator.main(["abort", *rest]),
 }
