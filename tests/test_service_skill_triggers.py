@@ -10,7 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from agent_os import compile_providers, validate_constitution  # noqa: E402
+from agent_os import compile_providers, plugin_bundle, validate_constitution  # noqa: E402
 
 WORKFLOWS_DIR = PROJECT_ROOT / ".ai" / "workflows"
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -40,6 +40,52 @@ SERVICE_DECOMPOSITION_EVALS: tuple[tuple[str, bool], ...] = (
     ("Audit a third-party MCP plugin for prompt injection and exfiltration combos.", False),
     ("Write a failing unit test first for one existing calculator function in RED-GREEN-REFACTOR loop.", False),
     ("Run a repository-wide documentation and architecture drift review sweep.", False),
+)
+
+SERVICE_CONTRACTS_EVALS: tuple[tuple[str, bool], ...] = (
+    # 9 Positive prompts (4 direct + 5 natural paraphrases)
+    ("Use service-contracts to evolve our billing OpenAPI 3.1 spec with expand-migrate-remove.", True),
+    ("Update the AsyncAPI 3 events spec for payments using expand-migrate-remove and generated clients.", True),
+    ("Add a new field to the protobuf contract, run Schemathesis conformance, and check contract drift gates.", True),
+    ("Author a spec-first OpenAPI 3.1 contract with generated clients and drift gates before writing handler code.", True),
+    ("Deprecate an old OpenAPI 3.1 response field using expand-migrate-remove and verify Schemathesis conformance.", True),
+    ("Validate our service API contract with drift gates and Schemathesis conformance after updating OpenAPI 3.1.", True),
+    ("Regenerate typed clients from the updated AsyncAPI 3 service API contract and check drift gates.", True),
+    ("Plan an expand-migrate-remove evolution for our protobuf service API contract with conformance tests.", True),
+    ("Review spec-first OpenAPI 3.1 contract evolution, generated clients, and drift gates before removing a legacy field.", True),
+    # 9 Negative prompts (near-misses for sibling skills)
+    ("Decompose this greenfield product goal into Domain/System bounded services with ADRs and hidden holdout tests.", False),
+    ("Invoke the read-only contract-retriever subagent to assemble a static-first Context Pack with a Gaps section.", False),
+    ("Fetch the consumed contracts Context Pack before modifying a cross-service handler.", False),
+    ("Run a structured adversarial pre-merge code review on this git PR diff.", False),
+    ("Debug this intermittent 500 error using a minimal reproducer and 3-strike cap.", False),
+    ("Write a failing unit test first for the tax rounding helper in RED-GREEN-REFACTOR TDD.", False),
+    ("Create an isolated git worktree outside Google Drive for parallel branch work.", False),
+    ("Author a new portable agent skill SKILL.md with a 16-20 prompt trigger eval set.", False),
+    ("Audit our software delivery Value Stream with DORA 2025 metrics and Flow Efficiency.", False),
+)
+
+CONTRACT_RETRIEVAL_EVALS: tuple[tuple[str, bool], ...] = (
+    # 9 Positive prompts (4 direct + 5 natural paraphrases)
+    ("Run contract-retrieval to call contract-retriever and build a static-first Context Pack before this cross-service change.", True),
+    ("Invoke the read-only contract-retriever subagent to assemble a budgeted Context Pack with an explicit Gaps section.", True),
+    ("Before editing this cross-service consumer, gather a static-first Context Pack via contract-retriever or CLI fallback.", True),
+    ("Assemble a budgeted static-first Context Pack with Gaps section using contract-retriever before touching billing.", True),
+    ("We are about to make a cross-service change; run the read-only contract-retriever subagent with CLI fallback.", True),
+    ("Pull a static-first Context Pack and explicit Gaps section via contract-retriever before implementing this cross-service card.", True),
+    ("Use the read-only contract-retriever subagent and CLI fallback to load consumed interfaces as a static-first Context Pack.", True),
+    ("Prepare a budgeted static-first Context Pack with a Gaps section for our cross-service change.", True),
+    ("Run the contract-retriever subagent before this cross-service change and list any undocumented assumptions in the Gaps section.", True),
+    # 9 Negative prompts (near-misses for sibling skills)
+    ("Evolve the OpenAPI 3.1 spec with expand-migrate-remove, generated clients, and Schemathesis conformance.", False),
+    ("Decompose a product goal into bounded Domain/System modular-monolith services with ADRs and Ready cards.", False),
+    ("Review PR #99 diff for security boundaries, complexity, and test integrity.", False),
+    ("Run a repository-wide multi-pass security and documentation drift review sweep.", False),
+    ("Investigate a failing integration test with a 4-phase root-cause debugging protocol.", False),
+    ("Implement this utility function using RED-GREEN-REFACTOR TDD.", False),
+    ("Audit a third-party plugin and MCP server config for exfiltration combos and Trojan Source Unicode.", False),
+    ("Promote recurring agent mistakes up the deterministic constraint ladder in harness hardening.", False),
+    ("Author a new SKILL.md workflow from scratch with YAML frontmatter budgets.", False),
 )
 
 
@@ -116,6 +162,68 @@ class ServiceSkillTriggerTests(unittest.TestCase):
         wf = next(w for w in compile_providers.load_workflows(PROJECT_ROOT / ".ai") if w["name"] == "service-decomposition")
         self.assertIn("name: service-decomposition", compile_providers.render_skill_md(wf))
         self._assert_trigger_eval_set("service-decomposition", SERVICE_DECOMPOSITION_EVALS)
+
+    def _assert_workflow_basics(self, name: str, required_cues: tuple[str, ...]) -> None:
+        path = WORKFLOWS_DIR / f"{name}.md"
+        self.assertTrue(path.is_file(), f"missing {path}")
+        self.assertEqual(validate_constitution.validate_workflows(WORKFLOWS_DIR), [])
+        text = path.read_text(encoding="utf-8")
+        meta = validate_constitution.read_front_matter(path)
+        self.assertEqual(meta["name"], name)
+        self.assertEqual(str(meta["version"]), "0.5.0")
+        self.assertIn(meta["status"], validate_constitution.ALLOWED_STATUSES)
+        desc = " ".join(str(meta["description"]).split())
+        self.assertTrue(200 <= len(desc) <= 350, f"{name} len={len(desc)}: {desc}")
+        self.assertIn("Do not use for", desc)
+        self.assertLessEqual(len(text.splitlines()), 180)
+        for cue in required_cues:
+            self.assertIn(cue, text)
+        wf = next(w for w in compile_providers.load_workflows(PROJECT_ROOT / ".ai") if w["name"] == name)
+        self.assertIn(f"name: {name}", compile_providers.render_skill_md(wf))
+
+    def test_service_contracts_workflow_valid_and_triggers_accurately(self) -> None:
+        self._assert_workflow_basics(
+            "service-contracts",
+            (
+                "OpenAPI 3.1",
+                "AsyncAPI 3",
+                "proto",
+                "expand",
+                "migrate",
+                "remove",
+                "Schemathesis",
+                "agent-os catalog validate --fit",
+                "repo-guard contracts . --catalog --base",
+                "## Stop-and-Ask boundaries",
+                "## Verification gate",
+            ),
+        )
+        self._assert_trigger_eval_set("service-contracts", SERVICE_CONTRACTS_EVALS)
+
+    def test_contract_retrieval_workflow_valid_and_triggers_accurately(self) -> None:
+        self._assert_workflow_basics(
+            "contract-retrieval",
+            (
+                "contract-retriever",
+                "static-first",
+                "Context Pack",
+                "agent-os catalog query",
+                "## Gaps",
+                "## Stop-and-Ask boundaries",
+                "## Verification gate",
+            ),
+        )
+        self._assert_trigger_eval_set("contract-retrieval", CONTRACT_RETRIEVAL_EVALS)
+
+    def test_global_rules_include_single_conditional_service_catalog_bullet_within_module_ceiling(self) -> None:
+        bundle_src = PROJECT_ROOT / "src" / "agent_os" / "plugin_bundle.py"
+        self.assertLessEqual(len(bundle_src.read_text(encoding="utf-8").splitlines()), 600)
+        workflows = compile_providers.load_workflows(PROJECT_ROOT / ".ai")
+        rules = plugin_bundle.render_global_rules_md("0.5.0", validate_constitution.NEVER_GRANTABLE_CAPABILITIES, workflows)
+        self.assertIn("catalog-info.yaml", rules)
+        self.assertIn("contract-retriever", rules)
+        self.assertIn("agent-os catalog validate --fit", rules)
+        self.assertNotIn("tools/", rules)
 
 
 if __name__ == "__main__":
