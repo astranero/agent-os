@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from agent_os import service_catalog as sc  # noqa: E402
 
 try:  # jsonschema is a dev-only dependency; the runtime validator is hand-coded.
     import jsonschema
@@ -15,21 +19,82 @@ except ImportError:  # pragma: no cover - reported via skip reason
 
 SCHEMA_PATH = PROJECT_ROOT / ".ai" / "policies" / "service-catalog.schema.json"
 
+VALID_DOCS = [
+    {"apiVersion": sc.API_VERSION, "kind": "Domain", "metadata": {"name": "d"}, "spec": {"owner": "o"}},
+    {"apiVersion": sc.API_VERSION, "kind": "System", "metadata": {"name": "s", "annotations": {
+        sc.TOPOLOGY_ANNOTATION: "microservices"}}, "spec": {"owner": "o", "domain": "d"}},
+    {"apiVersion": sc.API_VERSION, "kind": "Component", "metadata": {"name": "c"},
+     "spec": {"type": "service", "lifecycle": "x", "owner": "o", "consumesApis": ["a"]}},
+    {"apiVersion": sc.API_VERSION, "kind": "API", "metadata": {"name": "a"},
+     "spec": {"type": "asyncapi", "lifecycle": "x", "owner": "o", "definition": {"$text": "./c.yaml"}}},
+    {"apiVersion": sc.API_VERSION, "kind": "API", "metadata": {"name": "inline"},
+     "spec": {"type": "openapi", "lifecycle": "x", "owner": "o", "definition": "openapi: 3.1.0"}},
+    {"apiVersion": sc.API_VERSION, "kind": "Location", "metadata": {"name": "l"}, "spec": {"targets": ["./a.yaml"]}},
+]
+
+
+def _mutate(index: int, path: tuple[str, ...], value: object) -> dict:
+    doc = json.loads(json.dumps(VALID_DOCS[index]))
+    node = doc
+    for key in path[:-1]:
+        node = node[key]
+    if value is _DELETE:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return doc
+
+
+_DELETE = object()
+INVALID_DOCS = [
+    _mutate(0, ("apiVersion",), "backstage.io/v2"),
+    _mutate(0, ("kind",), "Group"),
+    _mutate(0, ("metadata", "name"), "bad name!"),
+    _mutate(0, ("metadata", "name"), "x" * 64),
+    _mutate(0, ("spec", "owner"), _DELETE),
+    _mutate(1, ("metadata", "annotations", sc.TOPOLOGY_ANNOTATION), "serverless"),
+    _mutate(2, ("spec", "lifecycle"), _DELETE),
+    _mutate(2, ("spec", "consumesApis"), "a"),
+    _mutate(2, ("metadata", "annotations"), {sc.BASE_URL_ENV_ANNOTATION: "lower_case"}),
+    _mutate(3, ("spec", "type"), "soap"),
+    _mutate(3, ("spec", "definition"), {"$text": "./a", "extra": 1}),
+    _mutate(3, ("spec", "definition"), _DELETE),
+    _mutate(5, ("spec", "targets"), []),
+    _mutate(5, ("spec",), {"target": "./a", "targets": ["./b"]}),
+    _mutate(5, ("spec",), {"type": "url", "target": "https://x"}),
+    _mutate(0, ("spec",), "not-a-mapping"),
+    _mutate(0, ("metadata",), _DELETE),
+]
+
 
 class SchemaCrossCheckTests(unittest.TestCase):
     def setUp(self) -> None:
         self.schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    def test_schema_is_valid_draft_2020_12(self) -> None:
+    def test_schema_constants_match_module_constants(self) -> None:
+        self.assertEqual(self.schema["properties"]["apiVersion"]["const"], sc.API_VERSION)
+        self.assertEqual(tuple(self.schema["properties"]["kind"]["enum"]), sc.SUPPORTED_KINDS)
+        self.assertEqual(self.schema["$defs"]["entityName"]["pattern"], sc.NAME_PATTERN.pattern)
+        self.assertEqual(self.schema["$defs"]["envVarName"]["pattern"], sc.ENV_VAR_PATTERN.pattern)
+        self.assertEqual(tuple(self.schema["$defs"]["apiSpec"]["properties"]["type"]["enum"]),
+                         sc.API_TYPES)
+
+    def test_hand_coded_validator_accepts_valid_and_rejects_invalid_documents(self) -> None:
+        for doc in VALID_DOCS:
+            self.assertEqual(sc.validate_document(doc), [], doc)
+        for doc in INVALID_DOCS:
+            self.assertNotEqual(sc.validate_document(doc), [], doc)
+
+    def test_jsonschema_agrees_with_hand_coded_validator(self) -> None:
         if jsonschema is None:
             raise unittest.SkipTest("jsonschema not installed: schema cross-check UNVERIFIED")
         validator_cls = jsonschema.validators.validator_for(self.schema)
         validator_cls.check_schema(self.schema)
-        self.assertEqual(self.schema["properties"]["apiVersion"]["const"], "backstage.io/v1alpha1")
-        self.assertEqual(
-            tuple(self.schema["properties"]["kind"]["enum"]),
-            ("Domain", "System", "Component", "API", "Location"),
-        )
+        validator = validator_cls(self.schema)
+        for doc in VALID_DOCS + INVALID_DOCS:
+            schema_ok = not list(validator.iter_errors(doc))
+            hand_ok = not sc.validate_document(doc)
+            self.assertEqual(schema_ok, hand_ok, doc)
 
 
 if __name__ == "__main__":
