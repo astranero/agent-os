@@ -228,6 +228,15 @@ def _resolve_tool_cmd(root: Path, module_name: str) -> list[str]:
     return [sys.executable, "-m", f"agent_os.{module_name}"]
 
 
+def _governance_failure_category(name: str, output: str) -> str:
+    if name != "service-catalog":
+        return "infra"
+    lowered = output.lower()
+    if any(tok in lowered for tok in ("context fit: red", "fit_red", "[red]")):
+        return "fit_red"
+    return "contract_break"
+
+
 def run_governance_checks(root: Path) -> list[CheckResult]:
     """Run all applicable Agent OS governance, drift, rules, and security checks."""
     cmd_for = lambda mod: _resolve_tool_cmd(root, mod)
@@ -237,6 +246,7 @@ def run_governance_checks(root: Path) -> list[CheckResult]:
         ("provider-drift", (root / ".ai/policies/role-permissions.yaml").is_file(), [*cmd_for("compile_providers"), "--check", "--root", str(root)]),
         ("repository-rules", (root / ".ai/policies/main-branch-ruleset.json").is_file(), [*cmd_for("validate_repository_rules"), "--root", str(root)]),
         ("agent-surface-audit", True, [*cmd_for("audit_agent_surface"), "--root", str(root)]),
+        ("service-catalog", (root / "catalog-info.yaml").is_file(), [sys.executable, "-m", "agent_os.catalog_query", "validate", "--fit", "--root", str(root)]),
     ]
     results: list[CheckResult] = []
     for name, applicable, cmd in specs:
@@ -248,7 +258,7 @@ def run_governance_checks(root: Path) -> list[CheckResult]:
             combined = stdout or stderr
             last_line = combined.splitlines()[-1] if combined else ("OK" if code == 0 else "failed")
             if code != 0:
-                sp.fail("infra", error_type="GovernanceCheckFailed", message=last_line)
+                sp.fail(_governance_failure_category(name, combined), error_type="GovernanceCheckFailed", message=last_line)
         results.append(
             CheckResult(name, " ".join(Path(c).name if i == 1 else c for i, c in enumerate(cmd)), "PASS" if code == 0 else "FAIL", code, elapsed_ms, last_line)
         )
@@ -321,22 +331,30 @@ def _rg_info_category(rg_info: dict[str, Any]) -> str:
     return "infra"
 
 
+def _failed_check_category(checks: list[CheckResult], rg_info: dict[str, Any], jit_rep: dict[str, Any] | None) -> str:
+    failed = {c.name: c for c in checks if c.status == "FAIL"}
+    if "unittest" in failed:
+        return "test_fail"
+    if "jittest" in failed:
+        return "tampering" if (jit_rep and jit_rep.get("shortcut_findings")) else "mutation_survived"
+    if "service-catalog" in failed:
+        return _governance_failure_category("service-catalog", failed["service-catalog"].summary)
+    if "repo-guard" in failed:
+        return _rg_info_category(rg_info)
+    return "infra"
+
+
 def _verify_failure_category(
     checks: list[CheckResult],
     diff_audit: dict[str, Any],
     rg_info: dict[str, Any],
     jit_rep: dict[str, Any] | None,
 ) -> str:
-    failed_names = {c.name for c in checks if c.status == "FAIL"}
-    if "unittest" in failed_names:
+    if any(c.name == "unittest" and c.status == "FAIL" for c in checks):
         return "test_fail"
     if diff_audit.get("hazards"):
         return _diff_hazard_category(diff_audit["hazards"])
-    if "jittest" in failed_names:
-        return "tampering" if (jit_rep and jit_rep.get("shortcut_findings")) else "mutation_survived"
-    if "repo-guard" in failed_names:
-        return _rg_info_category(rg_info)
-    return "infra"
+    return _failed_check_category(checks, rg_info, jit_rep)
 
 
 def _traced_diff_audit(repo_root: Path, diff_base: str | None, strict_batch: bool) -> dict[str, Any]:

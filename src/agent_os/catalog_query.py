@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
+import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from agent_os import catalog_extract as ce
-from agent_os import context_fit, service_catalog
+from agent_os import context_fit, paths, service_catalog, telemetry
 
 CACHE_BREAKPOINT = "--- [CACHE BREAKPOINT] ---"
 DEFAULT_BUDGET_TOKENS = 3000
@@ -351,3 +355,129 @@ def render_graph_markdown(graph: dict[str, Any]) -> str:
     lines.extend(("", "## Edges"))
     lines.extend([f"- `{e['consumer']} --[{e['api']}]--> {e['provider']}`" for e in graph["edges"]] or ["None."])
     return "\n".join(lines) + "\n"
+
+
+def _emit_json_or_text(payload: Any, text: str, as_json: bool) -> None:
+    print(json.dumps(payload, indent=2) if as_json else text.rstrip())
+
+
+def _record_validate_span(
+    sp: telemetry.Span, issues: list[service_catalog.CatalogIssue], index: service_catalog.CatalogIndex, fit_rep: context_fit.CatalogFitReport | None
+) -> None:
+    sp.update({
+        "agent_os.catalog.issues_count": len(issues),
+        "agent_os.catalog.service_count": len(index.services),
+        "agent_os.catalog.fit_status": fit_rep.status if fit_rep else None,
+    })
+    if issues:
+        sp.fail("contract_break", error_type="CatalogValidationFailed", message=str(issues[0]))
+    elif fit_rep is not None and not fit_rep.passed:
+        msg = fit_rep.findings[0].message if fit_rep.findings else "context fit red"
+        sp.fail("fit_red", error_type="ContextFitExceeded", message=msg)
+
+
+def _format_validate_text(
+    issues: list[service_catalog.CatalogIssue], service_count: int, fit_rep: context_fit.CatalogFitReport | None
+) -> str:
+    status = "PASS" if not issues else f"FAIL ({len(issues)} issue(s))"
+    lines = [f"Catalog validation: {status} ({service_count} service(s))", *(f"  - {i}" for i in issues)]
+    if fit_rep is not None:
+        lines.append(context_fit.render_fit_report(fit_rep))
+    return "\n".join(lines)
+
+
+def _cmd_validate(opts: argparse.Namespace) -> int:
+    root = paths.resolve_project_root(opts.root)
+    with telemetry.span("catalog.validate") as sp:
+        sp.set("agent_os.catalog.fit_enabled", bool(opts.fit))
+        try:
+            catalog = service_catalog.load_catalog(root)
+        except service_catalog.CatalogError as err:
+            sp.fail("infra", error_type="CatalogError", message=str(err))
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        issues = service_catalog.validate_catalog(catalog)
+        index = service_catalog.build_index(catalog)
+        fit_rep = context_fit.evaluate_catalog_fit(index) if opts.fit else None
+        _record_validate_span(sp, issues, index, fit_rep)
+        passed = not issues and (fit_rep is None or fit_rep.passed)
+        payload: dict[str, Any] = {
+            "root": catalog.root.as_posix(), "passed": passed,
+            "issues": [asdict(i) for i in issues], "fit": fit_rep.to_dict() if fit_rep else None,
+        }
+        _emit_json_or_text(payload, _format_validate_text(issues, len(index.services), fit_rep), bool(opts.as_json))
+        return 0 if passed else 1
+
+
+def _cmd_query(opts: argparse.Namespace) -> int:
+    root = paths.resolve_project_root(opts.root)
+    with telemetry.span("catalog.query", service=opts.service) as sp:
+        sp.set("agent_os.catalog.budget_tokens", int(opts.budget))
+        try:
+            pack = query_catalog(root, opts.task, service=opts.service, budget=int(opts.budget))
+        except (service_catalog.CatalogError, ValueError) as err:
+            sp.fail("infra", error_type=type(err).__name__, message=str(err))
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        sp.update({
+            "agent_os.catalog.pack_tokens": pack.tokens_used,
+            "agent_os.catalog.gap_count": len(pack.gaps),
+            "agent_os.catalog.services_in_scope": len(pack.services_in_scope),
+            "agent_os.catalog.truncated": pack.truncated,
+            "agent_os.catalog.counter_method": pack.counter_method,
+        })
+        _emit_json_or_text(pack.to_dict(), pack.markdown, bool(opts.as_json))
+        return 0
+
+
+def _cmd_graph(opts: argparse.Namespace) -> int:
+    root = paths.resolve_project_root(opts.root)
+    with telemetry.span("catalog.graph") as sp:
+        try:
+            graph = build_graph_report(root)
+        except service_catalog.CatalogError as err:
+            sp.fail("infra", error_type="CatalogError", message=str(err))
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        sp.update({
+            "agent_os.catalog.system_count": len(graph["systems"]),
+            "agent_os.catalog.service_count": len(graph["services"]),
+            "agent_os.catalog.api_count": len(graph["apis"]),
+            "agent_os.catalog.edge_count": len(graph["edges"]),
+        })
+        _emit_json_or_text(graph, render_graph_markdown(graph), bool(opts.as_json))
+        return 0
+
+
+def build_catalog_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser for `agent-os catalog`."""
+    parser = argparse.ArgumentParser(prog="agent-os catalog", description="Validate, query, and inspect contract-first service catalogs.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_val = sub.add_parser("validate", help="Validate catalog-info.yaml descriptors and optional context-fit budgets")
+    p_val.add_argument("--fit", action="store_true", help="also evaluate context-rot fit budgets")
+    p_val.add_argument("--root", type=Path, default=None, help="project root directory")
+    p_val.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+
+    p_q = sub.add_parser("query", help="Build a budgeted static-first Context Pack for a task")
+    p_q.add_argument("task", help="task description or search query")
+    p_q.add_argument("--service", default=None, help="anchor service name")
+    p_q.add_argument("--budget", type=int, default=DEFAULT_BUDGET_TOKENS, help="token budget ceiling")
+    p_q.add_argument("--root", type=Path, default=None, help="project root directory")
+    p_q.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+
+    p_g = sub.add_parser("graph", help="Render service dependency graph")
+    p_g.add_argument("--root", type=Path, default=None, help="project root directory")
+    p_g.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+    return parser
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `agent-os catalog validate|query|graph`."""
+    opts = build_catalog_parser().parse_args(list(arguments) if arguments is not None else None)
+    handlers = {"validate": _cmd_validate, "query": _cmd_query, "graph": _cmd_graph}
+    return handlers[opts.subcommand](opts)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

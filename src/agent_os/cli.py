@@ -24,6 +24,7 @@ Commands:
     watchdog  Evaluate run liveness and emit Kill-and-Recover escalation packets
     status    Inspect active and historical coordinator runs
     telemetry Inspect step-level trace waterfalls, failure funnels, and OTLP exports
+    catalog   Validate, query, and inspect contract-first service catalogs
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "watchdog": "Classify active run health and emit escalation packets",
     "status": "Show tracked coordinator run ledgers",
     "telemetry": "Inspect step-level trace waterfalls, failure funnels, and OTLP exports",
+    "catalog": "Validate, query, and inspect contract-first service catalogs",
 }
 
 
@@ -155,6 +157,11 @@ def _dispatch_telemetry(rest: list[str]) -> int:
     return int(telemetry_cli.main(rest))
 
 
+def _dispatch_catalog(rest: list[str]) -> int:
+    from agent_os import catalog_query
+    return int(catalog_query.main(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -177,6 +184,7 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "attest": _dispatch_attest,
     "verify-receipt": _dispatch_verify_receipt,
     "telemetry": _dispatch_telemetry,
+    "catalog": _dispatch_catalog,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),

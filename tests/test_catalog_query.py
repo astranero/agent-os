@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
 import sys
 import tempfile
 import textwrap
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from agent_os import catalog_extract as ce, catalog_query as cq, context_fit as cf, service_catalog as sc  # noqa: E402
+from agent_os import catalog_extract as ce, catalog_query as cq, cli, context_fit as cf, service_catalog as sc, telemetry, verify_harness  # noqa: E402
 
 ROOT_CAT = (
     "apiVersion: backstage.io/v1alpha1\nkind: System\n"
@@ -180,6 +185,83 @@ class CatalogQueryContextPackTests(unittest.TestCase):
         md = cq.render_graph_markdown(graph)
         self.assertIn("billing --[accounts-http]--> accounts", md)
         self.assertIn("`shop` (microservices)", md)
+
+
+class CatalogCliAndVerifyHarnessTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve() / "repo"
+        self.tel_dir = Path(self._tmp.name).resolve() / "_tel"
+        env_patch = mock.patch.dict(os.environ, {"AGENT_OS_TELEMETRY_DIR": str(self.tel_dir), "AGENT_OS_TELEMETRY": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for rel, body in (
+            ("catalog-info.yaml", ROOT_CAT),
+            ("services/accounts/catalog-info.yaml", ACCOUNTS_CAT),
+            ("services/accounts/contracts/openapi.yaml", ACCOUNTS_OPENAPI),
+            ("services/accounts/contracts/accounts.proto", ACCOUNTS_PROTO),
+            ("services/accounts/README.md", make_readme("Manage accounts.", "Postgres accounts.", "pytest services/accounts/tests")),
+            ("services/billing/catalog-info.yaml", BILLING_CAT),
+            ("services/billing/contracts/asyncapi.yaml", BILLING_ASYNCAPI),
+            ("services/billing/README.md", make_readme("Manage billing.", "Postgres invoices.", "pytest services/billing/tests")),
+        ):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(textwrap.dedent(body), encoding="utf-8")
+
+    def _run_cli(self, args: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_catalog_cli_validate_query_graph_json_and_telemetry_spans(self) -> None:
+        code, out, _ = self._run_cli(["catalog", "validate", "--fit", "--root", str(self.root), "--json"])
+        self.assertEqual(code, 0)
+        val = json.loads(out)
+        self.assertTrue(val["passed"] and val["fit"]["passed"])
+
+        code_q, out_q, _ = self._run_cli(["catalog", "query", "fetch customer account", "--service", "billing", "--budget", "3000", "--root", str(self.root), "--json"])
+        self.assertEqual(code_q, 0)
+        qdata = json.loads(out_q)
+        self.assertIn("billing", qdata["services_in_scope"])
+        self.assertIn("--- [CACHE BREAKPOINT] ---", qdata["markdown"])
+
+        code_g, out_g, _ = self._run_cli(["catalog", "graph", "--root", str(self.root), "--json"])
+        self.assertEqual(code_g, 0)
+        self.assertEqual(len(json.loads(out_g)["edges"]), 1)
+
+        # Fit-red failure exits non-zero and marks catalog.validate with fit_red
+        (self.root / "services/billing/src").mkdir(parents=True)
+        (self.root / "services/billing/src/bloat.py").write_text("x" * 170_000, encoding="utf-8")
+        code_red, out_red, _ = self._run_cli(["catalog", "validate", "--fit", "--root", str(self.root)])
+        self.assertEqual(code_red, 1)
+        self.assertIn("RED", out_red)
+
+        spans = telemetry.read_spans(self.tel_dir)
+        stages = [s["attributes"]["agent_os.stage"] for s in spans]
+        for expected_stage in ("catalog.validate", "gate.context_fit", "catalog.query", "catalog.graph"):
+            self.assertIn(expected_stage, stages)
+        failed_val = [s for s in spans if s["attributes"]["agent_os.stage"] == "catalog.validate" and s["status"] == "error"]
+        self.assertEqual(failed_val[-1]["attributes"]["agent_os.failure_category"], "fit_red")
+        for sp in spans:
+            self.assertEqual(telemetry.validate_span(sp), [])
+
+    def test_verify_harness_runs_service_catalog_check_automatically(self) -> None:
+        rep_ok = verify_harness.build_verification_report(self.root, no_repo_guard=True)
+        by_name = {c["name"]: c for c in rep_ok["checks"]}
+        self.assertEqual(by_name["service-catalog"]["status"], "PASS")
+        self.assertEqual(rep_ok["overall_status"], "PASS")
+
+        (self.root / "services/accounts/src").mkdir(parents=True)
+        (self.root / "services/accounts/src/bloat.py").write_text("x" * 170_000, encoding="utf-8")
+        rep_fail = verify_harness.build_verification_report(self.root, no_repo_guard=True)
+        by_name_fail = {c["name"]: c for c in rep_fail["checks"]}
+        self.assertEqual((by_name_fail["service-catalog"]["status"], rep_fail["overall_status"]), ("FAIL", "FAIL"))
+        verify_spans = [s for s in telemetry.read_spans(self.tel_dir) if s["status"] == "error"]
+        self.assertTrue(any(s["attributes"]["agent_os.stage"] == "gate.service-catalog" and s["attributes"]["agent_os.failure_category"] == "fit_red" for s in verify_spans))
+        self.assertTrue(any(s["attributes"]["agent_os.stage"] == "verify" and s["attributes"]["agent_os.failure_category"] == "fit_red" for s in verify_spans))
 
 
 if __name__ == "__main__":
