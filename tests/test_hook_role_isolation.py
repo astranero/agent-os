@@ -1,0 +1,151 @@
+"""Behavioral tests for A11b: per-worktree role isolation, S1 roles, services/ prefix, and bundled fallback."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from agent_os import hook_policy, hook_runtime  # noqa: E402
+
+
+def _init_git_repo(target: Path, *, with_ai: bool = True) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    if with_ai:
+        shutil.copytree(PROJECT_ROOT / ".ai", target / ".ai")
+    else:
+        (target / "README.md").write_text("# demo\n", encoding="utf-8")
+    for cmd in (["init", "-b", "main"], ["config", "user.email", "dev@example.com"], ["config", "user.name", "Test"], ["add", "."], ["commit", "-m", "init"]):
+        subprocess.run(["git", *cmd], cwd=str(target), capture_output=True, check=True)
+
+
+class HookRoleIsolationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_root = Path(self._tmp.name)
+        self._orig_role = os.environ.pop("AGENT_OS_ROLE", None)
+
+    def tearDown(self) -> None:
+        if self._orig_role is not None:
+            os.environ["AGENT_OS_ROLE"] = self._orig_role
+        else:
+            os.environ.pop("AGENT_OS_ROLE", None)
+        self._tmp.cleanup()
+
+    def test_role_precedence_and_concurrent_worktree_isolation(self) -> None:
+        repo = self.tmp_root / "repo"
+        _init_git_repo(repo, with_ai=True)
+        wt_a, wt_b, wt_c = self.tmp_root / "wt-a", self.tmp_root / "wt-b", self.tmp_root / "wt-c"
+        for branch, wt in (("card/a", wt_a), ("card/b", wt_b), ("card/c", wt_c)):
+            subprocess.run(["git", "worktree", "add", "-b", branch, str(wt), "HEAD"], cwd=str(repo), capture_output=True, check=True)
+
+        (repo / ".agent-os").mkdir()
+        (repo / ".agent-os" / "active-run.json").write_text(json.dumps({"role": "architect"}), encoding="utf-8")
+        (wt_a / ".agent-os").mkdir()
+        (wt_a / ".agent-os" / "run.json").write_text(json.dumps({"role": "service-coder"}), encoding="utf-8")
+        (wt_b / ".agent-os").mkdir()
+        (wt_b / ".agent-os" / "run.json").write_text(json.dumps({"role": "service-verifier"}), encoding="utf-8")
+
+        # Precedence: AGENT_OS_ROLE > <worktree>/.agent-os/run.json > <repo>/.agent-os/active-run.json
+        self.assertEqual(hook_policy.detect_active_role(wt_a), "service-coder")
+        self.assertEqual(hook_policy.detect_active_role(wt_b), "service-verifier")
+        self.assertEqual(hook_policy.detect_active_role(wt_c), "architect")
+        self.assertEqual(hook_policy.detect_active_role(repo, worktree_root=wt_a), "service-coder")
+        with mock.patch.dict(os.environ, {"AGENT_OS_ROLE": "contract-retriever"}):
+            self.assertEqual(hook_policy.detect_active_role(wt_a), "contract-retriever")
+
+        # Concurrent hook evaluations across parallel worktrees never clobber each other
+        results: dict[str, list[str | None]] = {"a": [], "b": []}
+        barrier = threading.Barrier(2)
+
+        def eval_wt(key: str, wt: Path) -> None:
+            barrier.wait()
+            payload = {"toolCall": {"name": "write_file", "args": {"Path": str(wt / "services" / "billing" / "app.py")}}}
+            for _ in range(10):
+                results[key].append(hook_runtime.evaluate_pre_tool(payload, wt))
+
+        t1 = threading.Thread(target=eval_wt, args=("a", wt_a))
+        t2 = threading.Thread(target=eval_wt, args=("b", wt_b))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertTrue(all(r is None for r in results["a"]), results["a"])
+        self.assertTrue(all(r is not None and "read-only" in r for r in results["b"]), results["b"])
+
+    def test_services_prefix_and_read_only_role_enforcement(self) -> None:
+        repo = self.tmp_root / "ai-repo"
+        repo.mkdir()
+        shutil.copytree(PROJECT_ROOT / ".ai", repo / ".ai")
+        self.assertIn("services/", hook_policy.PROD_CODE_PREFIXES)
+        self.assertIn(".agent-os/run.json", hook_policy.ALWAYS_PROTECTED_FILES)
+
+        for role in ("service-coder", "backend-developer"):
+            self.assertIsNone(hook_policy.evaluate_role_write(role, "services/billing/main.py", repo))
+            self.assertIsNotNone(hook_policy.evaluate_role_write(role, "requirements.txt", repo))
+            self.assertIsNotNone(hook_policy.evaluate_role_write(role, ".agent-os/run.json", repo))
+
+        for role in ("reviewer", "service-verifier", "contract-retriever"):
+            deny_svc = hook_policy.evaluate_role_write(role, "services/billing/main.py", repo)
+            deny_doc = hook_policy.evaluate_role_write(role, "README.md", repo)
+            self.assertIsNotNone(deny_svc, role)
+            self.assertIn("read-only", deny_svc or "")
+            self.assertIsNotNone(deny_doc, role)
+            self.assertIn("read-only", deny_doc or "")
+
+        # Non-coding roles lacking implement_feature_code are blocked from services/
+        deny_arch = hook_policy.evaluate_role_write("architect", "services/billing/main.py", repo)
+        self.assertIsNotNone(deny_arch)
+        self.assertIn("implement_feature_code", deny_arch or "")
+
+    def test_non_ai_catalog_repo_bundled_fallback_and_fail_closed_boundaries(self) -> None:
+        catalog_repo = self.tmp_root / "catalog-repo"
+        catalog_repo.mkdir()
+        (catalog_repo / "catalog-info.yaml").write_text("apiVersion: backstage.io/v1alpha1\nkind: System\n", encoding="utf-8")
+
+        # Non-.ai catalog repo allows service-coder via bundled fallback and denies service-verifier
+        with mock.patch.dict(os.environ, {"AGENT_OS_ROLE": "service-coder"}):
+            self.assertIsNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", catalog_repo))
+            self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", "requirements.txt", catalog_repo))
+        with mock.patch.dict(os.environ, {"AGENT_OS_ROLE": "service-verifier"}):
+            denied = hook_policy.evaluate_role_write("service-verifier", "services/orders/app.py", catalog_repo)
+            self.assertIsNotNone(denied)
+            self.assertIn("read-only", denied or "")
+
+        # Catalog repo with per-worktree run.json (without AGENT_OS_ROLE) also falls back cleanly
+        (catalog_repo / ".agent-os").mkdir()
+        (catalog_repo / ".agent-os" / "run.json").write_text(json.dumps({"role": "service-coder"}), encoding="utf-8")
+        self.assertEqual(hook_policy.detect_active_role(catalog_repo), "service-coder")
+        self.assertIsNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", catalog_repo))
+
+        # Plain non-.ai repo: AGENT_OS_ROLE falls back; without AGENT_OS_ROLE fails closed
+        plain = self.tmp_root / "plain-repo"
+        plain.mkdir()
+        with mock.patch.dict(os.environ, {"AGENT_OS_ROLE": "service-coder"}):
+            self.assertIsNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", plain))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", plain))
+
+        # Repo with .ai/ dir missing role-permissions.yaml still fails closed
+        broken_ai = self.tmp_root / "broken-ai"
+        (broken_ai / ".ai").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"AGENT_OS_ROLE": "service-coder"}):
+            self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", broken_ai))
+
+        # Tampered hook-policy.json in catalog repo still fails closed
+        (catalog_repo / ".agents").mkdir()
+        (catalog_repo / ".agents" / "hook-policy.json").write_text('{"schema_version": 1, "digest": "bad"}', encoding="utf-8")
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", catalog_repo))
+
+
+if __name__ == "__main__":
+    unittest.main()

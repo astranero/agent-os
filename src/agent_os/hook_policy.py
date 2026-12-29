@@ -28,10 +28,11 @@ REPO_HOOK_CONFIG_RELS = (
 ALWAYS_PROTECTED_PREFIXES = (".github/workflows/",)
 ALWAYS_PROTECTED_FILES = frozenset({
     ".ai/policies/main-branch-ruleset.json", ".ai/policies/role-permissions.yaml",
-    ".agent-os/active-run.json", ".agents/hook-policy.json", ".agents/hooks.json",
+    ".agent-os/active-run.json", ".agent-os/run.json", ".agents/hook-policy.json", ".agents/hooks.json",
     ".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".github/CODEOWNERS",
 })
-PROD_CODE_PREFIXES = ("src/", "tools/", "app/", "lib/", "pkg/")
+PROD_CODE_PREFIXES = ("src/", "tools/", "app/", "lib/", "pkg/", "services/")
+READ_ONLY_ROLES = frozenset({"reviewer", "service-verifier", "contract-retriever"})
 DEPENDENCY_FILES = frozenset({"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml", "go.mod"})
 
 
@@ -71,20 +72,67 @@ def parse_role_permissions_stdlib(policy_path: Path) -> dict[str, dict[str, set[
     return roles
 
 
-def detect_active_role(repo_root: Path) -> str | None:
-    """Detect active Agent OS role from `AGENT_OS_ROLE` or `.agent-os/active-run.json`."""
-    env_role = os.environ.get("AGENT_OS_ROLE", "").strip()
-    if env_role:
-        return env_role
-    active_file = repo_root / ".agent-os" / "active-run.json"
-    if not active_file.is_file():
+def _read_role_file(path: Path) -> str | None:
+    """Read a non-empty `role` string from a JSON run pointer file, or return None."""
+    if not path.is_file():
         return None
     try:
-        data = json.loads(active_file.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     role = data.get("role") if isinstance(data, dict) else None
     return str(role).strip() if isinstance(role, str) and role.strip() else None
+
+
+def _resolve_git_main_root(path: Path) -> Path | None:
+    """Resolve the primary repository root for a linked git worktree without subprocesses."""
+    dot_git = path / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first_line.lower().startswith("gitdir:"):
+        return None
+    raw_dir = first_line.split(":", 1)[1].strip()
+    if not raw_dir:
+        return None
+    gitdir = Path(raw_dir)
+    gitdir = gitdir.resolve() if gitdir.is_absolute() else (path / gitdir).resolve()
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            common_raw = commondir_file.read_text(encoding="utf-8").strip()
+            common = Path(common_raw)
+            common = common.resolve() if common.is_absolute() else (gitdir / common).resolve()
+            if common.name == ".git":
+                return common.parent
+        except OSError:
+            return None
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+        return gitdir.parent.parent.parent
+    return None
+
+
+def detect_active_role(repo_root: Path, worktree_root: Path | None = None) -> str | None:
+    """Detect active role with precedence: `AGENT_OS_ROLE` -> `<wt>/.agent-os/run.json` -> `.agent-os/active-run.json`."""
+    env_role = os.environ.get("AGENT_OS_ROLE", "").strip()
+    if env_role:
+        return env_role
+    candidates: list[Path] = []
+    if worktree_root is not None:
+        candidates.append(worktree_root / ".agent-os" / "run.json")
+    candidates.append(repo_root / ".agent-os" / "run.json")
+    candidates.append(repo_root / ".agent-os" / "active-run.json")
+    main_root = _resolve_git_main_root(worktree_root or repo_root)
+    if main_root is not None and main_root != repo_root.resolve():
+        candidates.append(main_root / ".agent-os" / "active-run.json")
+    for pointer in candidates:
+        role = _read_role_file(pointer)
+        if role:
+            return role
+    return None
 
 
 def relative_repo_path(target_path: str, repo_root: Path) -> str | None:
@@ -97,11 +145,38 @@ def relative_repo_path(target_path: str, repo_root: Path) -> str | None:
         return None
 
 
+def _load_bundled_role_permissions() -> dict[str, dict[str, set[str]]]:
+    """Load packaged `role-permissions.yaml` via stdlib parser (zero PyYAML)."""
+    try:
+        from agent_os import resources
+        bundled = resources.bundled_data_root() / "ai" / "policies" / "role-permissions.yaml"
+    except (ImportError, FileNotFoundError):
+        return {}
+    return parse_role_permissions_stdlib(bundled)
+
+
+def _should_use_bundled_policy(repo_root: Path, local_policy: Path) -> bool:
+    """Allow bundled fallback for catalog repos or explicit `AGENT_OS_ROLE` in non-`.ai/` repos."""
+    if local_policy.is_file():
+        return False
+    if (repo_root / "catalog-info.yaml").is_file():
+        return True
+    return not (repo_root / ".ai").is_dir() and bool(os.environ.get("AGENT_OS_ROLE", "").strip())
+
+
 def _load_role_policy(role: str, repo_root: Path) -> tuple[dict[str, set[str]] | None, str | None]:
     ir_res = hook_ir.load_hook_ir(repo_root)
     if ir_res.error is not None:
         return None, ir_res.error
-    roles = ir_res.roles if ir_res.roles is not None else parse_role_permissions_stdlib(repo_root / ".ai" / "policies" / "role-permissions.yaml")
+    local_policy = repo_root / ".ai" / "policies" / "role-permissions.yaml"
+    if ir_res.roles is not None:
+        roles = ir_res.roles
+    elif local_policy.is_file():
+        roles = parse_role_permissions_stdlib(local_policy)
+    elif _should_use_bundled_policy(repo_root, local_policy):
+        roles = _load_bundled_role_permissions()
+    else:
+        roles = {}
     policy = roles.get(role)
     return (policy, None) if policy is not None else (None, f"Blocked write for unknown role '{role}' (not defined in role-permissions.yaml).")
 
@@ -124,8 +199,8 @@ def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | N
     policy, err = _load_role_policy(role, repo_root)
     if err is not None or policy is None:
         return err
-    if role == "reviewer":
-        return f"Blocked file write for role '{role}': reviewers are read-only and cannot modify '{rel or target_path}'."
+    if role in READ_ONLY_ROLES:
+        return f"Blocked file write for role '{role}': role is read-only and cannot modify '{rel or target_path}'."
     return _check_role_path_caps(role, policy["can"], rel, target_path)
 
 
