@@ -26,7 +26,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
-from agent_os import telemetry
+from agent_os import hook_policy, telemetry
 
 SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _LOCK_GUARD = threading.Lock()
@@ -79,11 +79,18 @@ def default_worktree_root() -> Path:
     return state_dir() / "worktrees"
 
 
-def repo_key(root: Path) -> str:
-    """Return a collision-resistant local-disk folder key for `root`."""
+def canonical_repo_root(root: Path) -> Path:
+    """Return the primary repository root for `root` (mapping linked git worktrees to main repo)."""
     resolved = Path(root).resolve()
-    digest = hashlib.sha256(resolved.as_posix().encode("utf-8")).hexdigest()[:12]
-    return f"{sanitize_id(resolved.name or 'repo')}-{digest}"
+    main_root = hook_policy.resolve_git_main_root(resolved)
+    return main_root if main_root is not None else resolved
+
+
+def repo_key(root: Path) -> str:
+    """Return a collision-resistant local-disk folder key for `root` (shared across worktrees)."""
+    canonical = canonical_repo_root(root)
+    digest = hashlib.sha256(canonical.as_posix().encode("utf-8")).hexdigest()[:12]
+    return f"{sanitize_id(canonical.name or 'repo')}-{digest}"
 
 
 def runs_dir(root: Path) -> Path:
@@ -137,7 +144,7 @@ def load_run(root: Path, card_id: str) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise LedgerError(f"corrupt run ledger for '{card_id}': {exc}") from exc
     if not isinstance(data, dict):
         raise LedgerError(f"corrupt run ledger for '{card_id}': expected JSON object")
@@ -154,14 +161,31 @@ def save_run(root: Path, run: Mapping[str, Any]) -> Path:
 def list_runs(root: Path) -> list[dict[str, Any]]:
     """Return all tracked run ledger dicts for `root`, sorted by filename."""
     folder = runs_dir(root)
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))] if folder.is_dir() else []
+    if not folder.is_dir():
+        return []
+    runs: list[dict[str, Any]] = []
+    for path in sorted(folder.glob("*.json")):
+        if path.name.startswith("."):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LedgerError(f"corrupt run ledger '{path.name}': {exc}") from exc
+        if not isinstance(data, dict):
+            raise LedgerError(f"corrupt run ledger '{path.name}': expected JSON object")
+        runs.append(data)
+    return runs
 
 
 def write_run_pointer(repo_root: Path, run: Mapping[str, Any]) -> Path:
     """Write per-worktree `.agent-os/run.json` or repo `.agent-os/active-run.json`."""
     pointer = {k: run.get(k) for k in ("card_id", "role", "branch", "worktree_path")}
     wt = run.get("worktree_path")
-    target = (Path(wt) / ".agent-os" / "run.json") if isinstance(wt, str) and wt else (Path(repo_root).resolve() / ".agent-os" / "active-run.json")
+    target = (
+        (Path(wt) / ".agent-os" / "run.json")
+        if isinstance(wt, str) and wt
+        else (canonical_repo_root(repo_root) / ".agent-os" / "active-run.json")
+    )
     atomic_write_json(target, pointer)
     return target
 
@@ -171,31 +195,48 @@ def clear_run_pointers(repo_root: Path, run: Mapping[str, Any]) -> None:
     wt = run.get("worktree_path")
     if isinstance(wt, str) and wt:
         (Path(wt) / ".agent-os" / "run.json").unlink(missing_ok=True)
-    active_file = Path(repo_root).resolve() / ".agent-os" / "active-run.json"
+    active_file = canonical_repo_root(repo_root) / ".agent-os" / "active-run.json"
     if not active_file.is_file():
         return
     try:
         current = json.loads(active_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return
     if isinstance(current, dict) and current.get("card_id") == run.get("card_id"):
         active_file.unlink(missing_ok=True)
 
 
 def _norm_levers(raw: Any) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
     if isinstance(raw, str):
         return tuple(p.strip() for p in raw.split(",") if p.strip()) or None
     if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-        return tuple(str(p).strip() for p in raw if str(p).strip()) or None
-    return None
+        return tuple(str(p).strip() for p in raw if str(p).strip())
+    raise LedgerError(f"invalid levers value: {raw!r}")
+
+
+def _norm_token_count(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LedgerError(f"invalid {name}: expected non-negative int, got {value!r}")
+    return value
 
 
 def coerce_attempt_telemetry(metrics: AttemptTelemetry | Mapping[str, Any] | None) -> AttemptTelemetry:
     """Normalize optional attempt telemetry dataclass or mapping into `AttemptTelemetry`."""
-    if metrics is None or isinstance(metrics, AttemptTelemetry):
-        return metrics or AttemptTelemetry()
-    keys = ("initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens", "request_model", "response_model", "failure_category")
-    return AttemptTelemetry(**{k: metrics.get(k) for k in keys}, levers=_norm_levers(metrics.get("levers")))
+    if metrics is None:
+        return AttemptTelemetry()
+    if isinstance(metrics, AttemptTelemetry):
+        data = asdict(metrics)
+    else:
+        data = dict(metrics)
+    token_keys = ("initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens")
+    tokens = {k: _norm_token_count(k, data.get(k)) for k in token_keys}
+    str_keys = ("request_model", "response_model", "failure_category")
+    strs = {k: (str(data[k]).strip() or None) if data.get(k) is not None else None for k in str_keys}
+    return AttemptTelemetry(**tokens, **strs, levers=_norm_levers(data.get("levers")))
 
 
 def build_attempt_entry(
@@ -257,4 +298,25 @@ def pause_run(root: Path, card_id: str, reset_at: str | None, *, reason: str = "
         run.update({"status": "quota_pause", "reset_at": reset_at, "pause_reason": reason, "paused_at": utc_now()})
         save_run(root, run)
     emit_ledger_span("quota_pause", run, message=f"{reason} (reset_at={reset_at})")
+    return run
+
+
+def resume_run(root: Path, card_id: str) -> dict[str, Any]:
+    """Resume a `quota_pause` run back to `in_progress` preserving attempts and worktree."""
+    with card_lock(root, card_id):
+        run = load_run(root, card_id)
+        if run is None or run.get("status") != "quota_pause":
+            status = "missing" if run is None else run.get("status")
+            raise LedgerError(f"cannot resume card '{card_id}' with status '{status}'")
+        now = utc_now()
+        run.update({
+            "status": "in_progress",
+            "resumed_at": now,
+            "last_heartbeat_at": now,
+            "reset_at": None,
+            "pause_reason": None,
+        })
+        save_run(root, run)
+        write_run_pointer(root, run)
+    emit_ledger_span("resume", run)
     return run

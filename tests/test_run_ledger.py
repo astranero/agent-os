@@ -134,6 +134,89 @@ class RunLedgerTests(unittest.TestCase):
         for sp in spans:
             self.assertEqual(telemetry.validate_span(sp), [], sp)
 
+    def test_multiprocess_flock_claim_race_and_linked_worktree_ledger_sharing(self) -> None:
+        env = dict(os.environ, PYTHONPATH=str(PROJECT_ROOT / "src"), PYTHONDONTWRITEBYTECODE="1")
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-m", "agent_os.coordinator", "claim", str(self.card), "--role", "service-coder", "--worktree", "--root", str(self.repo)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            for _ in range(6)
+        ]
+        results = []
+        for proc in procs:
+            out, err = proc.communicate()
+            results.append((proc.returncode, out, err))
+        self.assertEqual(sum(1 for rc, _, _ in results if rc == 0), 1, results)
+        self.assertEqual(sum(1 for rc, _, err in results if rc == 1 and "already claimed" in err), 5, results)
+
+        run = coordinator.get_status(self.repo, "pilot-create-account")[0]
+        wt = Path(run["worktree_path"])
+        # Linked worktree resolves to the exact same repo ledger and lockfile
+        self.assertEqual(run_ledger.repo_key(wt), run_ledger.repo_key(self.repo))
+        self.assertEqual(coordinator.get_status(wt, "pilot-create-account")[0]["status"], "in_progress")
+        self.assertEqual(coordinator.record_heartbeat(wt, "pilot-create-account", "from wt")["heartbeats"][-1]["note"], "from wt")
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "already claimed"):
+            coordinator.claim_card(wt, str(wt / ".ai/templates/examples/pilot-create-account.md"), "backend-developer")
+
+    def test_quota_pause_blocks_clobber_resumes_cleanly_and_partial_claim_rolls_back(self) -> None:
+        coordinator.claim_card(self.repo, str(self.card), "service-coder")
+        coordinator.record_attempt(self.repo, "pilot-create-account", "h1", "fail", "err1")
+        paused = run_ledger.pause_run(self.repo, "pilot-create-account", "2026-12-30T00:54:00Z")
+        self.assertEqual(paused["status"], "quota_pause")
+
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "paused"):
+            coordinator.claim_card(self.repo, str(self.card), "frontend-developer")
+        resumed = run_ledger.resume_run(self.repo, "pilot-create-account")
+        self.assertEqual((resumed["status"], len(resumed["attempts"])), ("in_progress", 1))
+        self.assertIsNone(resumed["reset_at"])
+        resume_spans = [
+            s for s in telemetry.read_spans()
+            if s["attributes"].get("agent_os.stage") == "ledger.record"
+            and s["attributes"].get("agent_os.ledger_action") == "resume"
+        ]
+        self.assertEqual(len(resume_spans), 1)
+        self.assertEqual(telemetry.validate_span(resume_spans[0]), [])
+        coordinator.abort_run(self.repo, "pilot-create-account", "cleanup")
+
+        # Partial claim failure rolls back worktree, newly created branch, and ledger
+        wt_root = self.tmp_root / "rollback-wt"
+        with mock.patch("agent_os.run_ledger.write_run_pointer", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                coordinator.claim_card(
+                    self.repo, str(self.card), "service-coder",
+                    coordinator.ClaimOptions(use_worktree=True, branch="card/rollback-test", worktree_base=wt_root),
+                )
+        self.assertFalse(any(wt_root.iterdir()) if wt_root.exists() else False)
+        branch_chk = subprocess.run(["git", "rev-parse", "--verify", "refs/heads/card/rollback-test"], cwd=str(self.repo), capture_output=True)
+        self.assertNotEqual(branch_chk.returncode, 0)
+        self.assertEqual(coordinator.get_status(self.repo, "pilot-create-account")[0]["status"], "aborted")
+
+    def test_validation_corrupt_ledger_handling_and_catalog_repo_claim_fallback(self) -> None:
+        coordinator.claim_card(self.repo, str(self.card), "service-coder")
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "invalid attempt outcome"):
+            coordinator.record_attempt(self.repo, "pilot-create-account", "h", "FAILED_TYPO", "err")
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "non-negative int"):
+            coordinator.record_attempt(self.repo, "pilot-create-account", "h", "fail", metrics={"initial_context_tokens": -5})
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "positive integer"):
+            coordinator.claim_card(self.repo, str(self.card), "service-coder", coordinator.ClaimOptions(max_attempts=0))
+        self.assertEqual(coordinator.main(["status", "--card", "   ", "--root", str(self.repo)]), 1)
+
+        corrupt = run_ledger.runs_dir(self.repo) / "broken.json"
+        corrupt.write_text("{not-json", encoding="utf-8")
+        with self.assertRaises(coordinator.CoordinatorError):
+            coordinator.get_status(self.repo)
+        self.assertEqual(coordinator.main(["status", "--root", str(self.repo)]), 1)
+
+        # Non-.ai catalog repo can claim a Ready card as service-coder via bundled fallback
+        cat_repo = self.tmp_root / "cat-repo"
+        cat_repo.mkdir()
+        (cat_repo / "catalog-info.yaml").write_text("apiVersion: backstage.io/v1alpha1\nkind: System\n", encoding="utf-8")
+        cat_card = cat_repo / "pilot-create-account.md"
+        cat_card.write_text(self.card.read_text(encoding="utf-8"), encoding="utf-8")
+        claimed = coordinator.claim_card(cat_repo, str(cat_card), "service-coder")
+        self.assertEqual(claimed["role"], "service-coder")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ and isolated git worktrees under `~/.local/state/agent-os/worktrees/`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import subprocess
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_os import run_ledger, telemetry, validate_card
+from agent_os import resources, run_ledger, telemetry, validate_card
 from agent_os import validate_constitution as constitution
 from agent_os.paths import resolve_project_root
 
@@ -55,8 +56,11 @@ def _sanitize_id(raw: str) -> str:
 
 
 def _load_run_or_raise(root: Path, card_id: str) -> dict[str, Any]:
-    """Load an existing run ledger or raise CoordinatorError if missing."""
-    run = run_ledger.load_run(root, card_id)
+    """Load an existing run ledger or raise CoordinatorError if missing or corrupt."""
+    try:
+        run = run_ledger.load_run(root, card_id)
+    except run_ledger.LedgerError as exc:
+        raise CoordinatorError(str(exc)) from exc
     if run is None:
         raise CoordinatorError(f"no run ledger found for card '{card_id}'")
     return run
@@ -87,6 +91,8 @@ def _resolve_card_path(root: Path, card_ref: str) -> Path:
 def _verify_role_can_claim(root: Path, role: str) -> None:
     """Verify `role` exists in `role-permissions.yaml` and holds `claim_ready_card`."""
     manifest_path = Path(root) / ".ai" / constitution.MANIFEST_RELATIVE_PATH
+    if not manifest_path.is_file() and not (Path(root) / ".ai").is_dir() and (Path(root) / "catalog-info.yaml").is_file():
+        manifest_path = resources.bundled_data_root() / "ai" / constitution.MANIFEST_RELATIVE_PATH
     manifest, errors = constitution.load_manifest(manifest_path)
     if manifest is None:
         raise CoordinatorError("; ".join(errors))
@@ -180,6 +186,46 @@ def _claim_failure_category(error: CoordinatorError) -> str:
     return "infra"
 
 
+def _check_existing_claim(
+    existing: dict[str, Any] | None, card_id: str, role: str, opts: ClaimOptions
+) -> dict[str, Any] | None:
+    """Return existing run on idempotent claim_id match, or raise on active/paused conflict."""
+    if existing is None:
+        return None
+    status = existing.get("status")
+    if status == "in_progress":
+        if opts.claim_id and existing.get("claim_id") == opts.claim_id and existing.get("role") == role:
+            return existing
+        raise CoordinatorError(
+            f"card '{card_id}' is already claimed by active role '{existing.get('role')}' (one owner enforced)"
+        )
+    if status == "quota_pause":
+        raise CoordinatorError(
+            f"card '{card_id}' is paused (quota_pause, reset_at={existing.get('reset_at')}); "
+            "resume or abort before re-claiming"
+        )
+    return None
+
+
+def _rollback_failed_claim(
+    repo_root: Path,
+    card_id: str,
+    existing: dict[str, Any] | None,
+    worktree_path: str | None,
+    created_branch: str | None,
+) -> None:
+    """Clean up freshly created worktree/branch and restore prior ledger after partial claim failure."""
+    with contextlib.suppress(OSError, run_ledger.LedgerError):
+        if existing is not None:
+            run_ledger.save_run(repo_root, existing)
+        else:
+            run_ledger.run_path(repo_root, card_id).unlink(missing_ok=True)
+    if worktree_path:
+        _run_git(["worktree", "remove", "--force", worktree_path], repo_root)
+    if created_branch:
+        _run_git(["branch", "-D", created_branch], repo_root)
+
+
 def _claim_card_impl(
     root: Path,
     card_ref: str,
@@ -188,49 +234,44 @@ def _claim_card_impl(
     sp: telemetry.Span,
 ) -> dict[str, Any]:
     opts = options or ClaimOptions()
+    if isinstance(opts.max_attempts, bool) or not isinstance(opts.max_attempts, int) or opts.max_attempts < 1:
+        raise CoordinatorError("max_attempts must be a positive integer")
     repo_root = Path(root).resolve()
     card_path = _resolve_card_path(repo_root, card_ref)
     card_id = _sanitize_id(card_path.stem)
     sp.set("agent_os.card_id", card_id)
-    card_text = card_path.read_text(encoding="utf-8")
-
-    card_errors = validate_card.validate_card(card_text, stage="ready")
+    card_errors = validate_card.validate_card(card_path.read_text(encoding="utf-8"), stage="ready")
     if card_errors:
         raise CoordinatorError("card failed Ready validation: " + "; ".join(card_errors))
     _verify_role_can_claim(repo_root, role)
 
     with run_ledger.card_lock(repo_root, card_id):
         existing = run_ledger.load_run(repo_root, card_id)
-        if existing is not None and existing.get("status") == "in_progress":
-            if opts.claim_id and existing.get("claim_id") == opts.claim_id and existing.get("role") == role:
-                return existing
-            raise CoordinatorError(
-                f"card '{card_id}' is already claimed by active role '{existing.get('role')}' (one owner enforced)"
-            )
+        reused = _check_existing_claim(existing, card_id, role, opts)
+        if reused is not None:
+            return reused
 
         branch_name = opts.branch or f"card/{card_id}"
         worktree_path: str | None = None
+        created_branch: str | None = None
         if opts.use_worktree:
+            existed = _run_git(["rev-parse", "--verify", f"refs/heads/{branch_name}"], repo_root).returncode == 0
             worktree_path = str(create_worktree(repo_root, branch_name, worktree_base=opts.worktree_base))
+            created_branch = None if existed else branch_name
 
         now = run_ledger.utc_now()
         run: dict[str, Any] = {
-            "card_id": card_id,
-            "card_path": str(card_path),
-            "role": role,
-            "status": "in_progress",
-            "branch": branch_name,
-            "worktree_path": worktree_path,
-            "claim_id": opts.claim_id,
-            "started_at": now,
-            "last_heartbeat_at": now,
-            "max_attempts": opts.max_attempts,
-            "attempts": [],
-            "heartbeats": [],
-            "receipt_path": None,
+            "card_id": card_id, "card_path": str(card_path), "role": role, "status": "in_progress",
+            "branch": branch_name, "worktree_path": worktree_path, "claim_id": opts.claim_id,
+            "started_at": now, "last_heartbeat_at": now, "max_attempts": opts.max_attempts,
+            "attempts": [], "heartbeats": [], "receipt_path": None,
         }
-        run_ledger.save_run(repo_root, run)
-        run_ledger.write_run_pointer(repo_root, run)
+        try:
+            run_ledger.save_run(repo_root, run)
+            run_ledger.write_run_pointer(repo_root, run)
+        except BaseException:
+            _rollback_failed_claim(repo_root, card_id, existing, worktree_path, created_branch)
+            raise
     run_ledger.emit_ledger_span("claim", run)
     return run
 
@@ -252,8 +293,9 @@ def claim_card(
 
 def record_heartbeat(root: Path, card_id: str, note: str = "") -> dict[str, Any]:
     """Update last heartbeat timestamp and optional progress note on an active run."""
-    with run_ledger.card_lock(root, card_id):
-        run = _load_run_or_raise(root, card_id)
+    safe_card = _sanitize_id(card_id)
+    with run_ledger.card_lock(root, safe_card):
+        run = _load_run_or_raise(root, safe_card)
         if run.get("status") != "in_progress":
             raise CoordinatorError(f"cannot heartbeat card '{card_id}' with status '{run.get('status')}'")
         now = run_ledger.utc_now()
@@ -275,14 +317,21 @@ def record_attempt(
     metrics: run_ledger.AttemptTelemetry | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a hypothesis test attempt and enforce the 3-strike self-healing cap."""
+    if outcome not in ("pass", "fail"):
+        raise CoordinatorError(f"invalid attempt outcome '{outcome}' (expected 'pass' or 'fail')")
+    safe_card = _sanitize_id(card_id)
+    try:
+        coerced_metrics = run_ledger.coerce_attempt_telemetry(metrics)
+    except run_ledger.LedgerError as exc:
+        raise CoordinatorError(str(exc)) from exc
     escalated_msg: str | None = None
-    with run_ledger.card_lock(root, card_id):
-        run = _load_run_or_raise(root, card_id)
+    with run_ledger.card_lock(root, safe_card):
+        run = _load_run_or_raise(root, safe_card)
         if run.get("status") != "in_progress":
             raise CoordinatorError(f"cannot record attempt on card '{card_id}' with status '{run.get('status')}'")
         now = run_ledger.utc_now()
         attempts = run.setdefault("attempts", [])
-        entry = run_ledger.build_attempt_entry(len(attempts) + 1, now, hypothesis, outcome, error, metrics)
+        entry = run_ledger.build_attempt_entry(len(attempts) + 1, now, hypothesis, outcome, error, coerced_metrics)
         attempts.append(entry)
         run["last_heartbeat_at"] = now
         failed_count = sum(1 for item in attempts if item.get("outcome") == "fail")
@@ -305,11 +354,12 @@ def record_attempt(
 
 def complete_run(root: Path, card_id: str, receipt_path: Path) -> dict[str, Any]:
     """Mark an active run completed after verifying a non-empty Verification Receipt exists."""
+    safe_card = _sanitize_id(card_id)
     resolved = Path(receipt_path).resolve()
     if not resolved.is_file() or not resolved.read_text(encoding="utf-8").strip():
         raise CoordinatorError(f"verification receipt is missing or empty: {receipt_path}")
-    with run_ledger.card_lock(root, card_id):
-        run = _load_run_or_raise(root, card_id)
+    with run_ledger.card_lock(root, safe_card):
+        run = _load_run_or_raise(root, safe_card)
         if run.get("status") != "in_progress":
             raise CoordinatorError(f"cannot complete card '{card_id}' with status '{run.get('status')}'")
         run["status"] = "completed"
@@ -323,8 +373,9 @@ def complete_run(root: Path, card_id: str, receipt_path: Path) -> dict[str, Any]
 
 def abort_run(root: Path, card_id: str, reason: str) -> dict[str, Any]:
     """Abort an active run with a recorded reason and release active ownership."""
-    with run_ledger.card_lock(root, card_id):
-        run = _load_run_or_raise(root, card_id)
+    safe_card = _sanitize_id(card_id)
+    with run_ledger.card_lock(root, safe_card):
+        run = _load_run_or_raise(root, safe_card)
         if run.get("status") not in ("in_progress", "escalated", "quota_pause"):
             raise CoordinatorError(f"cannot abort card '{card_id}' with status '{run.get('status')}'")
         run["status"] = "aborted"
@@ -338,9 +389,12 @@ def abort_run(root: Path, card_id: str, reason: str) -> dict[str, Any]:
 
 def get_status(root: Path, card_id: str | None = None) -> list[dict[str, Any]]:
     """Return run ledger dictionaries for one card or all tracked runs."""
-    if card_id:
-        return [_load_run_or_raise(root, card_id)]
-    return run_ledger.list_runs(root)
+    if card_id is not None:
+        return [_load_run_or_raise(root, _sanitize_id(card_id))]
+    try:
+        return run_ledger.list_runs(root)
+    except run_ledger.LedgerError as exc:
+        raise CoordinatorError(str(exc)) from exc
 
 
 def _add_worktree_subparser(subparsers: Any) -> None:
@@ -494,7 +548,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if options.command == "status":
             return _dispatch_status(options)
         return _dispatch_lifecycle(options)
-    except (OSError, CoordinatorError) as error:
+    except (OSError, CoordinatorError, run_ledger.LedgerError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 

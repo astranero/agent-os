@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "tools"))
@@ -34,10 +36,19 @@ class CoordinatorAndWatchdogTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "repo"
         self.wt_base = Path(self.tmp.name) / "worktrees"
+        self._env = mock.patch.dict(
+            os.environ,
+            {
+                "AGENT_OS_STATE_DIR": str(Path(self.tmp.name) / "state"),
+                "AGENT_OS_TELEMETRY_DIR": str(Path(self.tmp.name) / "telemetry"),
+            },
+        )
+        self._env.start()
         _setup_git_repo(self.root)
         self.card_path = self.root / ".ai" / "templates" / "examples" / "pilot-create-account.md"
 
     def tearDown(self) -> None:
+        self._env.stop()
         self.tmp.cleanup()
 
     def test_claim_validates_role_and_enforces_single_active_owner(self) -> None:
