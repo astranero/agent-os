@@ -359,12 +359,31 @@ def _is_plugin_agent_path(base_root: Path, rel_path: str) -> bool:
     return len(parts) == 2 and parts[0] == "agents" and (base_root / "plugin.json").is_file()
 
 
+def _is_agent_os_agent_path(base_root: Path, rel_path: str) -> bool:
+    """Return True when `rel_path` belongs to Agent OS's own canonical or compiled agents."""
+    parts = Path(rel_path).parts
+    if len(parts) == 3 and parts[:2] == (".ai", "subagents"):
+        return True
+    if len(parts) == 4 and parts[0] == "plugins" and parts[1] == "agent-os" and parts[2] == "agents":
+        return True
+    if len(parts) == 2 and parts[0] == "agents":
+        manifest = base_root / "plugin.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return False
+            return isinstance(data, dict) and data.get("name") == "agent-os"
+    return False
+
+
 def audit_plugin_agent_file(agent_path: Path, root: Path) -> list[AuditFinding]:
-    """Validate a plugin subagent manifest against Spike S1 schema and safety invariants."""
+    """Validate a plugin subagent manifest (strict S1 for Agent OS, safety rules for third-party)."""
     rel_path = agent_path.relative_to(root).as_posix()
+    strict_s1 = _is_agent_os_agent_path(root, rel_path)
     return [
         AuditFinding("HIGH", "agent-compliance", rel_path, 1, error)
-        for error in plugin_agents.validate_agent_file(agent_path)
+        for error in plugin_agents.validate_agent_file(agent_path, strict_s1=strict_s1)
     ]
 
 
@@ -373,16 +392,17 @@ def _scan_surface_file(base_root: Path, file_path: Path, *, include_mcp: bool) -
     if not include_mcp and file_path.name in (".mcp.json", "mcp_config.json"):
         return []
     rel_path = file_path.relative_to(base_root).as_posix()
+    is_plugin_agent = _is_plugin_agent_path(base_root, rel_path)
     try:
         text = file_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return []
+        return audit_plugin_agent_file(file_path, base_root) if is_plugin_agent else []
     found = _scan_text_security(rel_path, text)
     if include_mcp and file_path.name in (".mcp.json", "mcp_config.json"):
         found.extend(audit_mcp_config(rel_path, text))
     if file_path.name == "SKILL.md":
         found.extend(audit_skill_file(file_path, base_root))
-    if _is_plugin_agent_path(base_root, rel_path):
+    if is_plugin_agent:
         found.extend(audit_plugin_agent_file(file_path, base_root))
     return found
 

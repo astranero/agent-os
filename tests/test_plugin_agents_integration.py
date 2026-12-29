@@ -124,6 +124,56 @@ class PluginAgentsIntegrationTests(unittest.TestCase):
         self.assertEqual(dir_report["status"], "FAIL")
         self.assertTrue(any(f["category"] == "agent-compliance" for f in dir_report["findings"]))
 
+    def test_surface_auditor_allows_safe_third_party_plugin_and_rejects_corrupt_utf8_agents(self) -> None:
+        compile_providers.write_all(self.repo, targets=("plugin",))
+        watchdog_dir = self.repo / "plugins" / "subagent-watchdog"
+        (watchdog_dir / "agents").mkdir(parents=True)
+        (watchdog_dir / "plugin.json").write_text(
+            json.dumps({"name": "subagent-watchdog", "version": "0.1.0"}) + "\n", encoding="utf-8"
+        )
+        (watchdog_dir / "agents" / "subagent-watchdog.md").write_text(
+            "---\nname: subagent-watchdog\ndescription: Read-only watchdog.\n"
+            "tools:\n  - read_file\n  - run_command\n  - schedule\n  - manage_task\n"
+            "mainAgent: false\nsubagent: true\ncommandExecutionPolicy: auto\n---\n\n# Watchdog\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(audit_agent_surface.audit_repository(self.repo)["status"], "PASS")
+        self.assertEqual(audit_agent_surface.audit_surface_directory(watchdog_dir)["status"], "PASS")
+
+        # Strict S1 checks still apply to standalone agent-os plugin root
+        aos_plug = self.repo / "plugins" / "agent-os"
+        (aos_plug / "agents" / "bad-s1.md").write_text(
+            "---\nname: bad-s1\ndescription: Missing inheritMcp false.\n"
+            "tools:\n  - read_file\n  - finish\nmainAgent: false\nsubagent: true\ninheritMcp: true\n---\n\n# Bad\n",
+            encoding="utf-8",
+        )
+        aos_rep = audit_agent_surface.audit_surface_directory(aos_plug)
+        self.assertEqual(aos_rep["status"], "FAIL")
+        self.assertIn("inheritMcp", "\n".join(f["message"] for f in aos_rep["findings"]))
+        (aos_plug / "agents" / "bad-s1.md").unlink()
+
+        # Non-UTF-8 corrupt agent file must NOT silently pass audit or crash compiler with raw UnicodeDecodeError
+        corrupt = self.repo / "plugins" / "agent-os" / "agents" / "corrupt.md"
+        corrupt.write_bytes(b"\xff\xfe\x00invalid-utf8")
+        corrupt_rep = audit_agent_surface.audit_repository(self.repo)
+        self.assertEqual(corrupt_rep["status"], "FAIL")
+        self.assertTrue(any(f["category"] == "agent-compliance" and f["path"].endswith("corrupt.md") for f in corrupt_rep["findings"]))
+
+        (self.repo / ".ai" / "subagents" / "corrupt.md").write_bytes(b"\xff\xfe\x00invalid-utf8")
+        with self.assertRaises(compile_providers.CompilationError):
+            compile_providers.expected_outputs(self.repo, targets=("plugin",))
+
+    def test_default_bundled_user_bundle_ships_agent_and_prune_skips_directories(self) -> None:
+        default_bundle = harness_adapters.build_user_bundle()
+        self.assertIn("agents/contract-retriever.md", default_bundle.plugin_files)
+
+        home = self.base / "home-dir-edge"
+        stray_dir = home / ".gemini" / "config" / "plugins" / "agent-os" / "agents" / "stray.md"
+        stray_dir.mkdir(parents=True)
+        harness_adapters.get_adapter("antigravity").install_user(home, dry_run=False, bundle=default_bundle)
+        self.assertTrue(stray_dir.is_dir())
+        self.assertTrue((stray_dir.parent / "contract-retriever.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

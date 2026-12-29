@@ -234,6 +234,8 @@ def _prune_orphaned_plugin_files(
         return []
     actions: list[dict[str, Any]] = []
     for existing in sorted(plugin_root.glob(pattern)):
+        if not (existing.is_file() or existing.is_symlink()):
+            continue
         rel = existing.relative_to(plugin_root).as_posix()
         if rel in expected:
             continue

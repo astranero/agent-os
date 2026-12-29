@@ -91,6 +91,81 @@ class PluginAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(plugin_agents.AgentValidationError, "escapes"):
                 plugin_agents.render_agent_files(ai_root)
 
+    def test_crlf_frontmatter_and_yaml_description_roundtrip_preserve_hyphens_and_urls(self) -> None:
+        crlf = _md(_meta()).replace("\n", "\r\n")
+        self.assertEqual(plugin_agents.validate_agent_text(crlf, "contract-retriever"), [])
+        for desc in (
+            "Fetches catalog data for cross-service edits via the read-only contract-retriever subagent.",
+            "Fetches https://example.com/very/long/contract/catalog/endpoint/v1/schema/openapi.yaml specs.",
+            "Uses colons: \"quotes\", 'single', #hash, and --- dashes safely.",
+        ):
+            spec = plugin_agents.PluginAgentSpec(
+                "contract-retriever", desc, ("finish", "read_file"), ".ai/subagents/contract-retriever.md", "# Body\n\n"
+            )
+            rendered = plugin_agents.render_plugin_agent_md(spec)
+            parsed = yaml.safe_load(rendered.split("---\n", 2)[1])
+            self.assertEqual(parsed["description"], desc)
+            self.assertTrue(rendered.endswith("# Body\n"))
+
+    def test_load_subagents_rejects_escaping_dir_non_utf8_dangling_symlink_and_dir_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, ai_root = Path(tmp), Path(tmp) / ".ai"
+            ai_root.mkdir()
+            outside_dir = base / "outside-subagents"
+            outside_dir.mkdir()
+            (outside_dir / "contract-retriever.md").write_text(_md(_meta()), encoding="utf-8")
+            (ai_root / "subagents").symlink_to(outside_dir)
+            with self.assertRaisesRegex(plugin_agents.AgentValidationError, "escapes"):
+                plugin_agents.load_subagents(ai_root)
+            (ai_root / "subagents").unlink()
+
+            sub_dir = ai_root / "subagents"
+            sub_dir.mkdir()
+            bad_utf8 = sub_dir / "corrupt.md"
+            bad_utf8.write_bytes(b"\xff\xfe---\nname: corrupt\n---\n")
+            with self.assertRaisesRegex(plugin_agents.AgentValidationError, "cannot read"):
+                plugin_agents.load_subagents(ai_root)
+            bad_utf8.unlink()
+
+            dangling = sub_dir / "dangling.md"
+            dangling.symlink_to(sub_dir / "missing-target.md")
+            with self.assertRaisesRegex(plugin_agents.AgentValidationError, "cannot read|not a regular file"):
+                plugin_agents.load_subagents(ai_root)
+            dangling.unlink()
+
+            (sub_dir / "subdir.md").mkdir()
+            with self.assertRaisesRegex(plugin_agents.AgentValidationError, "not a regular file|cannot read"):
+                plugin_agents.load_subagents(ai_root)
+
+    def test_role_policy_checked_on_stem_and_third_party_non_strict_mode(self) -> None:
+        spoofed = _md(_meta("rogue", tools=["read_file", "run_command", "finish"], commandExecutionPolicy="off"))
+        self._assert_err(spoofed, "service-verifier", "service-verifier", "run_command")
+
+        watchdog = _md({
+            "name": "subagent-watchdog",
+            "description": "Lightweight read-only polling watchdog subagent.",
+            "tools": ["read_file", "run_command", "schedule", "manage_task"],
+            "mainAgent": False,
+            "subagent": True,
+            "commandExecutionPolicy": "auto",
+        })
+        self.assertEqual(plugin_agents.validate_agent_text(watchdog, "subagent-watchdog", strict_s1=False), [])
+
+        legacy_writer = _md({
+            "name": "rules-author",
+            "description": "Third-party author with auto policy and legacy write tools.",
+            "tools": ["view_file", "write_to_file", "grep_search"],
+            "mainAgent": True,
+            "subagent": True,
+            "commandExecutionPolicy": "auto",
+            "excludeDefaultComponents": True,
+        })
+        errors = plugin_agents.validate_agent_text(legacy_writer, "rules-author", strict_s1=False)
+        joined = "\n".join(errors)
+        self.assertIn("write_to_file", joined)
+        self.assertIn("deprecated tool 'grep_search'", joined)
+        self.assertIn("excludeDefaultComponents: true", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

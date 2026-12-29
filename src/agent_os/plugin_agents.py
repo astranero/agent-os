@@ -18,6 +18,7 @@ FRONT_MATTER_RE = re.compile(r"\A---\n(.*?)\n---(?:\n|\Z)", re.DOTALL)
 ALLOWED_TOOLS = frozenset({"read_file", "write_file", "edit_file", "run_command", "finish"})
 DEPRECATED_TOOLS = frozenset({"grep_search", "find_by_name", "list_dir"})
 WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+ALL_WRITE_TOOLS = WRITE_TOOLS | frozenset({"write_to_file", "replace_file_content", "multi_replace_file_content"})
 READ_ONLY_AGENTS = frozenset({"contract-retriever", "service-verifier"})
 VERIFIER_TOOLS = frozenset({"read_file", "finish"})
 # Verified via `agy plugin validate --strict`: `ask`/`never` are skipped; `eager` is unsafe.
@@ -47,14 +48,15 @@ class PluginAgentSpec:
 
 
 def _parse_front_matter(text: str) -> tuple[dict[str, Any] | None, str, list[str]]:
-    match = FRONT_MATTER_RE.match(text)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    match = FRONT_MATTER_RE.match(normalized)
     if not match:
         return None, "", ["missing YAML frontmatter block (`--- ... ---`)"]
     try:
         parsed = yaml.safe_load(match.group(1))
     except yaml.YAMLError as error:
         return None, "", [f"invalid YAML frontmatter: {error}"]
-    return (parsed, text[match.end() :].strip(), []) if isinstance(parsed, dict) else (None, "", ["YAML frontmatter must be a mapping"])
+    return (parsed, normalized[match.end() :].strip(), []) if isinstance(parsed, dict) else (None, "", ["YAML frontmatter must be a mapping"])
 
 
 def _validate_identity(meta: dict[str, Any], stem: str) -> list[str]:
@@ -71,30 +73,37 @@ def _validate_identity(meta: dict[str, Any], stem: str) -> list[str]:
     return errors
 
 
-def _validate_flags(meta: dict[str, Any]) -> list[str]:
-    unknown = sorted(set(meta) - ALLOWED_FRONTMATTER_KEYS)
-    errors = [f"unknown frontmatter key(s): {', '.join(unknown)}"] if unknown else []
-    errors.extend(f"{k} must be boolean {str(exp).lower()} ({note})" for k, exp, note in _BOOL_REQS if meta.get(k) is not exp)
+def _validate_flags(meta: dict[str, Any], *, strict_s1: bool) -> list[str]:
+    errors: list[str] = []
     if meta.get("excludeDefaultComponents") is True:
         errors.append("excludeDefaultComponents: true is forbidden (strips rules and skills)")
     elif "excludeDefaultComponents" in meta and meta["excludeDefaultComponents"] is not False:
         errors.append("excludeDefaultComponents must be boolean false or omitted")
+    if not strict_s1:
+        return errors
+    unknown = sorted(set(meta) - ALLOWED_FRONTMATTER_KEYS)
+    if unknown:
+        errors.append(f"unknown frontmatter key(s): {', '.join(unknown)}")
+    errors.extend(f"{k} must be boolean {str(exp).lower()} ({note})" for k, exp, note in _BOOL_REQS if meta.get(k) is not exp)
     if "structuredOutput" in meta and not isinstance(meta["structuredOutput"], bool):
         errors.append("structuredOutput must be a boolean")
     return errors
 
 
-def _validate_role_tools(agent_name: str, seen: set[str]) -> list[str]:
-    if agent_name == "service-verifier":
+def _validate_role_tools(names: set[str], seen: set[str]) -> list[str]:
+    if "service-verifier" in names:
         extra = sorted(seen - VERIFIER_TOOLS)
         return [f"read-only verifier 'service-verifier' allows only read_file and finish; forbidden: {', '.join(extra)}"] if extra else []
-    if agent_name in READ_ONLY_AGENTS:
+    matched_ro = sorted(names & READ_ONLY_AGENTS)
+    if matched_ro:
         writes = sorted(seen & WRITE_TOOLS)
-        return [f"read-only agent '{agent_name}' must not allow write tool(s): {', '.join(writes)}"] if writes else []
+        return [f"read-only agent '{matched_ro[0]}' must not allow write tool(s): {', '.join(writes)}"] if writes else []
     return []
 
 
-def _validate_tools(meta: dict[str, Any], agent_name: str) -> tuple[list[str], set[str]]:
+def _validate_tools(meta: dict[str, Any], names: set[str], *, strict_s1: bool) -> tuple[list[str], set[str]]:
+    if not strict_s1 and "tools" not in meta:
+        return [], set()
     raw = meta.get("tools")
     if not isinstance(raw, list) or not raw:
         return ["tools must be a non-empty list of allowed tool names"], set()
@@ -108,11 +117,13 @@ def _validate_tools(meta: dict[str, Any], agent_name: str) -> tuple[list[str], s
         seen.add(item)
         if item in DEPRECATED_TOOLS:
             errors.append(f"deprecated tool '{item}' is forbidden (no-op in agy)")
-        elif item not in ALLOWED_TOOLS:
+        elif strict_s1 and item not in ALLOWED_TOOLS:
             errors.append(f"tool '{item}' is outside allowed harness toolset")
-    if "finish" not in seen:
-        errors.append("tools must include 'finish' (required for structured output)")
-    return errors + _validate_role_tools(agent_name, seen), seen
+    if strict_s1:
+        if "finish" not in seen:
+            errors.append("tools must include 'finish' (required for structured output)")
+        errors.extend(_validate_role_tools(names, seen))
+    return errors, seen
 
 
 def _validate_command_policy(meta: dict[str, Any], tool_set: set[str]) -> list[str]:
@@ -121,42 +132,56 @@ def _validate_command_policy(meta: dict[str, Any], tool_set: set[str]) -> list[s
     policy = meta["commandExecutionPolicy"]
     if not isinstance(policy, str) or policy not in ALLOWED_COMMAND_EXECUTION_POLICIES:
         return [f"commandExecutionPolicy '{policy}' is invalid (allowed: {', '.join(sorted(ALLOWED_COMMAND_EXECUTION_POLICIES))})"]
-    if policy == "auto" and (tool_set & WRITE_TOOLS):
-        return [f"commandExecutionPolicy 'auto' must not be combined with write tool(s): {', '.join(sorted(tool_set & WRITE_TOOLS))}"]
+    writes = sorted(tool_set & ALL_WRITE_TOOLS)
+    if policy == "auto" and writes:
+        return [f"commandExecutionPolicy 'auto' must not be combined with write tool(s): {', '.join(writes)}"]
     return []
 
 
-def validate_agent_text(text: str, stem: str) -> list[str]:
-    """Return all S1 schema and safety validation errors for one agent Markdown document."""
+def validate_agent_text(text: str, stem: str, *, strict_s1: bool = True) -> list[str]:
+    """Return schema and safety validation errors for one agent Markdown document."""
     meta, body, parse_errors = _parse_front_matter(text)
     if meta is None:
         return parse_errors
     raw_name = meta.get("name")
-    agent_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else stem
-    tool_errors, tool_set = _validate_tools(meta, agent_name)
-    errors = _validate_identity(meta, stem) + _validate_flags(meta) + tool_errors + _validate_command_policy(meta, tool_set)
+    names = {stem} | ({raw_name} if isinstance(raw_name, str) and raw_name.strip() else set())
+    tool_errors, tool_set = _validate_tools(meta, names, strict_s1=strict_s1)
+    errors = _validate_identity(meta, stem) + _validate_flags(meta, strict_s1=strict_s1) + tool_errors + _validate_command_policy(meta, tool_set)
     return errors if body else [*errors, "agent instruction body is empty"]
 
 
-def validate_agent_file(path: Path) -> list[str]:
+def validate_agent_file(path: Path, *, strict_s1: bool = True) -> list[str]:
     """Validate one agent Markdown file on disk and return human-readable error strings."""
     try:
-        return validate_agent_text(path.read_text(encoding="utf-8"), path.stem)
+        return validate_agent_text(path.read_text(encoding="utf-8"), path.stem, strict_s1=strict_s1)
     except (OSError, UnicodeDecodeError) as error:
         return [f"cannot read agent file: {error}"]
 
 
+def _read_subagent_source(path: Path, resolved_dir: Path) -> str:
+    """Safely read one `.ai/subagents/*.md` file, enforcing containment and UTF-8 decoding."""
+    if not is_within_root(path, resolved_dir):
+        raise AgentValidationError(f"subagents/{path.name}: symlink escapes .ai/subagents/")
+    if not path.is_file():
+        raise AgentValidationError(f"subagents/{path.name}: not a regular file")
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise AgentValidationError(f"subagents/{path.name}: cannot read agent file: {error}") from error
+
+
 def load_subagents(ai_root: Path) -> list[PluginAgentSpec]:
     """Load and validate all canonical `.ai/subagents/*.md` specs in sorted order."""
+    resolved_ai = Path(ai_root).resolve()
     subagents_dir = Path(ai_root) / "subagents"
+    if subagents_dir.is_symlink() and not is_within_root(subagents_dir, resolved_ai):
+        raise AgentValidationError("subagents/: symlink escapes .ai/")
     if not subagents_dir.is_dir():
         return []
     resolved_dir, specs = subagents_dir.resolve(), []
     for path in sorted(subagents_dir.glob("*.md")):
-        if not is_within_root(path, resolved_dir):
-            raise AgentValidationError(f"subagents/{path.name}: symlink escapes .ai/subagents/")
-        text = path.read_text(encoding="utf-8")
-        errors = validate_agent_text(text, path.stem)
+        text = _read_subagent_source(path, resolved_dir)
+        errors = validate_agent_text(text, path.stem, strict_s1=True)
         if errors:
             raise AgentValidationError(f"subagents/{path.name}: " + "; ".join(errors))
         meta, body, _ = _parse_front_matter(text)
@@ -170,8 +195,11 @@ def load_subagents(ai_root: Path) -> list[PluginAgentSpec]:
 
 
 def _yaml_header(name: str, description: str) -> list[str]:
-    wrapped = textwrap.fill(description, width=76, subsequent_indent="  ")
-    return ["---", f"name: {name}", "description: >-", f"  {wrapped}"]
+    cleaned = " ".join(description.split())
+    wrapped = textwrap.fill(
+        cleaned, width=76, initial_indent="  ", subsequent_indent="  ", break_long_words=False, break_on_hyphens=False
+    )
+    return ["---", f"name: {name}", "description: >-", wrapped]
 
 
 def render_plugin_agent_md(agent: PluginAgentSpec) -> str:
@@ -181,7 +209,7 @@ def render_plugin_agent_md(agent: PluginAgentSpec) -> str:
         lines.append(f"commandExecutionPolicy: {agent.command_execution_policy}")
     if agent.structured_output is not None:
         lines.append(f"structuredOutput: {'true' if agent.structured_output else 'false'}")
-    return "\n".join([*lines, "---", "", compile_renderers.generated_comment(agent.source), "", agent.body, ""])
+    return "\n".join([*lines, "---", "", compile_renderers.generated_comment(agent.source), "", agent.body.strip(), ""])
 
 
 def render_claude_agent_md(agent: PluginAgentSpec) -> str:
@@ -190,7 +218,7 @@ def render_claude_agent_md(agent: PluginAgentSpec) -> str:
     claude_tools = sorted({CLAUDE_TOOL_MAP[t] for t in agent.tools if t in CLAUDE_TOOL_MAP})
     if claude_tools:
         lines.append(f"tools: {', '.join(claude_tools)}")
-    return "\n".join([*lines, "---", "", compile_renderers.generated_comment(agent.source), "", agent.body, ""])
+    return "\n".join([*lines, "---", "", compile_renderers.generated_comment(agent.source), "", agent.body.strip(), ""])
 
 
 def render_agent_files(ai_root: Path, *, plugin_prefix: str = plugin_bundle.PLUGIN_PREFIX) -> dict[str, str]:
