@@ -310,14 +310,32 @@ def _diff_hazard_category(hazards: list[str]) -> str:
     return "infra"
 
 
-def _verify_failure_category(checks: list[CheckResult], diff_audit: dict[str, Any]) -> str:
+def _rg_info_category(rg_info: dict[str, Any]) -> str:
+    summary = str(rg_info.get("summary") or rg_info.get("error") or "").lower()
+    if "timeout" in summary or "timed out" in summary:
+        return "timeout"
+    cats = " ".join(str(f.get("category") or "").lower() for f in (rg_info.get("top_findings") or ()))
+    for token, category in (("contract", "contract_break"), ("boundary", "boundary"), ("test_integrity", "tampering"), ("tamper", "tampering")):
+        if token in cats:
+            return category
+    return "infra"
+
+
+def _verify_failure_category(
+    checks: list[CheckResult],
+    diff_audit: dict[str, Any],
+    rg_info: dict[str, Any],
+    jit_rep: dict[str, Any] | None,
+) -> str:
     failed_names = {c.name for c in checks if c.status == "FAIL"}
     if "unittest" in failed_names:
         return "test_fail"
     if diff_audit.get("hazards"):
         return _diff_hazard_category(diff_audit["hazards"])
     if "jittest" in failed_names:
-        return "mutation_survived"
+        return "tampering" if (jit_rep and jit_rep.get("shortcut_findings")) else "mutation_survived"
+    if "repo-guard" in failed_names:
+        return _rg_info_category(rg_info)
     return "infra"
 
 
@@ -325,6 +343,7 @@ def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
     """Execute the full verification harness and return a structured report dictionary."""
     repo_root = Path(root).resolve()
     diff_base = options.get("diff_base")
+    strict_batch = bool(options.get("strict_batch"))
     with telemetry.span("verify") as run_sp:
         test_check, test_stats = _traced_tests_stage(repo_root, options.get("junit_path"))
         checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
@@ -332,6 +351,8 @@ def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
             diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
             if diff_audit["hazards"]:
                 diff_sp.fail(_diff_hazard_category(diff_audit["hazards"]), error_type="DiffHazard", message=diff_audit["hazards"][0])
+            elif strict_batch and diff_audit["hard_limit_exceeded"]:
+                diff_sp.fail("infra", error_type="BatchLimitExceeded", message=f"net_loc={diff_audit['net_loc']} exceeds hard limit")
         rg_check, rg_info = run_repo_guard(repo_root, disabled=bool(options.get("no_repo_guard", False)), diff_range=options.get("repo_guard_diff"))
         if rg_check is not None:
             checks.append(rg_check)
@@ -339,9 +360,9 @@ def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
         if options.get("run_jittest"):
             jit_chk, jit_rep = _run_jittest_check(repo_root, diff_base)
             checks.append(jit_chk)
-        failed = any(c.status == "FAIL" for c in checks) or bool(diff_audit["hazards"]) or (bool(options.get("strict_batch")) and diff_audit["hard_limit_exceeded"])
+        failed = any(c.status == "FAIL" for c in checks) or bool(diff_audit["hazards"]) or (strict_batch and diff_audit["hard_limit_exceeded"])
         if failed:
-            run_sp.fail(_verify_failure_category(checks, diff_audit), error_type="VerificationFailed", message="verification gate failed")
+            run_sp.fail(_verify_failure_category(checks, diff_audit, rg_info, jit_rep), error_type="VerificationFailed", message="verification gate failed")
         report: dict[str, Any] = {
             "root": repo_root.as_posix(), "overall_status": "FAIL" if failed else "PASS",
             "checks": [asdict(c) for c in checks], "tests": test_stats, "diff_audit": diff_audit,

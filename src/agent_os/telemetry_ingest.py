@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -17,6 +18,7 @@ from agent_os import telemetry
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+_INT_STR_RE = re.compile(r"^-?\d+$")
 
 
 def _opt_int(value: Any) -> int | None:
@@ -24,6 +26,10 @@ def _opt_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if isinstance(value, str) and _INT_STR_RE.match(value.strip()):
+        return int(value.strip())
     return None
 
 
@@ -45,7 +51,7 @@ def _infer_provider_family(model: str | None) -> tuple[str | None, str | None]:
     low = model.lower()
     if "gemini" in low:
         return "gemini", "gemini"
-    if "claude" in low:
+    if any(tok in low for tok in ("claude", "opus", "sonnet", "haiku")):
         return "anthropic", "claude"
     if low.startswith(("gpt", "o1", "o3", "o4")):
         return "openai", "openai"
@@ -70,31 +76,31 @@ def _resolve_parent_context(transcript_path: Path, trace_id: str | None, parent_
         return env_parent[0], parent_span_id.strip() or env_parent[1]
     for part in reversed(transcript_path.resolve().parts):
         if _UUID_RE.match(part):
-            return part.replace("-", "").lower(), parent_span_id.strip()
+            return _normalize_trace_id(part), parent_span_id.strip()
     return hashlib.sha256(str(transcript_path.resolve()).encode("utf-8")).hexdigest()[:32], parent_span_id.strip()
 
 
-def _step_span_id(trace_id: str, step_index: int, created_at: str) -> str:
-    return hashlib.sha256(f"{trace_id}:{step_index}:{created_at}".encode("utf-8")).hexdigest()[:16]
+def _step_span_id(trace_id: str, ordinal: int, step_index: int, created_at: str) -> str:
+    return hashlib.sha256(f"{trace_id}:{ordinal}:{step_index}:{created_at}".encode("utf-8")).hexdigest()[:16]
 
 
 def parse_planner_steps(transcript_path: Path) -> list[dict[str, Any]]:
-    """Read `PLANNER_RESPONSE` JSON objects from an Antigravity `transcript_full.jsonl` file."""
+    """Stream `PLANNER_RESPONSE` JSON objects from an Antigravity `transcript_full.jsonl` file."""
     steps: list[dict[str, Any]] = []
     try:
-        raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with open(transcript_path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                text = raw.strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
+                    steps.append(obj)
     except OSError:
         return []
-    for raw in raw_lines:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
-            steps.append(obj)
     return steps
 
 
@@ -114,18 +120,22 @@ def _build_chat_span(
     parent: tuple[str, str],
     context_stats: tuple[int | None, int | None],
     base_attrs: dict[str, Any],
+    fallback_ns: int,
 ) -> telemetry.Span:
     step_index = _opt_int(step.get("step_index"))
     eff_index = idx if step_index is None else step_index
     created_raw = str(step.get("created_at") or "")
-    start_ns = _parse_iso_ns(created_raw) or time.time_ns()
-    end_ns = _parse_iso_ns(step.get("completed_at")) or start_ns
+    parsed_start = _parse_iso_ns(created_raw)
+    start_ns = fallback_ns if parsed_start is None else parsed_start
+    parsed_end = _parse_iso_ns(step.get("completed_at"))
+    end_ns = start_ns if parsed_end is None else parsed_end
     model = str(step.get("model") or "").strip() or None
     provider, family = _infer_provider_family(model)
     in_tok = _opt_int(step.get("input_tokens"))
     cache_r = _opt_int(step.get("cache_read_tokens"))
 
-    sp = telemetry.Span("chat", "chat", parent).set_timing(start_ns, end_ns, span_id=_step_span_id(parent[0], eff_index, created_raw))
+    sid = _step_span_id(parent[0], idx, eff_index, created_raw)
+    sp = telemetry.Span("chat", "chat", parent).set_timing(start_ns, end_ns, span_id=sid)
     sp.update({
         **base_attrs,
         "gen_ai.operation.name": "chat",
@@ -163,14 +173,23 @@ def _turn_context(step: dict[str, Any]) -> int | None:
     return (in_tok or 0) + (cache_r or 0)
 
 
+def _file_fallback_ns(transcript_path: Path) -> int:
+    try:
+        return int(transcript_path.stat().st_mtime_ns)
+    except OSError:
+        return time.time_ns()
+
+
 def _collect_new_spans(
     steps: list[dict[str, Any]],
     parent: tuple[str, str],
     base_attrs: dict[str, Any],
-    existing_ids: set[str],
+    existing_keys: set[tuple[str, str]],
+    default_ns: int,
 ) -> tuple[list[dict[str, Any]], int]:
     initial_ctx: int | None = None
     peak_ctx: int | None = None
+    last_ns = default_ns
     new_otlp: list[dict[str, Any]] = []
     skipped = 0
     for idx, step in enumerate(steps):
@@ -178,11 +197,13 @@ def _collect_new_spans(
         if turn_ctx is not None:
             initial_ctx = turn_ctx if initial_ctx is None else initial_ctx
             peak_ctx = turn_ctx if peak_ctx is None else max(peak_ctx, turn_ctx)
-        sp = _build_chat_span(step, idx, parent, (initial_ctx, peak_ctx), base_attrs)
-        if sp.span_id in existing_ids:
+        sp = _build_chat_span(step, idx, parent, (initial_ctx, peak_ctx), base_attrs, last_ns)
+        last_ns = sp.end_ns
+        key = (sp.trace_id, sp.span_id)
+        if key in existing_keys:
             skipped += 1
             continue
-        existing_ids.add(sp.span_id)
+        existing_keys.add(key)
         new_otlp.append(sp.to_otlp())
     return new_otlp, skipped
 
@@ -200,9 +221,9 @@ def ingest_transcript(
     transcript_path = Path(path).expanduser()
     parent = _resolve_parent_context(transcript_path, trace_id, parent_span_id)
     steps = parse_planner_steps(transcript_path)
-    existing_ids = {s["span_id"] for s in telemetry.read_spans(directory)}
+    existing_keys = {(s["trace_id"], s["span_id"]) for s in telemetry.read_spans(directory)}
     base_attrs = _normalize_run_attrs(run_attrs, transcript_path)
-    new_otlp, skipped = _collect_new_spans(steps, parent, base_attrs, existing_ids)
+    new_otlp, skipped = _collect_new_spans(steps, parent, base_attrs, existing_keys, _file_fallback_ns(transcript_path))
     wrote = telemetry.write_otlp_spans(new_otlp, endpoint=endpoint, directory=directory) if new_otlp else True
     return {
         "trace_id": parent[0],

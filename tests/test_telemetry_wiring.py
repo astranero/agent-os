@@ -115,6 +115,40 @@ class VerifyAndRepoGuardSpanTests(TelemetryWiringTestBase):
         self.assertEqual(report["overall_status"], "PASS")
         self.assertEqual(stderr.getvalue().count("agent-os telemetry"), 1)
 
+    def test_verify_strict_batch_and_jittest_tampering_and_subprocess_traceparent(self) -> None:
+        from agent_os import verify_diff_audit
+
+        repo = self.root / "strict-repo"
+        repo.mkdir()
+        fake_audit = {
+            "available": True, "range": "HEAD..WORKTREE", "files_changed": 1, "code_files_changed": 1,
+            "net_loc": 500, "soft_limit_exceeded": True, "hard_limit_exceeded": True,
+            "hazards": [], "advisories": [],
+        }
+        fake_jit = {
+            "passed": False, "mutants_killed": 1, "mutants_tested": 1,
+            "shortcut_findings": ["tautological test"], "duration_ms": 5,
+        }
+        with mock.patch("agent_os.verify_harness.audit_git_diff", return_value=fake_audit):
+            with mock.patch("agent_os.jittest_gate.run_jittest_gate", return_value=fake_jit):
+                report = verify_harness.build_verification_report(
+                    repo, no_repo_guard=True, strict_batch=True, run_jittest=True
+                )
+        self.assertEqual(report["overall_status"], "FAIL")
+        by_stage = {s["attributes"]["agent_os.stage"]: s for s in telemetry.read_spans()}
+        self.assertEqual(by_stage["gate.diff_audit"]["status"], "error")
+        self.assertEqual(by_stage["gate.diff_audit"]["attributes"]["error.type"], "BatchLimitExceeded")
+        self.assertEqual(by_stage["gate.mutation"]["attributes"]["agent_os.failure_category"], "tampering")
+        self.assertEqual(by_stage["verify"]["attributes"]["agent_os.failure_category"], "tampering")
+
+        # Verify verify_diff_audit.run_subprocess propagates active span TRACEPARENT via child_env
+        with telemetry.span("gate.tests") as sp:
+            code, out, _, _ = verify_diff_audit.run_subprocess(
+                [sys.executable, "-c", "import os; print(os.environ.get('TRACEPARENT', ''))"], repo
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, sp.traceparent())
+
 
 class CommandSpanWiringTests(TelemetryWiringTestBase):
     def test_compile_check_card_validate_and_claim_emit_valid_spans(self) -> None:

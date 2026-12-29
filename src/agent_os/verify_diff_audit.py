@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_os import check_pull_request
+from agent_os import check_pull_request, telemetry
 
 PACKAGE_PARENT = Path(__file__).resolve().parents[1]
 SOFT_MAX_FILES = 5
@@ -27,7 +27,7 @@ TODO_COMMENT_RE = re.compile(r"(?:#|//)\s*(?:TODO|FIXME)\s*:", re.IGNORECASE)
 
 def run_subprocess(cmd: list[str], cwd: Path) -> tuple[int, str, str, int]:
     """Run a list-form subprocess with bytecode disabled and measure duration in ms."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env = telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     pkg_parent = str(PACKAGE_PARENT)
     existing_pp = env.get("PYTHONPATH", "")
     if pkg_parent not in existing_pp.split(os.pathsep):

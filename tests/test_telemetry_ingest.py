@@ -136,6 +136,48 @@ class TelemetryIngestTests(unittest.TestCase):
         self.assertFalse(res["written"])
         self.assertEqual(stderr.getvalue().count("agent-os telemetry"), 1)
 
+    def test_ingest_handles_duplicate_step_index_string_tokens_missing_timestamps_and_zero_uuid(self) -> None:
+        tr = self.root / "00000000-0000-0000-0000-000000000000" / "transcript_full.jsonl"
+        tr.parent.mkdir(parents=True)
+        lines = [
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "model": "opus-4-6",
+                "input_tokens": "1000", "cache_read_tokens": 500.0, "output_tokens": 50.0,
+                "created_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:00:02Z",
+            }),
+            json.dumps({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon",
+                "input_tokens": 2000, "output_tokens": 12.5, "created_at": "2026-01-01T00:00:00Z",
+            }),
+            json.dumps({
+                "type": "PLANNER_RESPONSE", "model": "gemini-4-neon",
+                "input_tokens": "bad", "output_tokens": 70,
+            }),
+        ]
+        tr.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        res = telemetry_ingest.ingest_transcript(tr)
+        self.assertEqual(res["ingested"], 3)
+        self.assertEqual(res["skipped"], 0)
+        self.assertNotEqual(res["trace_id"], "0" * 32)
+        spans = telemetry.read_spans()
+        self.assertEqual(len(spans), 3)
+        # Step 1 (string/float tokens, opus family, real duration)
+        self.assertEqual(spans[0]["attributes"]["gen_ai.provider.name"], "anthropic")
+        self.assertEqual(spans[0]["attributes"]["gen_ai.usage.input_tokens"], 1000)
+        self.assertEqual(spans[0]["attributes"]["gen_ai.usage.cache_read_input_tokens"], 500)
+        self.assertEqual(spans[0]["attributes"]["gen_ai.usage.output_tokens"], 50)
+        self.assertAlmostEqual(spans[0]["duration_ms"], 2000.0, delta=1.0)
+        # Step 2 (duplicate step_index preserved, fractional output_tokens rejected as None)
+        self.assertEqual(spans[1]["attributes"]["gen_ai.usage.input_tokens"], 2000)
+        self.assertIsNone(spans[1]["attributes"]["gen_ai.usage.output_tokens"])
+        # Step 3 (missing created_at carries prior timestamp rather than jumping to now; invalid str rejected)
+        self.assertEqual(spans[2]["start_ns"], spans[1]["end_ns"])
+        self.assertIsNone(spans[2]["attributes"]["gen_ai.usage.input_tokens"])
+        self.assertEqual(spans[2]["attributes"]["gen_ai.usage.output_tokens"], 70)
+        # Re-ingest remains strictly idempotent
+        res2 = telemetry_ingest.ingest_transcript(tr)
+        self.assertEqual((res2["ingested"], res2["skipped"]), (0, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
