@@ -24,6 +24,55 @@ _META_FIELDS: tuple[tuple[str, str], ...] = (
     ("agent_os.card_id", "card"), ("gen_ai.tool.name", "tool"), ("gen_ai.request.model", "model"),
 )
 _WAIT_KEYS: tuple[str, ...] = ("agent_os.queue_wait_ms", "agent_os.lock_wait_ms", "agent_os.quota_wait_ms")
+_TOKEN_KEYS: tuple[str, ...] = (
+    "gen_ai.usage.input_tokens", "gen_ai.usage.non_cached_input_tokens",
+    "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cache_write_input_tokens",
+    "gen_ai.usage.output_tokens", "gen_ai.usage.reasoning_output_tokens",
+)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Coerce ints, finite floats, or numeric strings to int without raising."""
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return int(value) if value == value and abs(value) != float("inf") else default
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _span_index(spans: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    return {(s.get("trace_id") or "", s.get("span_id") or ""): s for s in spans if s.get("span_id")}
+
+
+def _ancestors_of(
+    span: dict[str, Any], index: dict[tuple[str, str], dict[str, Any]]
+) -> list[tuple[str, str]]:
+    """Return `(trace_id, span_id)` keys of all ancestors of `span` (cycle-safe)."""
+    trace_id = span.get("trace_id") or ""
+    cur_parent = span.get("parent_span_id") or ""
+    seen = {(trace_id, span.get("span_id") or "")}
+    ancestors: list[tuple[str, str]] = []
+    while cur_parent:
+        key = (trace_id, cur_parent)
+        if key in seen:
+            break
+        seen.add(key)
+        ancestors.append(key)
+        parent_span = index.get(key)
+        cur_parent = (parent_span.get("parent_span_id") or "") if parent_span else ""
+    return ancestors
+
+
+def _leaf_subset(all_spans: list[dict[str, Any]], subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Exclude any span in `subset` that is an ancestor of another span in `subset`."""
+    index = _span_index(all_spans)
+    excluded: set[tuple[str, str]] = set()
+    for sp in subset:
+        excluded.update(_ancestors_of(sp, index))
+    return [sp for sp in subset if (sp.get("trace_id") or "", sp.get("span_id") or "") not in excluded]
 
 
 def find_first_failure(trace_spans: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -31,20 +80,19 @@ def find_first_failure(trace_spans: list[dict[str, Any]]) -> dict[str, Any] | No
     errors = [s for s in trace_spans if s.get("status") == "error"]
     if not errors:
         return None
-    failing_parents = {s.get("parent_span_id", "") for s in errors if s.get("parent_span_id")}
-    candidates = [s for s in errors if s.get("span_id") not in failing_parents] or errors
+    candidates = _leaf_subset(trace_spans, errors) or errors
     return min(candidates, key=lambda s: (s.get("end_ns", 0), s.get("start_ns", 0)))
 
 
 def _match_trace_id(spans: list[dict[str, Any]], needle: str) -> str | None:
-    """Resolve `latest`, exact/prefix `trace_id`, or `agent_os.card_id` to one trace ID."""
+    """Resolve `latest`, exact `trace_id`, `agent_os.card_id`, or `trace_id` prefix to one trace ID."""
     if not needle or needle.lower() == "latest":
         return spans[-1]["trace_id"]
     lower = needle.lower()
     for predicate in (
         lambda s: s["trace_id"].lower() == lower,
-        lambda s: s["trace_id"].lower().startswith(lower),
         lambda s: str((s.get("attributes") or {}).get("agent_os.card_id") or "") == needle,
+        lambda s: s["trace_id"].lower().startswith(lower),
     ):
         matched = [s for s in spans if predicate(s)]
         if matched:
@@ -71,7 +119,7 @@ def _format_span_meta(span: dict[str, Any]) -> str:
     if in_tok is not None or out_tok is not None:
         cache_r = attrs.get("gen_ai.usage.cache_read_input_tokens")
         parts.append(f"tok={in_tok or 0}/{cache_r if cache_r is not None else '-'}/{out_tok or 0}")
-    waits = sum(int(attrs.get(k) or 0) for k in _WAIT_KEYS)
+    waits = sum(_safe_int(attrs.get(k)) for k in _WAIT_KEYS)
     if waits > 0:
         parts.append(f"wait={waits}ms")
     return " ".join(parts)
@@ -213,9 +261,7 @@ def parse_since_seconds(raw: str) -> int | None:
 
 
 def _leaf_error_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    errors = [s for s in spans if s.get("status") == "error"]
-    failing_parents = {(s["trace_id"], s["parent_span_id"]) for s in errors if s.get("parent_span_id")}
-    return [s for s in errors if (s["trace_id"], s["span_id"]) not in failing_parents]
+    return _leaf_subset(spans, [s for s in spans if s.get("status") == "error"])
 
 
 def _normalize_levers(value: Any) -> str:
@@ -227,49 +273,88 @@ def _normalize_levers(value: Any) -> str:
     return "(none)"
 
 
-def _bucket_key(span: dict[str, Any], by: str) -> str:
+def _resolve_inherited_attr(
+    span: dict[str, Any], attr_key: str, index: dict[tuple[str, str], dict[str, Any]]
+) -> Any:
+    val = (span.get("attributes") or {}).get(attr_key)
+    if val not in (None, "", []):
+        return val
+    for anc_key in _ancestors_of(span, index):
+        anc = index.get(anc_key)
+        if not anc:
+            continue
+        aval = (anc.get("attributes") or {}).get(attr_key)
+        if aval not in (None, "", []):
+            return aval
+    return None
+
+
+def _bucket_key(
+    span: dict[str, Any], by: str, index: dict[tuple[str, str], dict[str, Any]] | None = None
+) -> str:
     attrs = span.get("attributes") or {}
     if by == "category":
         return str(attrs.get("agent_os.failure_category") or "infra")
     if by == "service":
-        return str(attrs.get("agent_os.service") or "(unscoped)")
+        val = _resolve_inherited_attr(span, "agent_os.service", index) if index is not None else attrs.get("agent_os.service")
+        return str(val or "(unscoped)")
     if by == "lever":
-        return _normalize_levers(attrs.get("agent_os.levers"))
+        val = _resolve_inherited_attr(span, "agent_os.levers", index) if index is not None else attrs.get("agent_os.levers")
+        return _normalize_levers(val)
     return str(attrs.get("agent_os.stage") or span.get("name") or "(unknown)")
 
 
 def _leaf_llm_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    token_keys = ("gen_ai.usage.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.output_tokens")
     llm = [
         s for s in spans
         if (s.get("attributes") or {}).get("gen_ai.operation.name") == "chat"
-        or any((s.get("attributes") or {}).get(k) is not None for k in token_keys)
+        or any((s.get("attributes") or {}).get(k) is not None for k in _TOKEN_KEYS)
     ]
-    llm_parents = {(s["trace_id"], s["parent_span_id"]) for s in llm if s.get("parent_span_id")}
-    return [s for s in llm if (s["trace_id"], s["span_id"]) not in llm_parents]
+    return _leaf_subset(spans, llm)
+
+
+def _span_token_counts(attrs: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    in_raw = attrs.get("gen_ai.usage.input_tokens")
+    if in_raw is None:
+        in_raw = attrs.get("gen_ai.usage.non_cached_input_tokens")
+    return (
+        _safe_int(in_raw),
+        _safe_int(attrs.get("gen_ai.usage.cache_read_input_tokens")),
+        _safe_int(attrs.get("gen_ai.usage.cache_write_input_tokens")),
+        _safe_int(attrs.get("gen_ai.usage.output_tokens")),
+        _safe_int(attrs.get("gen_ai.usage.reasoning_output_tokens")),
+    )
 
 
 def _summarize_tokens(spans: list[dict[str, Any]], top: int) -> dict[str, Any]:
     leaves = _leaf_llm_spans(spans)
-    by_label: dict[str, dict[str, int]] = defaultdict(lambda: {"input": 0, "cache_read": 0, "output": 0, "calls": 0})
-    tot_in = tot_cache = tot_out = 0
+    by_label: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"input": 0, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0, "calls": 0}
+    )
+    tot_in = tot_cr = tot_cw = tot_out = tot_reason = 0
     for sp in leaves:
         attrs = sp.get("attributes") or {}
-        in_t = int(attrs.get("gen_ai.usage.input_tokens") or 0)
-        cr_t = int(attrs.get("gen_ai.usage.cache_read_input_tokens") or 0)
-        out_t = int(attrs.get("gen_ai.usage.output_tokens") or 0)
-        tot_in, tot_cache, tot_out = tot_in + in_t, tot_cache + cr_t, tot_out + out_t
+        in_t, cr_t, cw_t, out_t, r_t = _span_token_counts(attrs)
+        tot_in, tot_cr, tot_cw, tot_out, tot_reason = (
+            tot_in + in_t, tot_cr + cr_t, tot_cw + cw_t, tot_out + out_t, tot_reason + r_t
+        )
         label = str(attrs.get("gen_ai.request.model") or attrs.get("agent_os.stage") or "chat")
         row = by_label[label]
         row["input"] += in_t
         row["cache_read"] += cr_t
+        row["cache_write"] += cw_t
         row["output"] += out_t
+        row["reasoning"] += r_t
         row["calls"] += 1
     ranked = sorted(
-        [{"label": k, **v, "total": v["input"] + v["cache_read"] + v["output"]} for k, v in by_label.items()],
+        [{"label": k, **v, "total": v["input"] + v["cache_read"] + v["cache_write"] + v["output"]} for k, v in by_label.items()],
         key=lambda r: (-r["total"], r["label"]),
     )
-    return {"leaf_calls": len(leaves), "total_input_tokens": tot_in, "total_cache_read_tokens": tot_cache, "total_output_tokens": tot_out, "top": ranked[:top]}
+    return {
+        "leaf_calls": len(leaves), "total_input_tokens": tot_in, "total_cache_read_tokens": tot_cr,
+        "total_cache_write_tokens": tot_cw, "total_output_tokens": tot_out, "total_reasoning_tokens": tot_reason,
+        "top": ranked[:top],
+    }
 
 
 def _summarize_slowest(spans: list[dict[str, Any]], top: int) -> list[dict[str, Any]]:
@@ -284,44 +369,83 @@ def _summarize_slowest(spans: list[dict[str, Any]], top: int) -> list[dict[str, 
     return sorted(rows, key=lambda r: (-r["total_ms"], r["stage"]))[:top]
 
 
+def _tokens_by_bucket(
+    spans: list[dict[str, Any]], by: str, index: dict[tuple[str, str], dict[str, Any]]
+) -> dict[str, dict[str, int]]:
+    totals: dict[str, dict[str, int]] = defaultdict(lambda: {"input": 0, "cache_read": 0, "cache_write": 0, "output": 0, "total": 0})
+    for sp in _leaf_llm_spans(spans):
+        key = _bucket_key(sp, by, index)
+        in_t, cr_t, cw_t, out_t, _ = _span_token_counts(sp.get("attributes") or {})
+        bucket = totals[key]
+        bucket["input"] += in_t
+        bucket["cache_read"] += cr_t
+        bucket["cache_write"] += cw_t
+        bucket["output"] += out_t
+        bucket["total"] += in_t + cr_t + cw_t + out_t
+    return totals
+
+
+def _make_funnel_row(
+    key: str,
+    errs: int,
+    total: int,
+    total_err: int,
+    reasons: Counter[str],
+    lever_tokens: dict[str, int] | None,
+) -> dict[str, Any]:
+    fail_pct = round(100.0 * errs / total, 1) if total else 0.0
+    row: dict[str, Any] = {
+        "key": key,
+        "failures": errs,
+        "failure_share_pct": round(100.0 * errs / total_err, 1) if total_err else 0.0,
+        "total_spans": total,
+        "fail_rate_pct": fail_pct,
+        "pass_rate_pct": round(100.0 - fail_pct, 1) if total else 0.0,
+        "top_reasons": [{"reason": r, "count": c} for r, c in reasons.most_common(3)],
+    }
+    if lever_tokens is not None:
+        row["tokens"] = lever_tokens
+    return row
+
+
 def _build_funnel_rows(
     spans: list[dict[str, Any]], leaf_errors: list[dict[str, Any]], by: str, top: int
 ) -> list[dict[str, Any]]:
-    totals: Counter[str] = Counter(_bucket_key(s, by) for s in (leaf_errors if by == "category" else spans))
+    index = _span_index(spans)
+    totals: Counter[str] = Counter(_bucket_key(s, by, index) for s in (leaf_errors if by == "category" else spans))
     err_counts: Counter[str] = Counter()
     reasons: dict[str, Counter[str]] = defaultdict(Counter)
     for sp in leaf_errors:
-        key = _bucket_key(sp, by)
+        key = _bucket_key(sp, by, index)
         err_counts[key] += 1
         attrs = sp.get("attributes") or {}
         reason = str(attrs.get("agent_os.stage") if by == "category" else (attrs.get("agent_os.failure_category") or "infra"))
         reasons[key][reason] += 1
-    total_err = len(leaf_errors)
-    keys = sorted(err_counts.keys() if err_counts else totals.keys(), key=lambda k: (-err_counts[k], -totals[k], k))
-    rows: list[dict[str, Any]] = []
-    for key in keys[:top]:
-        errs, total = err_counts[key], totals[key]
-        rows.append({
-            "key": key,
-            "failures": errs,
-            "failure_share_pct": round(100.0 * errs / total_err, 1) if total_err else 0.0,
-            "total_spans": total,
-            "fail_rate_pct": round(100.0 * errs / total, 1) if total else 0.0,
-            "top_reasons": [{"reason": r, "count": c} for r, c in reasons[key].most_common(3)],
-        })
-    return rows
+    key_pool = totals.keys() if (by == "lever" or not err_counts) else err_counts.keys()
+    keys = sorted(key_pool, key=lambda k: (-err_counts[k], -totals[k], k))
+    lever_toks = _tokens_by_bucket(spans, by, index) if by == "lever" else {}
+    empty_tok = {"input": 0, "cache_read": 0, "cache_write": 0, "output": 0, "total": 0}
+    return [
+        _make_funnel_row(
+            key, err_counts[key], totals[key], len(leaf_errors), reasons[key],
+            lever_toks.get(key, dict(empty_tok)) if by == "lever" else None,
+        )
+        for key in keys[:top]
+    ]
 
 
 def build_where_report(
     spans: list[dict[str, Any]], *, since: str = "7d", by: str = "stage", top: int = 10, now_ns: int | None = None
 ) -> dict[str, Any]:
     """Compute failure funnel, slowest stages, leaf LLM tokens, and wait times."""
+    if top < 1:
+        raise ValueError(f"invalid --top value '{top}' (must be >= 1)")
     since_sec = parse_since_seconds(since)
     ref_ns = time.time_ns() if now_ns is None else now_ns
     filtered = spans if since_sec is None else [s for s in spans if s["start_ns"] >= ref_ns - since_sec * 1_000_000_000]
     leaf_errors = _leaf_error_spans(filtered)
     waits = {
-        k.split(".", 1)[1]: sum(int((s.get("attributes") or {}).get(k) or 0) for s in filtered)
+        k.split(".", 1)[1]: sum(_safe_int((s.get("attributes") or {}).get(k)) for s in filtered)
         for k in _WAIT_KEYS
     }
     return {
@@ -336,23 +460,45 @@ def build_where_report(
     }
 
 
+def _render_funnel_lines(report: dict[str, Any]) -> list[str]:
+    total_err, by = report["total_failures"], report["by"]
+    lines: list[str] = []
+    if total_err == 0 and by != "lever":
+        lines.append("  0 failures recorded.")
+    for row in report["funnel"]:
+        if total_err and row["failures"] == 0 and by != "lever":
+            continue
+        why = ", ".join(f"{r['reason']} ({r['count']})" for r in row["top_reasons"])
+        extras: list[str] = []
+        if by == "lever":
+            extras.append(f"pass={row['pass_rate_pct']:.1f}%")
+            tok_total = (row.get("tokens") or {}).get("total", 0)
+            if tok_total:
+                extras.append(f"tok={tok_total}")
+        if why:
+            extras.append(f"[{why}]")
+        suffix = ("  " + " ".join(extras)) if extras else ""
+        lines.append(f"  {row['failure_share_pct']:5.1f}%  {row['key']:<22} {row['failures']}/{row['total_spans']} failed{suffix}")
+    return lines
+
+
 def render_where_report(report: dict[str, Any]) -> str:
-    """Render a concise terminal failure funnel report."""
+    """Render a concise terminal failure funnel, slowest stages, token-heavy steps, and waits."""
     total_spans, total_err = report["total_spans"], report["total_failures"]
     if total_spans == 0:
         return f"No telemetry spans in window (--since {report['since']}): 0 spans."
     lines = [f"Telemetry failure funnel (--since {report['since']}, --by {report['by']}) | {total_err} failure(s) across {total_spans} span(s)"]
-    if total_err == 0:
-        lines.append("  0 failures recorded.")
-    for row in report["funnel"]:
-        if total_err and row["failures"] == 0:
-            continue
-        why = ", ".join(f"{r['reason']} ({r['count']})" for r in row["top_reasons"])
-        suffix = f"  [{why}]" if why else ""
-        lines.append(f"  {row['failure_share_pct']:5.1f}%  {row['key']:<22} {row['failures']}/{row['total_spans']} failed{suffix}")
+    lines.extend(_render_funnel_lines(report))
+    slowest = report.get("slowest_stages") or []
+    if slowest:
+        lines.append("Slowest stages:")
+        for row in slowest[:5]:
+            lines.append(f"  {row['stage']:<24} total={row['total_ms']:7.1f}ms  max={row['max_ms']:7.1f}ms  ({row['count']}x)")
     tok = report["tokens"]
     if tok["leaf_calls"]:
         lines.append(f"Leaf LLM tokens ({tok['leaf_calls']} calls): in={tok['total_input_tokens']} cache_read={tok['total_cache_read_tokens']} out={tok['total_output_tokens']}")
+        for item in tok.get("top") or []:
+            lines.append(f"  {item['label']:<24} total={item['total']} (in={item['input']} cache_read={item['cache_read']} out={item['output']}, {item['calls']}x)")
     waits = report["waits_ms"]
     if any(waits.values()):
         lines.append(f"Wait time (ms): queue={waits['queue_wait_ms']} lock={waits['lock_wait_ms']} quota={waits['quota_wait_ms']}")

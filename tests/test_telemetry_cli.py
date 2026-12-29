@@ -176,10 +176,16 @@ class TelemetryCliTests(unittest.TestCase):
         self.assertEqual(code_txt, 0)
         self.assertIn("gate.contract_drift", out_txt)
         self.assertIn("contract_break", out_txt)
+        self.assertIn("Slowest stages:", out_txt)
+        self.assertIn("gemini-4-neon", out_txt)
 
         bad_code, _, bad_err = self._run_cli(["telemetry", "where", "--since", "notaduration"])
         self.assertEqual(bad_code, 2)
         self.assertIn("invalid --since", bad_err.lower())
+
+        bad_top, _, bad_top_err = self._run_cli(["telemetry", "where", "--top", "0"])
+        self.assertEqual(bad_top, 2)
+        self.assertIn("invalid --top", bad_top_err.lower())
 
     def test_where_handles_empty_store_and_all_ok_spans_cleanly(self) -> None:
         code, out, err = self._run_cli(["telemetry", "where"])
@@ -190,6 +196,71 @@ class TelemetryCliTests(unittest.TestCase):
         code2, out2, err2 = self._run_cli(["telemetry", "where", "--since", "all"])
         self.assertEqual(code2, 0, err2)
         self.assertIn("0 failures", out2.lower())
+        code_zero, out_zero, _ = self._run_cli(["telemetry", "where", "--since", "0s"])
+        self.assertEqual(code_zero, 0)
+        self.assertIn("0 span", out_zero.lower())
+
+    def test_multilevel_ancestors_inheritance_zero_failure_levers_midnight_and_coercion(self) -> None:
+        now = telemetry.time.time_ns()
+        # Trace 1 spans across two daily JSONL files (midnight rollover) with 3-level nesting:
+        # run (service=billing, levers=[strict], error, tokens=5000) -> attempt (ok) -> gate.tests (error) + chat (tokens=5000)
+        t1 = "a" * 32
+        s_run = telemetry.Span("run", "run", (t1, "")).set_timing(now - 500, now - 100, span_id="1" * 16)
+        s_run.update({"agent_os.service": "billing", "agent_os.levers": ["strict"], "gen_ai.usage.input_tokens": 5000, "agent_os.lock_wait_ms": "12.5"})
+        s_run.fail("test_fail", error_type="RunFailed")
+        s_att = telemetry.Span("attempt", "attempt", (t1, "1" * 16)).set_timing(now - 450, now - 150, span_id="2" * 16)
+        s_gate = telemetry.Span("gate.tests", "gate.tests", (t1, "2" * 16)).set_timing(now - 400, now - 100, span_id="3" * 16)
+        s_gate.fail("test_fail", error_type="AssertionError")
+        s_chat = telemetry.Span("chat", "chat", (t1, "2" * 16)).set_timing(now - 350, now - 200, span_id="4" * 16)
+        s_chat.update({"gen_ai.operation.name": "chat", "gen_ai.request.model": "gemini-4-neon", "gen_ai.usage.input_tokens": 5000, "gen_ai.usage.output_tokens": 300})
+        telemetry.write_otlp_spans([s_run.to_otlp(), s_att.to_otlp()], file_date="20261228")
+        telemetry.write_otlp_spans([s_gate.to_otlp(), s_chat.to_otlp()], file_date="20261229")
+
+        # Trace 2: passing run with 0 failures under lever "baseline" + card_id matching prefix of t1 ("aaaa")
+        t2 = "b" * 32
+        s_ok = telemetry.Span("gate.tests", "gate.tests", (t2, "")).set_timing(now - 50, now, span_id="5" * 16)
+        s_ok.update({"agent_os.service": "accounts", "agent_os.card_id": "aaaa", "agent_os.levers": ["baseline"]})
+        telemetry.write_otlp_spans([s_ok.to_otlp()], file_date="20261229")
+
+        # Trace across midnight renders completely and picks deepest leaf failure even with equal end_ns
+        code_tr, out_tr, err_tr = self._run_cli(["telemetry", "trace", t1, "--json"])
+        self.assertEqual(code_tr, 0, err_tr)
+        tr_data = json.loads(out_tr)
+        self.assertEqual(len(tr_data["spans"]), 4)
+        self.assertEqual(tr_data["first_failure"]["name"], "gate.tests")
+        code_tr_txt, out_tr_txt, _ = self._run_cli(["telemetry", "trace", t1])
+        self.assertEqual(code_tr_txt, 0)
+        self.assertIn("wait=12ms", out_tr_txt)
+
+        # Exact card_id ("aaaa") beats coincidental trace_id prefix of t1
+        code_cid, out_cid, _ = self._run_cli(["telemetry", "trace", "aaaa", "--json"])
+        self.assertEqual(code_cid, 0)
+        self.assertEqual(json.loads(out_cid)["trace_id"], t2)
+
+        # Multi-level ancestor errors & tokens are NOT double-counted; service & levers inherit from ancestor
+        code_svc, out_svc, _ = self._run_cli(["telemetry", "where", "--since", "all", "--by", "service", "--json"])
+        self.assertEqual(code_svc, 0)
+        svc_data = json.loads(out_svc)
+        self.assertEqual(svc_data["total_failures"], 1)
+        self.assertEqual(svc_data["funnel"][0]["key"], "billing")
+        self.assertEqual(svc_data["tokens"]["leaf_calls"], 1)
+        self.assertEqual(svc_data["tokens"]["total_input_tokens"], 5000)
+        self.assertEqual(svc_data["waits_ms"]["lock_wait_ms"], 12)
+
+        # --by lever retains 0-failure levers with pass_rate_pct=100.0 and attributes leaf tokens per lever
+        code_lev, out_lev, _ = self._run_cli(["telemetry", "where", "--since", "all", "--by", "lever", "--json"])
+        self.assertEqual(code_lev, 0)
+        lev_rows = {r["key"]: r for r in json.loads(out_lev)["funnel"]}
+        self.assertIn("strict", lev_rows)
+        self.assertIn("baseline", lev_rows)
+        self.assertEqual(lev_rows["baseline"]["failures"], 0)
+        self.assertEqual(lev_rows["baseline"]["pass_rate_pct"], 100.0)
+        self.assertEqual(lev_rows["strict"]["tokens"]["total"], 5300)
+
+        code_lev_txt, out_lev_txt, _ = self._run_cli(["telemetry", "where", "--since", "all", "--by", "lever"])
+        self.assertEqual(code_lev_txt, 0)
+        self.assertIn("baseline", out_lev_txt)
+        self.assertIn("pass=100.0%", out_lev_txt)
 
 
 if __name__ == "__main__":
