@@ -158,10 +158,22 @@ def _split_usage_row(line: str) -> list[str]:
     return [g.strip() for g in match.groups() if g and g.strip()] if match else []
 
 
+def _clean_usage_line(raw_line: str) -> str:
+    segs = [SPINNER_RE.sub("", s).strip() for s in raw_line.split("\r") if s.strip()]
+    return segs[-1] if segs else ""
+
+
+def _parse_bucket_value(raw_val: str) -> tuple[float | None, bool]:
+    val = raw_val.strip().lower()
+    pct_match = PCT_RE.search(val)
+    if val in ("disabled", "n/a", "unavailable") or pct_match is None:
+        return None, True
+    return float(pct_match.group(1)), False
+
+
 def _parse_usage_line(raw_line: str) -> QuotaBucket | None:
     """Parse one stripped line of `agy usage` output into a `QuotaBucket` or None."""
-    segs = [SPINNER_RE.sub("", s).strip() for s in raw_line.split("\r") if s.strip()]
-    line = segs[-1] if segs else ""
+    line = _clean_usage_line(raw_line)
     if not line or line.lower().startswith(("quota:", "fetching usage")):
         return None
     cols = _split_usage_row(line)
@@ -170,14 +182,12 @@ def _parse_usage_line(raw_line: str) -> QuotaBucket | None:
     family, window = _normalize_family(cols[0]), _normalize_window(cols[1])
     if not family or not window:
         return None
-    val = cols[2].strip().lower()
+    pct, disabled = _parse_bucket_value(cols[2])
     raw_reset = cols[3].strip() if len(cols) > 3 else None
-    pct_match = PCT_RE.search(val)
-    disabled = val in ("disabled", "n/a", "unavailable") or pct_match is None
     return QuotaBucket(
         family=family,
         window=window,
-        remaining_pct=None if disabled else float(pct_match.group(1)),
+        remaining_pct=pct,
         disabled=disabled,
         reset_at=parse_reset_timestamp(raw_reset),
         reset_at_raw=raw_reset or None,
@@ -269,7 +279,7 @@ def _route_verifier(
     )
 
 
-def _route_attempt_3(
+def _route_cross_family_retry(
     role: str, primary: Mapping[str, Any], alt: Mapping[str, Any], attempt: int, snapshot: QuotaSnapshot | None
 ) -> ModelRoute:
     alt_fam = str(alt["family"])
@@ -313,7 +323,7 @@ def route_model(
     primary = spec["primary"]
     alt = spec.get("attempt_3_fallback") if role == "service-coder" else spec.get("fallback")
     if role == "service-coder" and attempt >= 3 and isinstance(alt, Mapping):
-        return _route_attempt_3(role, primary, alt, attempt, snapshot)
+        return _route_cross_family_retry(role, primary, alt, attempt, snapshot)
     return _fallback_if_exhausted(role, primary, alt, snapshot)
 
 
@@ -321,14 +331,21 @@ def _bucket_remaining(bucket: QuotaBucket | None) -> float | None:
     return None if bucket is None or bucket.disabled else bucket.remaining_pct
 
 
+def _is_bucket_exhausted(bucket: QuotaBucket | None) -> bool:
+    if bucket is None:
+        return False
+    return bucket.disabled or (bucket.remaining_pct is not None and bucket.remaining_pct <= 0)
+
+
 def _quota_pause_reason(
     family: str, fh: QuotaBucket | None, wk: QuotaBucket | None, threshold: float
 ) -> tuple[str | None, str, str | None]:
-    rem_5h, rem_wk = _bucket_remaining(fh), _bucket_remaining(wk)
+    rem_5h = _bucket_remaining(fh)
     reset = (fh.reset_at if fh else None) or (wk.reset_at if wk else None)
-    if wk is not None and (wk.disabled or (rem_wk is not None and rem_wk <= 0)):
-        return "WeeklyQuotaExhausted", f"{family} weekly quota exhausted", wk.reset_at or reset
-    if fh is None or fh.disabled or rem_5h is None:
+    if _is_bucket_exhausted(wk):
+        wk_reset = wk.reset_at if wk else None
+        return "WeeklyQuotaExhausted", f"{family} weekly quota exhausted", wk_reset or reset
+    if rem_5h is None:
         return "QuotaDisabled", f"{family} 5-hour quota disabled/unavailable", reset
     if rem_5h < threshold:
         return "QuotaBelowThreshold", f"{family} 5-hour quota {rem_5h}% < {threshold}%", reset
