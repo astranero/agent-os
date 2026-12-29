@@ -23,12 +23,12 @@ Universal engineering invariants applied across any workspace or coding harness.
 ## Bundled Workflow Skills
 
 - `code-review` — Performs a structured adversarial pre-merge code review on a PR, branch diff, or working tree covering plan alignment, edge cases, security boundaries, complexity, and test integrity with prioritized findings.
-- `contract-retrieval` — Invokes the read-only contract-retriever subagent before any cross-service change to assemble a budgeted, static-first Context Pack with an explicit Gaps section and CLI fallback.
+- `contract-retrieval` — Fetches consumed API contracts and service READMEs via the read-only contract-retriever subagent (or CLI fallback) before cross-service edits, returning a budgeted static-first Context Pack with a Gaps section.
 - `documentation-and-adrs` — Authors and updates immutable Architecture Decision Records (ADRs), interface contracts, READMEs, and compiled agent instructions so documentation stays synchronized with code and architectural invariants.
 - `harness-hardening` — Buffers recurring antipatterns and agent mistakes, clusters root causes, promotes systemic fixes up the deterministic constraint ladder (types, linters, repo-guard rules, scripts, hooks), and prunes mechanical prose rules into code. Use when hardening a repo or fixing repeated failures.
 - `review-sweep` — Runs an autonomous multi-pass security, database, architecture, documentation, and AI-context drift review across a repository, applying mechanical fixes per pass while surfacing decision forks.
-- `service-contracts` — Governs spec-first service API contracts (OpenAPI 3.1, AsyncAPI 3, protobuf), expand-migrate-remove evolution, generated clients, Schemathesis conformance, and drift gates.
-- `service-decomposition` — Decomposes a product goal into bounded Domain/System services (modular-monolith or microservices) with ADRs, contract stubs, Ready cards with file leases, and hidden holdout tests.
+- `service-contracts` — Authors and evolves spec-first API contracts (OpenAPI 3.1, AsyncAPI 3, protobuf) using non-breaking expand-migrate-remove steps for consumers, generated clients, Schemathesis conformance, and drift gates.
+- `service-decomposition` — Splits a product goal or new backend into bounded Domain/System services (modular-monolith or microservices) with clear boundaries, ADRs, contract stubs, Ready cards with file leases, and hidden holdout tests.
 - `skill-creator` — Guides authoring and validating focused, portable agent skills from scratch, enforcing strict YAML frontmatter, line and byte budgets, router descriptions with negative triggers, and 16-20 prompt trigger eval sets.
 - `skill-security-audit` — Statically audits third-party agent skills, plugins, lifecycle hooks, and MCP server configs for data exfiltration combos, prompt injection, Trojan Source Unicode, secrets, and unscoped tools before installation.
 - `small-batch-delivery` — Enforces small-batch vertical slicing (<= 300 net LOC and <= 5 source files), separate prep-refactor vs. behavior commits, reuse-before-generate checks, and clean version-control checkpoints on multi-file changes.

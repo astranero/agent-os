@@ -1,11 +1,11 @@
 ---
 name: service-contracts
 description: >-
-  Governs spec-first service API contracts (OpenAPI 3.1, AsyncAPI 3,
-  protobuf), expand-migrate-remove evolution, generated clients,
-  Schemathesis conformance, and drift gates. Do not use for initial multi-
-  service decomposition (use service-decomposition) or fetching consumed
-  contracts (use contract-retrieval).
+  Authors and evolves spec-first API contracts (OpenAPI 3.1, AsyncAPI 3,
+  protobuf) using non-breaking expand-migrate-remove steps for consumers,
+  generated clients, Schemathesis conformance, and drift gates. Do not use
+  for initial system decomposition (use service-decomposition) or fetching
+  consumed contracts (use contract-retrieval).
 ---
 
 <!-- Generated from .ai/workflows/service-contracts.md by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->

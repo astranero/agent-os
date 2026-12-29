@@ -3,11 +3,11 @@ name: service-decomposition
 version: 0.5.0
 status: accepted
 description: >-
-  Decomposes a product goal into bounded Domain/System services
-  (modular-monolith or microservices) with ADRs, contract stubs, Ready cards
-  with file leases, and hidden holdout tests. Do not use for standalone CLIs,
-  static sites, games, bug fixes, or editing an existing contract (use
-  service-contracts).
+  Splits a product goal or new backend into bounded Domain/System services
+  (modular-monolith or microservices) with clear boundaries, ADRs, contract
+  stubs, Ready cards with file leases, and hidden holdout tests. Do not use
+  for standalone CLIs, static sites, games, bug fixes, or editing existing
+  contracts (use service-contracts).
 ---
 
 # Service Decomposition
