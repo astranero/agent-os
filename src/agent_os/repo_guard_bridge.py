@@ -17,7 +17,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_os import telemetry
+from agent_os import repo_guard_gates, telemetry
+
+detect_repo_guard_features = repo_guard_gates.detect_repo_guard_features
+run_contract_drift_check = repo_guard_gates.run_contract_drift_check
+run_test_tampering_check = repo_guard_gates.run_test_tampering_check
 
 SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SCORE_KEYS: tuple[str, ...] = ("quality", "security", "drift", "structure", "sbom", "architecture", "flow")
@@ -338,13 +342,13 @@ def _rg_failure_category(result: dict[str, Any]) -> str:
     detail = str(result.get("summary") or result.get("error") or "").lower()
     if "timed out" in detail or "timeout" in detail:
         return "timeout"
+    for key, cat in (("test_tampering", "tampering"), ("contract_drift", "contract_break")):
+        if _as_dict(result.get(key)).get("status") == "FAIL":
+            return cat
     categories = " ".join(str(f.get("category") or "").lower() for f in (result.get("top_findings") or ()))
-    if "contract" in categories:
-        return "contract_break"
-    if "boundary" in categories:
-        return "boundary"
-    if "test_integrity" in categories or "tamper" in categories:
-        return "tampering"
+    for token, cat in (("contract", "contract_break"), ("boundary", "boundary"), ("test_integrity", "tampering"), ("tamper", "tampering")):
+        if token in categories:
+            return cat
     return "infra"
 
 
@@ -353,6 +357,7 @@ def _execute_repo_guard_check(
     *,
     disabled: bool = False,
     diff_range: str | None = None,
+    diff_base: str | None = None,
     include_value_stream: bool = True,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
@@ -387,7 +392,7 @@ def _execute_repo_guard_check(
     overall_pass = code == 0 and bool(normalized["passed"])
     normalized["status"] = "PASS" if overall_pass else "FAIL"
     normalized["passed"] = overall_pass
-    return {
+    result: dict[str, Any] = {
         **normalized,
         "returncode": code,
         "duration_ms": elapsed_ms,
@@ -395,6 +400,8 @@ def _execute_repo_guard_check(
         "diff_range": diff_range,
         "summary": format_repo_guard_summary(normalized),
     }
+    repo_guard_gates.attach_extra_gates(binary, repo_root, result, diff_base, timeout_s, format_repo_guard_summary)
+    return result
 
 
 def run_repo_guard_check(
@@ -402,13 +409,14 @@ def run_repo_guard_check(
     *,
     disabled: bool = False,
     diff_range: str | None = None,
+    diff_base: str | None = None,
     include_value_stream: bool = True,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
     """Run `repo-guard check` (with value-stream fallback on `--diff`) and emit a telemetry span."""
     with telemetry.span("gate.repo_guard") as sp:
         result = _execute_repo_guard_check(
-            root, disabled=disabled, diff_range=diff_range, include_value_stream=include_value_stream, timeout_s=timeout_s
+            root, disabled=disabled, diff_range=diff_range, diff_base=diff_base, include_value_stream=include_value_stream, timeout_s=timeout_s
         )
         if result.get("status") == "skipped":
             sp.set("agent_os.skipped_reason", result.get("reason"))
@@ -501,6 +509,7 @@ def render_repo_guard_markdown(
             f"baselined={_to_int(rg_info.get('baselined'))})"
         ),
         *_render_top_findings_lines(list(rg_info.get("top_findings") or ())),
+        *repo_guard_gates.render_extra_gates_markdown(rg_info),
     ]
     vs = rg_info.get("value_stream") if include_value_stream else None
     if isinstance(vs, dict) and vs:
