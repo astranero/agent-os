@@ -325,7 +325,8 @@ def _walk_service_dir(
         return
     visited_dirs.add(cur_dir)
     try:
-        entries = list(os.scandir(cur_dir))
+        with os.scandir(cur_dir) as it:
+            entries = list(it)
     except OSError:
         return
     for entry in entries:

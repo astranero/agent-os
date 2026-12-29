@@ -480,7 +480,8 @@ def _walk_client_dir(
         return
     visited_dirs.add(cur_dir)
     try:
-        entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        with os.scandir(cur_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
     except OSError:
         return
     for entry in entries:

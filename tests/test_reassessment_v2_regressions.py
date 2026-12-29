@@ -122,7 +122,9 @@ class TestReassessmentV2Regressions(unittest.TestCase):
 
             # Expired workspace_provenance row (older than 24h TTL) MUST NOT poison future sessions
             ws_h = ifc_store.workspace_hash(ws)
-            with sqlite3.connect(str(db)) as conn:
+            import contextlib
+
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 conn.execute(
                     "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
                     "VALUES (?, 'untrusted', 'ancient-fetch', '', '2020-01-01T00:00:00Z')",

@@ -1,10 +1,11 @@
 """Fail-open, incremental SQLite index for append-only OTLP telemetry JSONL stores.
 
 Indexes `spans-*.jsonl` files in a separate cache directory (never polluting
-`telemetry_dir`), tracking `(filename, offset, size, mtime_ns, head_sig)` so:
-  - Unchanged files cost one `stat()` call (~0.01ms).
-  - Append-only growth parses ONLY newly appended bytes.
-  - Truncated or rewritten files are detected via `size`/`head_sig` and re-indexed.
+`telemetry_dir`), tracking `(filename, offset, size, mtime_ns, head_sig, tail_sig)` so:
+  - Unchanged files cost one `stat()` call and ZERO write locks (~0.01ms).
+  - Append-only growth parses ONLY newly appended bytes when head & tail sigs match.
+  - Truncated or in-place rewritten files (including same-size edits) are detected and re-indexed.
+  - Multi-process writes serialize via `BEGIN IMMEDIATE` (no DEFERRED->WRITE deadlocks).
   - Any SQLite or filesystem error fails open (`None`), falling back to streaming.
 """
 
@@ -15,13 +16,14 @@ import json
 import os
 import sqlite3
 import tempfile
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-_SCHEMA_VER = "v2"
+_SCHEMA_VER = "v3"
+_DB_USER_VER = 3
 _HEAD_SIG_BYTES = 512
+_TAIL_SIG_BYTES = 256
 
 
 def index_enabled() -> bool:
@@ -31,10 +33,7 @@ def index_enabled() -> bool:
 
 def _index_root() -> Path:
     override = os.environ.get("AGENT_OS_CACHE_DIR", "").strip()
-    if override:
-        base = Path(override).expanduser() / "telemetry-index"
-    else:
-        base = Path.home() / ".cache" / "agent-os" / "telemetry-index"
+    base = Path(override).expanduser() / "telemetry-index" if override else (Path.home() / ".cache" / "agent-os" / "telemetry-index")
     try:
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         return base
@@ -50,9 +49,43 @@ def _db_path_for(store: Path) -> Path:
     return _index_root() / f"spans-{_SCHEMA_VER}-{key}.sqlite"
 
 
-def _head_sig(path: Path) -> str:
+def _file_sigs(path: Path, tail_end: int) -> tuple[str, str]:
     with open(path, "rb") as fh:
-        return hashlib.sha256(fh.read(_HEAD_SIG_BYTES)).hexdigest()[:20]
+        head = hashlib.sha256(fh.read(_HEAD_SIG_BYTES)).hexdigest()[:20]
+        if tail_end <= 0:
+            return head, ""
+        start = max(0, tail_end - _TAIL_SIG_BYTES)
+        fh.seek(start)
+        tail = hashlib.sha256(fh.read(tail_end - start)).hexdigest()[:20]
+        return head, tail
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    row = conn.execute("PRAGMA user_version").fetchone()
+    if row and int(row[0]) == _DB_USER_VER:
+        return
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in (
+            "CREATE TABLE IF NOT EXISTS files ("
+            "filename TEXT PRIMARY KEY, offset INTEGER NOT NULL, size INTEGER NOT NULL, "
+            "mtime_ns INTEGER NOT NULL, head_sig TEXT NOT NULL, next_seq INTEGER NOT NULL, tail_sig TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS spans ("
+            "filename TEXT NOT NULL, seq INTEGER NOT NULL, trace_id TEXT NOT NULL, span_id TEXT NOT NULL, "
+            "card_id TEXT NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, flat_json TEXT NOT NULL, "
+            "PRIMARY KEY (filename, seq))",
+            "CREATE INDEX IF NOT EXISTS idx_spans_start ON spans(start_ns, filename, seq)",
+            "CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, start_ns, end_ns)",
+            "CREATE INDEX IF NOT EXISTS idx_spans_trace_low ON spans(LOWER(trace_id), start_ns, filename, seq)",
+            "CREATE INDEX IF NOT EXISTS idx_spans_card ON spans(card_id, start_ns, filename, seq)",
+            "PRAGMA user_version = 3",
+        ):
+            conn.execute(stmt)
+        conn.execute("COMMIT")
+    except sqlite3.Error:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def _open_db(store: Path) -> sqlite3.Connection | None:
@@ -60,37 +93,10 @@ def _open_db(store: Path) -> sqlite3.Connection | None:
         return None
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(_db_path_for(store)), timeout=2.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(str(_db_path_for(store)), timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=2000")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS files (
-                filename TEXT PRIMARY KEY,
-                offset   INTEGER NOT NULL,
-                size     INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                head_sig TEXT NOT NULL,
-                next_seq INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS spans (
-                filename TEXT NOT NULL,
-                seq      INTEGER NOT NULL,
-                trace_id TEXT NOT NULL,
-                span_id  TEXT NOT NULL,
-                card_id  TEXT NOT NULL,
-                start_ns INTEGER NOT NULL,
-                end_ns   INTEGER NOT NULL,
-                flat_json TEXT NOT NULL,
-                PRIMARY KEY (filename, seq)
-            );
-            CREATE INDEX IF NOT EXISTS idx_spans_start ON spans(start_ns, filename, seq);
-            CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, start_ns, end_ns);
-            CREATE INDEX IF NOT EXISTS idx_spans_trace_low ON spans(LOWER(trace_id), start_ns, seq);
-            CREATE INDEX IF NOT EXISTS idx_spans_card ON spans(card_id, start_ns, seq);
-            """
-        )
+        _ensure_schema(conn)
         return conn
     except (sqlite3.Error, OSError):
         if conn is not None:
@@ -134,26 +140,31 @@ def _read_delta_rows(
     return rows, end_offset, seq
 
 
+def _file_is_fresh(prev: tuple[int, int, int, str, int, str] | None, st: os.stat_result) -> bool:
+    return prev is not None and prev[0] == st.st_size and prev[1] == st.st_size and prev[2] == st.st_mtime_ns
+
+
 def _sync_one_file(
     conn: sqlite3.Connection,
     path: Path,
-    prev: tuple[int, int, int, str, int] | None,
+    prev: tuple[int, int, int, str, int, str] | None,
     parse_line: Callable[[str], list[dict[str, Any]]],
 ) -> None:
     st = path.stat()
     fname = path.name
-    if prev is not None and prev[1] == st.st_size and prev[2] == st.st_mtime_ns:
+    if _file_is_fresh(prev, st):
         return
-    sig = _head_sig(path)
-    if prev is not None and prev[1] == st.st_size and prev[3] == sig:
-        conn.execute("UPDATE files SET mtime_ns = ? WHERE filename = ?", (st.st_mtime_ns, fname))
-        return
-    if prev is not None and st.st_size > prev[1] and prev[3] == sig:
+    can_append = False
+    if prev is not None and st.st_size > prev[1]:
+        head_sig, prev_tail = _file_sigs(path, prev[0])
+        can_append = prev[3] == head_sig and prev[5] == prev_tail
+    if can_append and prev is not None:
         start_off, start_seq = prev[0], prev[4]
     else:
         conn.execute("DELETE FROM spans WHERE filename = ?", (fname,))
         start_off, start_seq = 0, 0
     rows, new_off, new_seq = _read_delta_rows(path, fname, start_off, start_seq, parse_line)
+    new_head, new_tail = _file_sigs(path, new_off)
     if rows:
         conn.executemany(
             "INSERT OR REPLACE INTO spans (filename, seq, trace_id, span_id, card_id, start_ns, end_ns, flat_json) "
@@ -161,26 +172,53 @@ def _sync_one_file(
             rows,
         )
     conn.execute(
-        "INSERT OR REPLACE INTO files (filename, offset, size, mtime_ns, head_sig, next_seq) VALUES (?, ?, ?, ?, ?, ?)",
-        (fname, new_off, st.st_size, st.st_mtime_ns, sig, new_seq),
+        "INSERT OR REPLACE INTO files (filename, offset, size, mtime_ns, head_sig, next_seq, tail_sig) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (fname, new_off, st.st_size, st.st_mtime_ns, new_head, new_seq, new_tail),
     )
+
+
+def _fetch_cached_files(conn: sqlite3.Connection) -> dict[str, tuple[int, int, int, str, int, str]]:
+    return {
+        r[0]: (r[1], r[2], r[3], r[4], r[5], r[6])
+        for r in conn.execute("SELECT filename, offset, size, mtime_ns, head_sig, next_seq, tail_sig FROM files").fetchall()
+    }
+
+
+def _needs_sync(
+    disk_files: dict[str, Path], cached: dict[str, tuple[int, int, int, str, int, str]],
+) -> bool:
+    if any(fn not in disk_files for fn in cached):
+        return True
+    for fn, path in disk_files.items():
+        try:
+            st = path.stat()
+        except OSError:
+            return True
+        if not _file_is_fresh(cached.get(fn), st):
+            return True
+    return False
 
 
 def _sync_store(
     conn: sqlite3.Connection, store: Path, parse_line: Callable[[str], list[dict[str, Any]]]
 ) -> None:
     disk_files = {p.name: p for p in sorted(store.glob("spans-*.jsonl")) if p.is_file()}
-    cached = {
-        r[0]: (r[1], r[2], r[3], r[4], r[5])
-        for r in conn.execute("SELECT filename, offset, size, mtime_ns, head_sig, next_seq FROM files").fetchall()
-    }
-    stale = [fn for fn in cached if fn not in disk_files]
-    with conn:
-        for fn in stale:
+    if not _needs_sync(disk_files, _fetch_cached_files(conn)):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cached = _fetch_cached_files(conn)
+        for fn in [fn for fn in cached if fn not in disk_files]:
             conn.execute("DELETE FROM spans WHERE filename = ?", (fn,))
             conn.execute("DELETE FROM files WHERE filename = ?", (fn,))
         for fn, path in disk_files.items():
-            _sync_one_file(conn, path, cached.get(fn), parse_line)
+            if path.is_file():
+                _sync_one_file(conn, path, cached.get(fn), parse_line)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def read_spans_indexed(
@@ -209,18 +247,36 @@ def read_spans_indexed(
         conn.close()
 
 
+def _prefix_upper_bound(prefix: str) -> str | None:
+    for idx in range(len(prefix) - 1, -1, -1):
+        code = ord(prefix[idx])
+        if code < 0x10FFFF:
+            return prefix[:idx] + chr(code + 1)
+    return None
+
+
+_SQL_LATEST_TRACE = "SELECT trace_id FROM spans ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
+_SQL_EXACT_TRACE = "SELECT trace_id FROM spans WHERE LOWER(trace_id) = ? ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
+_SQL_CARD_TRACE = "SELECT trace_id FROM spans WHERE card_id = ? ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
+_SQL_PREFIX_RANGE = (
+    "SELECT trace_id FROM spans WHERE LOWER(trace_id) >= ? AND LOWER(trace_id) < ? "
+    "ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
+)
+_SQL_PREFIX_OPEN = (
+    "SELECT trace_id FROM spans WHERE LOWER(trace_id) >= ? "
+    "ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
+)
+
+
 def _resolve_trace_id_sql(conn: sqlite3.Connection, needle: str) -> str | None:
     if not needle or needle.lower() == "latest":
-        row = conn.execute("SELECT trace_id FROM spans ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1").fetchone()
+        row = conn.execute(_SQL_LATEST_TRACE).fetchone()
         return str(row[0]) if row else None
     low = needle.lower()
-    for sql, arg in (
-        ("SELECT trace_id FROM spans WHERE LOWER(trace_id) = ? ORDER BY start_ns DESC, seq DESC LIMIT 1", low),
-        ("SELECT trace_id FROM spans WHERE card_id = ? ORDER BY start_ns DESC, seq DESC LIMIT 1", needle),
-        ("SELECT trace_id FROM spans WHERE LOWER(trace_id) LIKE ? ESCAPE '\\' ORDER BY start_ns DESC, seq DESC LIMIT 1",
-         low.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"),
-    ):
-        row = conn.execute(sql, (arg,)).fetchone()
+    upper = _prefix_upper_bound(low)
+    prefix_query = (_SQL_PREFIX_RANGE, (low, upper)) if upper is not None else (_SQL_PREFIX_OPEN, (low,))
+    for sql, args in ((_SQL_EXACT_TRACE, (low,)), (_SQL_CARD_TRACE, (needle,)), prefix_query):
+        row = conn.execute(sql, args).fetchone()
         if row:
             return str(row[0])
     return None
@@ -270,25 +326,26 @@ def existing_span_keys_indexed(
         conn.close()
 
 
+def _pick_trace_id_from_list(spans: list[dict[str, Any]], needle: str) -> str | None:
+    if not needle or needle.lower() == "latest":
+        return str(spans[-1]["trace_id"])
+    low = needle.lower()
+    for pred in (
+        lambda s: s["trace_id"].lower() == low,
+        lambda s: str((s.get("attributes") or {}).get("agent_os.card_id") or "") == needle,
+        lambda s: s["trace_id"].lower().startswith(low),
+    ):
+        for span in reversed(spans):
+            if pred(span):
+                return str(span["trace_id"])
+    return None
+
+
 def resolve_trace_spans_from_list(spans: list[dict[str, Any]], query: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Resolve `latest`, exact/prefix `trace_id`, or `card_id` from a flat span list."""
     if not spans:
         return None, []
-    needle = query.strip()
-    target_id: str | None = None
-    if not needle or needle.lower() == "latest":
-        target_id = spans[-1]["trace_id"]
-    else:
-        low = needle.lower()
-        for pred in (
-            lambda s: s["trace_id"].lower() == low,
-            lambda s: str((s.get("attributes") or {}).get("agent_os.card_id") or "") == needle,
-            lambda s: s["trace_id"].lower().startswith(low),
-        ):
-            matched = [s for s in spans if pred(s)]
-            if matched:
-                target_id = matched[-1]["trace_id"]
-                break
+    target_id = _pick_trace_id_from_list(spans, query.strip())
     if not target_id:
         return None, []
     rows = [s for s in spans if s["trace_id"] == target_id]
@@ -296,17 +353,6 @@ def resolve_trace_spans_from_list(spans: list[dict[str, Any]], query: str) -> tu
 
 
 def eligible_span_files(store: Path, since_ns: int | None) -> list[Path]:
-    """Return `spans-*.jsonl` files in `store`, pruning files strictly older than `since_ns - 1d`."""
-    if not store.is_dir():
-        return []
-    files = sorted(store.glob("spans-*.jsonl"))
-    if since_ns is None:
-        return files
-    cutoff_day = time.strftime("%Y%m%d", time.gmtime(max(0.0, (since_ns / 1e9) - 86400.0)))
-    kept: list[Path] = []
-    for path in files:
-        stem_day = path.stem.removeprefix("spans-")
-        if len(stem_day) == 8 and stem_day.isdigit() and stem_day < cutoff_day:
-            continue
-        kept.append(path)
-    return kept
+    """Return sorted `spans-*.jsonl` files in `store` (never skips files by filename date)."""
+    _ = since_ns
+    return sorted(store.glob("spans-*.jsonl")) if store.is_dir() else []

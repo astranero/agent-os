@@ -66,11 +66,78 @@ _FEATURE_CACHE_LOCK = threading.Lock()
 _FEATURE_CACHE: dict[tuple[str, int, int, str], bool] = {}
 
 
+def _resolve_binary_path(binary: str) -> Path | None:
+    cand = Path(binary)
+    if cand.is_file():
+        return cand.resolve()
+    found = shutil.which(binary)
+    return Path(found).resolve() if found else None
+
+
+def _disk_feature_cache_path() -> Path | None:
+    if os.environ.get("AGENT_OS_NO_CACHE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    override = os.environ.get("AGENT_OS_CACHE_DIR", "").strip()
+    base = Path(override).expanduser() if override else (Path.home() / ".cache" / "agent-os")
+    try:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return base / "rg-features-v1.json"
+    except OSError:
+        return None
+
+
+def _read_disk_feature(cache_id: str) -> bool | None:
+    path = _disk_feature_cache_path()
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        val = data.get(cache_id) if isinstance(data, dict) else None
+        return val if isinstance(val, bool) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_disk_feature(cache_id: str, supported: bool) -> None:
+    path = _disk_feature_cache_path()
+    if path is None:
+        return
+    try:
+        with _FEATURE_CACHE_LOCK:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+            data[cache_id] = supported
+            if len(data) > 64:
+                data = dict(list(data.items())[-32:])
+            tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _lookup_cached_feature(cache_key: tuple[str, int, int, str] | None) -> bool | None:
+    if cache_key is None:
+        return None
+    with _FEATURE_CACHE_LOCK:
+        if cache_key in _FEATURE_CACHE:
+            return _FEATURE_CACHE[cache_key]
+    cache_id = "|".join(str(x) for x in cache_key)
+    disk_val = _read_disk_feature(cache_id)
+    if disk_val is not None:
+        with _FEATURE_CACHE_LOCK:
+            _FEATURE_CACHE[cache_key] = disk_val
+    return disk_val
+
+
 def _feature_cache_key(binary: str, feature: str) -> tuple[str, int, int, str] | None:
     if _run_cmd is not _ORIG_RUN_CMD:
         return None
+    resolved = _resolve_binary_path(binary)
+    if resolved is None:
+        return None
     try:
-        resolved = Path(binary).resolve()
         st = resolved.stat()
     except OSError:
         return None
@@ -79,10 +146,9 @@ def _feature_cache_key(binary: str, feature: str) -> tuple[str, int, int, str] |
 
 def _probe_feature(binary: str, feature: str, cwd: Path, timeout_s: int) -> bool:
     cache_key = _feature_cache_key(binary, feature)
-    if cache_key is not None:
-        with _FEATURE_CACHE_LOCK:
-            if cache_key in _FEATURE_CACHE:
-                return _FEATURE_CACHE[cache_key]
+    cached = _lookup_cached_feature(cache_key)
+    if cached is not None:
+        return cached
     sub = "contracts" if feature == "contracts_catalog" else "test-tampering"
     rc, out, err, _, timed_out = _run_cmd([binary, sub, "--help"], cwd, timeout_s)
     combined = f"{out}\n{err}"
@@ -92,14 +158,20 @@ def _probe_feature(binary: str, feature: str, cwd: Path, timeout_s: int) -> bool
     if cache_key is not None and not timed_out:
         with _FEATURE_CACHE_LOCK:
             _FEATURE_CACHE[cache_key] = supported
+        _write_disk_feature("|".join(str(x) for x in cache_key), supported)
     return supported
 
 
 def detect_repo_guard_features(binary: str | None = None, *, cwd: Path | None = None, timeout_s: int = 10) -> dict[str, bool]:
     """Feature-detect Wave 1 `repo-guard` subcommands (`contracts --catalog`, `test-tampering`)."""
     exe = binary or shutil.which("repo-guard")
+    if not exe:
+        return {"contracts_catalog": False, "test_tampering": False}
     work = Path(cwd).resolve() if cwd is not None else Path.cwd()
-    return {f: bool(exe) and _probe_feature(exe, f, work, timeout_s) for f in ("contracts_catalog", "test_tampering")}
+    feats = ("contracts_catalog", "test_tampering")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = {f: pool.submit(_probe_feature, exe, f, work, timeout_s) for f in feats}
+        return {f: futs[f].result() for f in feats}
 
 
 def _normalize_one_finding(f: dict[str, Any]) -> dict[str, Any]:

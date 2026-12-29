@@ -84,31 +84,11 @@ def find_first_failure(trace_spans: list[dict[str, Any]]) -> dict[str, Any] | No
     return min(candidates, key=lambda s: (s.get("end_ns", 0), s.get("start_ns", 0)))
 
 
-def _match_trace_id(spans: list[dict[str, Any]], needle: str) -> str | None:
-    """Resolve `latest`, exact `trace_id`, `agent_os.card_id`, or `trace_id` prefix to one trace ID."""
-    if not needle or needle.lower() == "latest":
-        return spans[-1]["trace_id"]
-    lower = needle.lower()
-    for predicate in (
-        lambda s: s["trace_id"].lower() == lower,
-        lambda s: str((s.get("attributes") or {}).get("agent_os.card_id") or "") == needle,
-        lambda s: s["trace_id"].lower().startswith(lower),
-    ):
-        matched = [s for s in spans if predicate(s)]
-        if matched:
-            return matched[-1]["trace_id"]
-    return None
-
-
 def find_trace_spans(spans: list[dict[str, Any]], query: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Resolve `latest`, a trace ID (or prefix), or a `card_id` into `(trace_id, spans)`."""
-    if not spans:
-        return None, []
-    target_id = _match_trace_id(spans, query.strip())
-    if not target_id:
-        return None, []
-    matched = [s for s in spans if s["trace_id"] == target_id]
-    return target_id, sorted(matched, key=lambda s: (s["start_ns"], s["end_ns"]))
+    from agent_os import _telemetry_index
+
+    return _telemetry_index.resolve_trace_spans_from_list(spans, query)
 
 
 def _format_span_meta(span: dict[str, Any]) -> str:
@@ -192,14 +172,7 @@ def render_trace_waterfall(trace_id: str, trace_spans: list[dict[str, Any]]) -> 
 
 
 def _cmd_trace(options: argparse.Namespace) -> int:
-    from agent_os import _telemetry_index
-
-    store = options.directory or telemetry.telemetry_dir()
-    indexed = _telemetry_index.query_trace_spans_indexed(store, options.run, telemetry._parse_flat_line)
-    if indexed is not None:
-        trace_id, trace_spans = indexed
-    else:
-        trace_id, trace_spans = find_trace_spans(telemetry.read_spans(options.directory), options.run)
+    trace_id, trace_spans = telemetry.find_trace_spans_fast(options.directory, options.run)
     if not trace_id:
         print(f"ERROR: no trace found matching '{options.run}'", file=sys.stderr)
         return 1

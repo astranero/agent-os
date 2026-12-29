@@ -97,21 +97,13 @@ def _list_service_paths(repo_root: Path, prefix: str, ref: str) -> list[str]:
     return [p.relative_to(repo_root).as_posix() for p in sorted(svc_dir.rglob("*")) if p.is_file()] if svc_dir.is_dir() else []
 
 
-def _read_snapshot_content(repo_root: Path, ref: str, rel: str) -> str | None:
-    proc = git(repo_root, "show", f"{ref}:{rel}")
-    if proc.returncode == 0:
-        return proc.stdout[:16_000]
-    disk = repo_root / rel
-    return disk.read_text(encoding="utf-8", errors="replace")[:16_000] if disk.is_file() else None
-
-
 def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str]:
     """Read multiple `<ref>:<rel>` blobs in one `git cat-file --batch` subprocess."""
     if not rels:
         return {}
-    stdin_bytes = ("\n".join(f"{ref}:{rel}" for rel in rels) + "\n").encode("utf-8")
+    stdin_bytes = ("\n".join(f"{ref}:{rel}" for rel in rels) + "\n").encode("utf-8", errors="surrogateescape")
     proc = subprocess.run(
-        ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, check=False,
+        ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, timeout=60, check=False,
     )
     if proc.returncode != 0:
         return {}
@@ -121,10 +113,9 @@ def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str
         nl = buf.find(b"\n", pos)
         if nl == -1:
             break
-        header = buf[pos:nl].decode("utf-8", errors="replace")
+        parts = buf[pos:nl].decode("utf-8", errors="replace").split()
         pos = nl + 1
-        parts = header.split()
-        if len(parts) >= 2 and parts[-1] == "missing":
+        if len(parts) >= 2 and parts[-1] in ("missing", "ambiguous", "excluded"):
             continue
         if len(parts) < 3 or not parts[2].isdigit():
             break

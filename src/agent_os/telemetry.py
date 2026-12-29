@@ -520,11 +520,8 @@ def _append_raw_otlp_file(path: Path, needle: str | None, out: list[dict[str, An
 def _append_flat_span_file(path: Path, since_ns: int | None, out: list[dict[str, Any]]) -> None:
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                for item in _iter_otlp_spans(line):
-                    flat = _flatten(item)
-                    if since_ns is None or flat["start_ns"] >= since_ns:
-                        out.append(flat)
+            items = (_flatten(item) for line in handle for item in _iter_otlp_spans(line))
+            out.extend(flat for flat in items if since_ns is None or flat["start_ns"] >= since_ns)
     except OSError as error:
         _warn_once(str(error))
 
@@ -555,13 +552,18 @@ def read_spans(directory: Path | None = None, *, since_ns: int | None = None) ->
     return sorted(spans, key=lambda item: item["start_ns"])
 
 
+_ORIG_READ_SPANS = read_spans
+
+
 def find_trace_spans_fast(directory: Path | None, query: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Resolve one trace directly via incremental index, falling back to `read_spans`."""
+    from agent_os import _telemetry_index
+
+    if read_spans is not _ORIG_READ_SPANS:
+        return _telemetry_index.resolve_trace_spans_from_list(read_spans(directory), query)
     store = directory or telemetry_dir()
     if not store.is_dir():
         return None, []
-    from agent_os import _telemetry_index
-
     indexed = _telemetry_index.query_trace_spans_indexed(store, query, _parse_flat_line)
     if indexed is not None:
         return indexed

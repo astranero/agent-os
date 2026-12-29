@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
-import math
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,8 +28,8 @@ from agent_os import (  # noqa: E402
     context_fit,
     repo_guard_gates,
     service_build_prep,
-    service_catalog,
     telemetry,
+    telemetry_cli,
     telemetry_ingest,
 )
 
@@ -244,6 +246,73 @@ class TestTelemetryIndexAndIngest(unittest.TestCase):
                 self.assertEqual(second["ingested"], 0)
                 self.assertEqual(second["skipped"], 1)
 
+    def test_same_size_rewrite_after_512b_invalidates_index(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aos-tel-rw-") as tmp, tempfile.TemporaryDirectory(prefix="aos-cache-") as cache_dir:
+            tel_dir = Path(tmp)
+            f1 = tel_dir / "spans-20260101.jsonl"
+            line1 = _make_otlp_line("a" * 32, "1" * 16, "pad_" + ("x" * 600), 1000)
+            line2_a = _make_otlp_line("a" * 32, "2" * 16, "span_alpha", 2000)
+            line2_b = _make_otlp_line("a" * 32, "2" * 16, "span_bravo", 2000)
+            self.assertEqual(len(line2_a), len(line2_b))
+            self.assertGreater(len(line1), 512)
+            f1.write_text(line1 + line2_a, encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_OS_CACHE_DIR": cache_dir}):
+                self.assertEqual([s["name"] for s in telemetry.read_spans(tel_dir)][1], "span_alpha")
+                time.sleep(0.02)
+                f1.write_text(line1 + line2_b, encoding="utf-8")
+                self.assertEqual([s["name"] for s in telemetry.read_spans(tel_dir)][1], "span_bravo")
+
+    def test_trace_tie_break_prefix_index_and_since_ns_parity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aos-tel-par-") as tmp, tempfile.TemporaryDirectory(prefix="aos-cache-") as cache_dir:
+            tel_dir = Path(tmp)
+            t1, t2 = "a" * 32, "b" * 32
+            f1_lines = "".join(_make_otlp_line(t1, f"{i:016x}", f"s{i}", 1000 + i, card_id="CARD-1") for i in range(5))
+            f1_lines += _make_otlp_line(t1, f"{5:016x}", "s5", 5000, card_id="CARD-1")
+            (tel_dir / "spans-20260101.jsonl").write_text(f1_lines, encoding="utf-8")
+            (tel_dir / "spans-20260102.jsonl").write_text(
+                _make_otlp_line(t2, "f" * 16, "s_later_file", 5000, card_id="CARD-1"), encoding="utf-8",
+            )
+            now_ns = time.time_ns()
+            (tel_dir / "spans-20200101.jsonl").write_text(
+                _make_otlp_line("c" * 32, "e" * 16, "recent_in_old_file", now_ns), encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"AGENT_OS_CACHE_DIR": cache_dir}):
+                tid_idx, _ = telemetry.find_trace_spans_fast(tel_dir, "CARD-1")
+                recent_idx = telemetry.read_spans(tel_dir, since_ns=now_ns - 3600 * 10**9)
+                # Verify prefix lookup uses idx_spans_trace_low B-tree range scan (not SCAN spans)
+                conn = _telemetry_index._open_db(tel_dir)
+                self.assertIsNotNone(conn)
+                assert conn is not None
+                try:
+                    upper = _telemetry_index._prefix_upper_bound("aaaa")
+                    plan = str(conn.execute("EXPLAIN QUERY PLAN " + _telemetry_index._SQL_PREFIX_RANGE, ("aaaa", upper)).fetchall())
+                    self.assertIn("idx_spans_trace_low", plan)
+                finally:
+                    conn.close()
+                with mock.patch.dict(os.environ, {"AGENT_OS_TELEMETRY_NO_INDEX": "1"}):
+                    tid_fb, _ = telemetry.find_trace_spans_fast(tel_dir, "CARD-1")
+                    recent_fb = telemetry.read_spans(tel_dir, since_ns=now_ns - 3600 * 10**9)
+                self.assertEqual(tid_idx, t2)
+                self.assertEqual(tid_idx, tid_fb)
+                self.assertEqual([s["name"] for s in recent_idx], ["recent_in_old_file"])
+                self.assertEqual([s["name"] for s in recent_idx], [s["name"] for s in recent_fb])
+
+    def test_cmd_trace_respects_read_spans_mock(self) -> None:
+        fake_span = {
+            "trace_id": "f" * 32, "span_id": "1" * 16, "parent_span_id": "",
+            "name": "mocked", "start_ns": 1000, "end_ns": 2000, "duration_ms": 0.001,
+            "status": "ok", "status_message": "", "attributes": {},
+        }
+        with mock.patch.object(telemetry, "read_spans", return_value=[fake_span]):
+            tid, rows = telemetry.find_trace_spans_fast(None, "latest")
+            self.assertEqual(tid, "f" * 32)
+            self.assertEqual(len(rows), 1)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = telemetry_cli.main(["trace", "latest", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["spans"][0]["name"], "mocked")
+
 
 class TestBatchSnapshotAndGateCaching(unittest.TestCase):
     def test_read_service_files_snapshot_uses_batch_and_truncates(self) -> None:
@@ -285,6 +354,12 @@ class TestBatchSnapshotAndGateCaching(unittest.TestCase):
             self.assertIn("test_tampering", report)
             self.assertTrue(any("contracts" in c for c in calls))
             self.assertTrue(any("test-tampering" in c for c in calls))
+
+    def test_feature_cache_key_resolves_bare_binary_names(self) -> None:
+        key = repo_guard_gates._feature_cache_key("python3", "contracts_catalog")
+        self.assertIsNotNone(key)
+        assert key is not None
+        self.assertEqual(key[3], "contracts_catalog")
 
 
 if __name__ == "__main__":
