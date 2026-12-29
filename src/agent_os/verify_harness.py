@@ -232,9 +232,24 @@ def _governance_failure_category(name: str, output: str) -> str:
     if name != "service-catalog":
         return "infra"
     lowered = output.lower()
+    if "catalog validation: fail" in lowered:
+        return "contract_break"
     if any(tok in lowered for tok in ("context fit: red", "fit_red", "[red]")):
         return "fit_red"
+    if "error:" in lowered:
+        return "infra"
     return "contract_break"
+
+
+def _governance_summary(name: str, code: int, combined: str) -> str:
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    if not lines:
+        return "OK" if code == 0 else "failed"
+    if name == "service-catalog" and code != 0:
+        for prefix in ("Catalog validation: FAIL", "! [RED]", "Context fit: RED", "ERROR:"):
+            if (match := next((ln for ln in lines if ln.startswith(prefix)), None)) is not None:
+                return match
+    return lines[-1]
 
 
 def run_governance_checks(root: Path) -> list[CheckResult]:
@@ -255,12 +270,12 @@ def run_governance_checks(root: Path) -> list[CheckResult]:
             continue
         with telemetry.span(f"gate.{name}") as sp:
             code, stdout, stderr, elapsed_ms = verify_diff_audit.run_subprocess(cmd, root)
-            combined = stdout or stderr
-            last_line = combined.splitlines()[-1] if combined else ("OK" if code == 0 else "failed")
+            combined = "\n".join(part for part in (stdout, stderr) if part)
+            summary = _governance_summary(name, code, combined)
             if code != 0:
-                sp.fail(_governance_failure_category(name, combined), error_type="GovernanceCheckFailed", message=last_line)
+                sp.fail(_governance_failure_category(name, combined), error_type="GovernanceCheckFailed", message=summary)
         results.append(
-            CheckResult(name, " ".join(Path(c).name if i == 1 else c for i, c in enumerate(cmd)), "PASS" if code == 0 else "FAIL", code, elapsed_ms, last_line)
+            CheckResult(name, " ".join(Path(c).name if i == 1 else c for i, c in enumerate(cmd)), "PASS" if code == 0 else "FAIL", code, elapsed_ms, summary)
         )
     return results
 

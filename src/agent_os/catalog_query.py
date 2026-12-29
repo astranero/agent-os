@@ -75,9 +75,10 @@ def _overlap_score(query_terms: set[str], *haystacks: str) -> int:
 
 def _service_text_blob(search: ce.CatalogSearchIndex, name: str) -> str:
     svc, det = search.catalog_index.services[name], search.service_details[name]
-    parts = [name, svc.entity.description, det.purpose, det.owns_data, *svc.provides_apis, *svc.consumes_apis]
+    parts = [name, svc.system or "", svc.entity.description, det.purpose, det.owns_data, *svc.provides_apis, *svc.consumes_apis]
     parts.extend(f"{o.operation_id} {o.path} {o.summary}" for o in search.operations if o.api_name in svc.provides_apis)
-    parts.extend(f"{e.name} {e.address}" for e in search.events if e.api_name in svc.provides_apis)
+    parts.extend(f"{s.name} {' '.join(s.properties)}" for s in search.schemas if s.api_name in svc.provides_apis)
+    parts.extend(f"{e.name} {e.address} {e.summary} {' '.join(e.messages)}" for e in search.events if e.api_name in svc.provides_apis)
     return " ".join(parts)
 
 
@@ -90,8 +91,8 @@ def _select_scope_services(
             return {}, [f"Service '{service}' is not registered in catalog-info.yaml; route to `service-contracts`."]
         svc = idx.services[service]
         scope: dict[str, int] = {service: 0}
-        for neighbor in (*svc.depends_on_services, *svc.consumed_by_services):
-            scope.setdefault(neighbor, 1)
+        for provider in svc.depends_on_services:
+            scope.setdefault(provider, 1)
         return scope, []
     scored = [(sc, name) for name in idx.services if (sc := _overlap_score(query_terms, _service_text_blob(search, name))) > 0]
     scope = {}
@@ -105,11 +106,11 @@ def _select_scope_services(
 
 def _collect_scope_apis(idx: service_catalog.CatalogIndex, scope: dict[str, int], anchor: str | None) -> set[str]:
     apis: set[str] = set()
-    for svc_name in scope:
+    primary = [anchor] if (anchor is not None and anchor in idx.services) else [n for n, dist in scope.items() if dist == 0]
+    for svc_name in primary:
         svc = idx.services[svc_name]
         apis.update(svc.provides_apis)
-        if anchor is None or svc_name == anchor:
-            apis.update(svc.consumes_apis)
+        apis.update(svc.consumes_apis)
     return apis
 
 
@@ -119,6 +120,19 @@ def _api_proximity(idx: service_catalog.CatalogIndex, scope: dict[str, int], api
     if prov not in scope:
         return 0
     return 6 if scope[prov] == 0 else 3
+
+
+def _rank_adrs(
+    search: ce.CatalogSearchIndex, query_terms: set[str], scope: dict[str, int], apis: set[str], anchor: str | None
+) -> list[ce.AdrEntry]:
+    idx = search.catalog_index
+    systems = [idx.services[n].system or "" for n in scope if n in idx.services]
+    scope_terms = _terms(" ".join((*scope, *systems, *apis)))
+    adr_filter = scope_terms if anchor is not None else (scope_terms | query_terms)
+    return sorted(
+        (a for a in search.adrs if _overlap_score(adr_filter, a.title, a.path) > 0),
+        key=lambda a: (-_overlap_score(query_terms | scope_terms, a.title, a.path), a.path),
+    )
 
 
 def _rank_candidates(
@@ -137,13 +151,7 @@ def _rank_candidates(
         (e for e in search.events if e.api_name in apis),
         key=lambda e: (-(_overlap_score(query_terms, e.api_name, e.name, e.address, e.summary) + _api_proximity(idx, scope, e.api_name)), e.api_name, e.name),
     )
-    scope_terms = _terms(" ".join((*scope, *apis)))
-    adr_filter = scope_terms if anchor is not None else (scope_terms | query_terms)
-    adrs = sorted(
-        (a for a in search.adrs if _overlap_score(adr_filter, a.title, a.path) > 0),
-        key=lambda a: (-_overlap_score(query_terms | scope_terms, a.title, a.path), a.path),
-    )
-    return ops, schemas, events, adrs
+    return ops, schemas, events, _rank_adrs(search, query_terms, scope, apis, anchor)
 
 
 def _record_api_consumers(
@@ -161,9 +169,11 @@ def _record_api_consumers(
             entry["apis"].append(api_name)
 
 
-def _collect_affected_consumers(idx: service_catalog.CatalogIndex, scope_names: tuple[str, ...]) -> tuple[dict[str, Any], ...]:
+def _collect_affected_consumers(
+    idx: service_catalog.CatalogIndex, primary_names: tuple[str, ...]
+) -> tuple[dict[str, Any], ...]:
     consumers: dict[str, dict[str, Any]] = {}
-    for name in scope_names:
+    for name in primary_names:
         for api_name in idx.services[name].provides_apis:
             _record_api_consumers(idx, api_name, consumers)
     for item in consumers.values():
@@ -267,39 +277,67 @@ def _render_dynamic_tail(task: str, service: str | None, budget_line: str, gaps:
     ]
 
 
+def _trim_head_to_budget(
+    head: str, tail: str, budget_cfg: tuple[int, context_fit.ContextBudgetPolicy, bool, str]
+) -> tuple[str, int]:
+    budget, policy, prefer_bpe, _ = budget_cfg
+    count_md = lambda text: context_fit.count_tokens(text, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe)
+    tail_clean = tail.lstrip("\n")
+    if count_md(tail_clean) >= budget:
+        return tail_clean, count_md(tail_clean)
+    lines = head.rstrip().splitlines()
+    lo, hi = 0, len(lines)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = "\n".join(lines[:mid]).rstrip() + "\n\n" + tail_clean
+        if count_md(candidate) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    md = ("\n".join(lines[:lo]).rstrip() + "\n\n" + tail_clean) if lo > 0 else tail_clean
+    return md, count_md(md)
+
+
+def _render_budgeted_pack(
+    search: ce.CatalogSearchIndex, draft: _PackDraft, query_meta: tuple[str, str | None],
+    budget_cfg: tuple[int, context_fit.ContextBudgetPolicy, bool, str], trim_state: tuple[int, bool, bool],
+) -> tuple[str, int, list[str]]:
+    task, service = query_meta
+    budget, policy, prefer_bpe, method = budget_cfg
+    omitted, compact, head_trimmed = trim_state
+    gaps = list(draft.base_gaps)
+    if omitted:
+        gaps.append(f"Omitted {omitted} lower-ranked item(s) to fit --budget {budget} tokens; rerun with higher --budget.")
+    elif compact or head_trimmed:
+        gaps.append(f"Truncated Context Pack sections to fit --budget {budget} tokens; rerun with higher --budget.")
+    trunc = omitted > 0 or compact or head_trimmed
+    bline = f"limit={budget} tokens ({method}, truncated={'yes' if trunc else 'no'})"
+    md = "\n".join([*_render_static_sections(search, draft, compact=compact), *_render_dynamic_tail(task, service, bline, gaps)]) + "\n"
+    return md, context_fit.count_tokens(md, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe), gaps
+
+
 def _fit_to_budget(
     search: ce.CatalogSearchIndex, draft: _PackDraft, task: str, service: str | None,
     budget_cfg: tuple[int, context_fit.ContextBudgetPolicy, bool, str],
 ) -> tuple[str, int, bool, int, list[str]]:
-    budget, policy, prefer_bpe, method = budget_cfg
-    omitted, compact = 0, False
-
-    def _build() -> tuple[str, int, list[str]]:
-        gaps = list(draft.base_gaps)
-        if omitted:
-            gaps.append(f"Omitted {omitted} lower-ranked item(s) to fit --budget {budget} tokens; rerun with higher --budget.")
-        trunc = omitted > 0 or compact
-        bline = f"limit={budget} tokens ({method}, truncated={'yes' if trunc else 'no'})"
-        md = "\n".join([*_render_static_sections(search, draft, compact=compact), *_render_dynamic_tail(task, service, bline, gaps)]) + "\n"
-        return md, context_fit.count_tokens(md, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe), gaps
-
-    md, tokens, gaps = _build()
+    budget, _, _, method = budget_cfg
+    qmeta = (task, service)
+    omitted, compact, head_trimmed = 0, False, False
+    md, tokens, gaps = _render_budgeted_pack(search, draft, qmeta, budget_cfg, (omitted, compact, head_trimmed))
     for bucket in (draft.adrs, draft.schemas, draft.events, draft.ops):
         while tokens > budget and bucket:
             bucket.pop()
             omitted += 1
-            md, tokens, gaps = _build()
+            md, tokens, gaps = _render_budgeted_pack(search, draft, qmeta, budget_cfg, (omitted, compact, head_trimmed))
     if tokens > budget:
         compact = True
-        md, tokens, gaps = _build()
+        md, tokens, gaps = _render_budgeted_pack(search, draft, qmeta, budget_cfg, (omitted, compact, head_trimmed))
     if tokens > budget:
+        head_trimmed = True
+        md, tokens, gaps = _render_budgeted_pack(search, draft, qmeta, budget_cfg, (omitted, compact, head_trimmed))
         tail = "\n".join(_render_dynamic_tail(task, service, f"limit={budget} tokens ({method}, truncated=yes)", gaps)) + "\n"
-        static_budget = max(1, budget - context_fit.count_tokens(tail, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe))
-        head = md.split(CACHE_BREAKPOINT, 1)[0]
-        keep_chars = max(0, int((static_budget * policy.divisor_markdown) / policy.calibration_factor) - 24)
-        md = head[:keep_chars].rstrip() + "\n\n" + tail.lstrip("\n")
-        tokens = context_fit.count_tokens(md, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe)
-    return md, tokens, (omitted > 0 or compact), omitted, gaps
+        md, tokens = _trim_head_to_budget(md.split(CACHE_BREAKPOINT, 1)[0], tail, budget_cfg)
+    return md, tokens, (omitted > 0 or compact or head_trimmed), omitted, gaps
 
 
 def query_catalog(
@@ -315,11 +353,12 @@ def query_catalog(
     q_terms = _terms(task)
     scope, scope_gaps = _select_scope_services(search, q_terms, service)
     scope_names = tuple(sorted(scope))
+    primary_names = tuple(sorted(n for n, dist in scope.items() if dist == 0))
     apis = _collect_scope_apis(search.catalog_index, scope, service)
     ops, schemas, events, adrs = _rank_candidates(search, q_terms, scope, apis, service)
     wiring, verify_cmds, detail_gaps = _collect_wiring_and_verify(search, scope_names)
-    affected = _collect_affected_consumers(search.catalog_index, scope_names)
-    parse_gaps = [g for g in search.parse_gaps if not apis or any(a in g for a in apis)]
+    affected = _collect_affected_consumers(search.catalog_index, primary_names)
+    parse_gaps = [g for api_name in sorted(apis) for g in search.api_parse_gaps.get(api_name, ())]
     missing_api_gaps = [
         f"API '{a}' referenced by scope service is not defined in catalog-info.yaml; route to `service-contracts`."
         for a in sorted(apis) if a not in search.catalog_index.apis
@@ -397,13 +436,13 @@ def _cmd_validate(opts: argparse.Namespace) -> int:
         sp.set("agent_os.catalog.fit_enabled", bool(opts.fit))
         try:
             catalog = service_catalog.load_catalog(root)
-        except service_catalog.CatalogError as err:
-            sp.fail("infra", error_type="CatalogError", message=str(err))
+            issues = service_catalog.validate_catalog(catalog)
+            index = service_catalog.build_index(catalog)
+            fit_rep = context_fit.evaluate_catalog_fit(index) if opts.fit else None
+        except (service_catalog.CatalogError, ValueError, OSError) as err:
+            sp.fail("infra", error_type=type(err).__name__, message=str(err))
             print(f"ERROR: {err}", file=sys.stderr)
             return 1
-        issues = service_catalog.validate_catalog(catalog)
-        index = service_catalog.build_index(catalog)
-        fit_rep = context_fit.evaluate_catalog_fit(index) if opts.fit else None
         _record_validate_span(sp, issues, index, fit_rep)
         passed = not issues and (fit_rep is None or fit_rep.passed)
         payload: dict[str, Any] = {

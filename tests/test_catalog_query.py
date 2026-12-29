@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -118,6 +119,46 @@ class CatalogContractExtractTests(unittest.TestCase):
         self.assertEqual(billing.missing_sections, ())
         self.assertEqual((len(idx.adrs), idx.adrs[0].path, idx.adrs[0].status), (1, ".ai/architecture/adr/001-billing-accounts.md", "accepted"))
 
+    def test_parses_asyncapi_2x_external_ref_complex_proto_and_readme_fences(self) -> None:
+        self._write(
+            "services/billing/contracts/asyncapi.yaml",
+            "asyncapi: 2.6.0\ninfo: {title: Billing Events, version: 1.0.0}\nchannels:\n  billing/settled:\n"
+            "    publish:\n      summary: Invoice settled event.\n      message: {$ref: '#/components/messages/Settled'}\n"
+            "components:\n  messages:\n    Settled:\n      payload: {$ref: '#/components/schemas/SettledPayload'}\n"
+            "  schemas:\n    SettledPayload:\n      type: object\n      required: [invoice_id]\n"
+            "      properties:\n        invoice_id: {type: string}\n        loyalty_tier: {type: string}\n",
+        )
+        self._write("services/accounts/contracts/schemas/account.yaml", "type: object\nrequired: [id, loyalty_tier]\nproperties:\n  id: {type: string}\n  loyalty_tier: {type: string}\n")
+        self._write(
+            "services/accounts/contracts/openapi.yaml",
+            "openapi: 3.1.0\ninfo: {title: Accounts, version: 1.0.0}\npaths:\n  /a:\n    get: {operationId: getA, responses: {'200': {content: {application/json: {schema: {$ref: './schemas/account.yaml'}}}}}}\n"
+            "components:\n  schemas:\n    Account:\n      $ref: './schemas/account.yaml'\n",
+        )
+        self._write(
+            "services/accounts/contracts/accounts.proto",
+            'syntax = "proto3";\n/* service Ghost { rpc Fake (A) returns (B); } */\n'
+            "service AccountLookup {\n  rpc GetAccount (\n    AccountRequest\n  ) returns (\n    AccountReply\n  );\n}\n"
+            "message Outer {\n  string id = 1;\n  message Inner {\n    string code = 1;\n  }\n  Inner detail = 2;\n  option deprecated = true;\n}\n",
+        )
+        self._write(
+            "services/accounts/README.md",
+            "# accounts\n\n## Purpose\n<!-- note -->\nManage accounts.\n\n## Owns data\nPostgres.\n\n"
+            "## Provides\n````markdown\n```\n## Fake Heading\n````\n\n## Consumes\nNone.\n\n"
+            "## Invariants\nStrict.\n\n## Failure modes\n503.\n\n## Run/Test\nRun tests via:\n```bash\npytest services/accounts/tests\n```\n",
+        )
+        idx = ce.extract_search_index(self.root)
+        self.assertEqual((idx.events[0].summary, idx.events[0].messages), ("Invoice settled event.", ("Settled",)))
+        by_schema = {(s.api_name, s.name): s for s in idx.schemas}
+        self.assertEqual(by_schema[("billing-events", "Settled")].required, ("invoice_id",))
+        self.assertEqual(by_schema[("accounts-http", "Account")].required, ("id", "loyalty_tier"))
+        self.assertEqual(by_schema[("accounts-grpc", "Outer")].properties, ("detail", "id"))
+        self.assertEqual(by_schema[("accounts-grpc", "Outer.Inner")].properties, ("code",))
+        self.assertIn("AccountLookup.GetAccount", [o.operation_id for o in idx.operations])
+        self.assertNotIn("Ghost.Fake", [o.operation_id for o in idx.operations])
+        det = idx.service_details["accounts"]
+        self.assertEqual((det.purpose, det.verify_commands, det.missing_sections), ("Manage accounts.", ("pytest services/accounts/tests",), ()))
+        self.assertIn("accounts", cq.query_catalog(self.root, "loyalty_tier", prefer_bpe=False).services_in_scope)
+
 
 class CatalogQueryContextPackTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -162,6 +203,13 @@ class CatalogQueryContextPackTests(unittest.TestCase):
         self.assertIn("invoicePaid", p1.markdown)
         self.assertNotIn("uv.lock", p1.markdown)
         self.assertLessEqual(p1.tokens_used, 3000)
+        # Anchored billing pack includes only billing's provided+consumed APIs (not unconsumed accounts-grpc)
+        self.assertEqual([o.api_name for o in p1.operations], ["accounts-http"])
+        self.assertEqual(p1.affected_consumers, ())
+        # Anchored accounts pack lists billing as an affected consumer without pulling billing-events
+        p_acct = cq.query_catalog(self.root, "update account schema", service="accounts", budget=3000, prefer_bpe=False)
+        self.assertEqual(p_acct.affected_consumers, ({"service": "billing", "apis": ["accounts-http"], "base_url_env": "ACCOUNTS_BASE_URL"},))
+        self.assertEqual(p_acct.events, ())
 
     def test_budget_truncation_uses_accurate_counter_and_gaps_never_invent(self) -> None:
         tight = cq.query_catalog(self.root, "accounts billing invoice", service="billing", budget=220, prefer_bpe=False)
@@ -170,10 +218,26 @@ class CatalogQueryContextPackTests(unittest.TestCase):
         self.assertLessEqual(cf.count_tokens(tight.markdown, file_type="markdown", prefer_bpe=False), 220)
         self.assertIn("## Gaps", tight.markdown)
 
+        # Dense BPE counter still strictly respects --budget via line-boundary trimming
+        fake_enc = mock.MagicMock()
+        fake_enc.encode.side_effect = lambda txt, disallowed_special=(): list(range(max(1, len(txt) // 2)))
+        fake_tiktoken = types.ModuleType("tiktoken")
+        fake_tiktoken.get_encoding = mock.MagicMock(return_value=fake_enc)  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"tiktoken": fake_tiktoken}):
+            cf.clear_encoder_cache()
+            tight_bpe = cq.query_catalog(self.root, "billing", service="billing", budget=180, prefer_bpe=True)
+            self.assertLessEqual(tight_bpe.tokens_used, 180)
+            self.assertEqual(tight_bpe.tokens_used, cf.count_tokens(tight_bpe.markdown, file_type="markdown", prefer_bpe=True))
+        cf.clear_encoder_cache()
+
+        # Unknown service must not leak parse gaps from unrelated APIs
+        (self.root / "services/accounts/contracts/openapi.yaml").write_text("openapi: [\nbroken", encoding="utf-8")
         missing = cq.query_catalog(self.root, "quantum teleportation", service="ghost-svc", budget=3000, prefer_bpe=False)
         self.assertEqual(missing.services_in_scope, ())
-        self.assertTrue(any("ghost-svc" in g and "service-contracts" in g for g in missing.gaps))
+        self.assertEqual(len(missing.gaps), 1)
+        self.assertTrue("ghost-svc" in missing.gaps[0] and "service-contracts" in missing.gaps[0])
         self.assertIn("service-contracts", missing.markdown)
+        (self.root / "services/accounts/contracts/openapi.yaml").write_text(ACCOUNTS_OPENAPI, encoding="utf-8")
 
         unmatched = cq.query_catalog(self.root, "zzz_unmatched_feature_xyz", budget=3000, prefer_bpe=False)
         self.assertEqual(unmatched.services_in_scope, ())
@@ -246,12 +310,21 @@ class CatalogCliAndVerifyHarnessTests(unittest.TestCase):
         self.assertEqual(code_red, 1)
         self.assertIn("RED", out_red)
 
+        # Malformed context-budget.yaml fails cleanly with exit code 1 and infra span
+        bad_policy = self.root / ".ai/policies/context-budget.yaml"
+        bad_policy.parent.mkdir(parents=True)
+        bad_policy.write_text("service_tokens:\n  green_max: -1\n", encoding="utf-8")
+        code_bad, _, err_bad = self._run_cli(["catalog", "validate", "--fit", "--root", str(self.root)])
+        self.assertEqual(code_bad, 1)
+        self.assertIn("ERROR:", err_bad)
+        bad_policy.unlink()
+
         spans = telemetry.read_spans(self.tel_dir)
         stages = [s["attributes"]["agent_os.stage"] for s in spans]
         for expected_stage in ("catalog.validate", "gate.context_fit", "catalog.query", "catalog.graph"):
             self.assertIn(expected_stage, stages)
         failed_val = [s for s in spans if s["attributes"]["agent_os.stage"] == "catalog.validate" and s["status"] == "error"]
-        self.assertEqual(failed_val[-1]["attributes"]["agent_os.failure_category"], "fit_red")
+        self.assertEqual([s["attributes"]["agent_os.failure_category"] for s in failed_val[-2:]], ["fit_red", "infra"])
         for sp in spans:
             self.assertEqual(telemetry.validate_span(sp), [])
 
@@ -261,11 +334,15 @@ class CatalogCliAndVerifyHarnessTests(unittest.TestCase):
         self.assertEqual(by_name["service-catalog"]["status"], "PASS")
         self.assertEqual(rep_ok["overall_status"], "PASS")
 
+        # RED service + trailing AMBER service must still classify both gate and verify spans as fit_red
         (self.root / "services/accounts/src").mkdir(parents=True)
         (self.root / "services/accounts/src/bloat.py").write_text("x" * 170_000, encoding="utf-8")
+        (self.root / "services/billing/src").mkdir(parents=True)
+        (self.root / "services/billing/src/warn.py").write_text("x" * 100_000, encoding="utf-8")
         rep_fail = verify_harness.build_verification_report(self.root, no_repo_guard=True)
         by_name_fail = {c["name"]: c for c in rep_fail["checks"]}
         self.assertEqual((by_name_fail["service-catalog"]["status"], rep_fail["overall_status"]), ("FAIL", "FAIL"))
+        self.assertIn("[RED]", by_name_fail["service-catalog"]["summary"])
         verify_spans = [s for s in telemetry.read_spans(self.tel_dir) if s["status"] == "error"]
         self.assertTrue(any(s["attributes"]["agent_os.stage"] == "gate.service-catalog" and s["attributes"]["agent_os.failure_category"] == "fit_red" for s in verify_spans))
         self.assertTrue(any(s["attributes"]["agent_os.stage"] == "verify" and s["attributes"]["agent_os.failure_category"] == "fit_red" for s in verify_spans))
