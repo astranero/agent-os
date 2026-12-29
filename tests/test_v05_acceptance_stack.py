@@ -43,9 +43,9 @@ class V05AcceptanceStackTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         if self.tel_dir.exists():
-            os.chmod(self.tel_dir, 0o700)
+            self.tel_dir.chmod(0o700)
             for item in self.tel_dir.glob("*"):
-                os.chmod(item, 0o600)
+                item.chmod(0o600)
         os.environ.clear()
         os.environ.update(self._orig_env)
         telemetry.reset_warning_state()
@@ -92,8 +92,8 @@ class V05AcceptanceStackTests(unittest.TestCase):
         fx.git(self.repo, "add", ".")
         fx.git(self.repo, "commit", "-q", "-m", "add ACC-RO")
         for item in self.tel_dir.glob("*"):
-            os.chmod(item, 0o400)
-        os.chmod(self.tel_dir, 0o500)
+            item.chmod(0o400)
+        self.tel_dir.chmod(0o500)
         err_buf = io.StringIO()
         with redirect_stderr(err_buf):
             spec = service_build.load_cards(self.repo, "cards")[0]
