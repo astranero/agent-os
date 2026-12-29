@@ -50,9 +50,43 @@ class PluginAgentsIntegrationTests(unittest.TestCase):
         for required_cue in ("agent-os catalog query", "repo-guard jit-context", "Gaps", "read-only"):
             self.assertIn(required_cue, text)
 
+    def test_service_coder_and_verifier_manifests_meet_s1_and_isolation_invariants(self) -> None:
+        coder_path = PROJECT_ROOT / ".ai" / "subagents" / "service-coder.md"
+        verifier_path = PROJECT_ROOT / ".ai" / "subagents" / "service-verifier.md"
+        self.assertTrue(coder_path.is_file(), "missing .ai/subagents/service-coder.md")
+        self.assertTrue(verifier_path.is_file(), "missing .ai/subagents/service-verifier.md")
+        self.assertEqual(plugin_agents.validate_agent_file(coder_path), [])
+        self.assertEqual(plugin_agents.validate_agent_file(verifier_path), [])
+
+        coder_text = coder_path.read_text(encoding="utf-8")
+        coder_meta = yaml.safe_load(coder_text.split("---\n", 2)[1])
+        self.assertIs(coder_meta["mainAgent"], True)
+        self.assertIs(coder_meta["subagent"], True)
+        self.assertIs(coder_meta["inheritMcp"], False)
+        self.assertEqual(coder_meta["commandExecutionPolicy"], "off")
+        self.assertEqual(set(coder_meta["tools"]), {"read_file", "write_file", "edit_file", "run_command", "finish"})
+        for cue in ("TDD", "needs_human", "1.5K", "finish", "JSON"):
+            self.assertIn(cue, coder_text)
+
+        verifier_text = verifier_path.read_text(encoding="utf-8")
+        verifier_meta = yaml.safe_load(verifier_text.split("---\n", 2)[1])
+        self.assertIs(verifier_meta["mainAgent"], True)
+        self.assertIs(verifier_meta["subagent"], True)
+        self.assertIs(verifier_meta["inheritMcp"], False)
+        self.assertNotIn("commandExecutionPolicy", verifier_meta)
+        self.assertEqual(set(verifier_meta["tools"]), {"read_file", "finish"})
+        self.assertNotIn("run_command", verifier_meta["tools"])
+        for cue in ("read-only", "test_tampering", "verdict", "finish", "gate"):
+            self.assertIn(cue, verifier_text)
+
     def test_compiler_renders_and_prunes_plugin_agents_and_wraps_validation_error(self) -> None:
         compile_providers.write_all(self.repo, targets=("plugin",))
-        rendered = self.repo / "plugins" / "agent-os" / "agents" / "contract-retriever.md"
+        agents_dir = self.repo / "plugins" / "agent-os" / "agents"
+        rendered = agents_dir / "contract-retriever.md"
+        self.assertEqual(
+            sorted(p.name for p in agents_dir.glob("*.md")),
+            ["contract-retriever.md", "service-coder.md", "service-verifier.md"],
+        )
         self.assertTrue(rendered.is_file())
         self.assertEqual(compile_providers.find_drift(self.repo, targets=("plugin",)), [])
 
