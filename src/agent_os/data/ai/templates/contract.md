@@ -4,6 +4,9 @@
 Canonical Contract template.
 Store OpenAPI contracts under `.ai/contracts/openapi/`, JSON Schemas under
 `.ai/contracts/schemas/`, and cross-module or CLI contracts under `.ai/contracts/`.
+Service contracts in a service catalog (ADR-001) live in
+`services/<svc>/contracts/` and are linked from that service's
+`catalog-info.yaml` API entity via `definition: {$text: ./contracts/<file>}`.
 Review contracts before or alongside the first implementing code.
 -->
 

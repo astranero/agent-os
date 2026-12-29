@@ -1,5 +1,5 @@
 ---
-version: 0.3.0
+version: 0.4.0
 status: accepted
 owner: architect
 ---
@@ -30,6 +30,31 @@ owner: architect
   that implements it, never after.
 - Contract changes are classified as additive, deprecating, or breaking.
   Breaking changes need an ADR, a new version, and a migration plan.
+
+## Service catalog
+
+- Applications with a network backend keep a Backstage-format service
+  catalog (ADR-001, constitution Rule 17): a root `catalog-info.yaml`
+  (`System` with the `agent-os.dev/topology` annotation plus `Location`
+  targets) and one `services/<svc>/catalog-info.yaml` per service
+  (`Component` plus its `API` entities). The published schema is
+  `.ai/policies/service-catalog.schema.json`; `agent_os.service_catalog`
+  validates it.
+- Service contracts live in `services/<svc>/contracts/` (OpenAPI 3.1,
+  AsyncAPI 3, or `.proto`) and are linked from the API entity with
+  `definition: {$text: ./contracts/<file>}`. `.ai/contracts/` remains the home
+  for module, CLI, and repository-wide contracts.
+- Every service `README.md` follows `.ai/templates/service-readme.md` with the
+  fixed sections Purpose, Owns data, Provides, Consumes, Invariants, Failure
+  modes, and Run/Test. Start descriptors from `.ai/templates/catalog-info.yaml`.
+- A service calls another only through an API it lists in `consumesApis`, with
+  the base URL injected through the env var named by the
+  `agent-os.dev/base-url-env` annotation. Importing another service's
+  internals, or sharing its database, is forbidden.
+- `modular-monolith` and `microservices` are co-equal topologies;
+  `modular-monolith` is the solo/early-stage default. Both use the same
+  catalog, contracts, boundary checks, and size limits from
+  `.ai/policies/context-budget.yaml` (Rule 18).
 
 ## Boundaries and modularity
 

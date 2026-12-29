@@ -23,3 +23,5 @@ alwaysApply: true
 - Generator ≠ Verifier
 - Bounded self-healing (3-strike cap)
 - Active runtime enforcement
+- Contract-first services
+- Context budgets

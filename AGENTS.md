@@ -1,6 +1,6 @@
 <!-- Generated from .ai/ by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->
 
-# AGENTS.md — Agent OS (v0.4.0)
+# AGENTS.md — Agent OS (v0.5.0)
 
 Canonical governance lives in `.ai/`. Never edit compiled provider files by hand;
 update `.ai/` and run `PYTHONDONTWRITEBYTECODE=1 python3 tools/compile_providers.py`.
@@ -26,11 +26,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 - **Small Batches:** Target <= 300 net LOC and <= 5 files; hard PR ceiling is 400 changed lines (excluding lockfiles & generated files) unless `size/waived` has rationale.
 - **Code Bounds:** Functions <= 60 lines (CC <= 12, CogC <= 15), modules <= 600 lines, cohesive classes (`LCOM4 == 1`), list-form `subprocess`, zero secrets.
 - **Hard-Forbidden Capabilities (human-only):** `approve_own_pull_request`, `commit_to_paid_service`, `disable_security_workflows`, `downgrade_critical_finding`, `merge_pull_request`, `modify_branch_protection`, `suppress_security_finding`.
-- **Constitution Rules Loaded:** 16 active rules in `.ai/principles/constitution.md`.
+- **Constitution Rules Loaded:** 18 active rules in `.ai/principles/constitution.md`.
 
 ## Layout & Roles
 
-- `.ai/` — Canonical principles (`v0.4.0`), roles, policies, templates, and workflows (do NOT delete).
+- `.ai/` — Canonical principles (`v0.5.0`), roles, policies, templates, and workflows (do NOT delete).
 - `.agents/` — Compiled progressive-disclosure skills and Antigravity lifecycle hooks.
 - `tools/` & `tests/` — Validators, compilers, review-packet generators, and `unittest` suite.
 - **Roles (`.github/agents/*.md`):** `project-manager`, `architect`, `backend-developer`, `frontend-developer`, `test-engineer`, `reviewer`, `security-reviewer`.

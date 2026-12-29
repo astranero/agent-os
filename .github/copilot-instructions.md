@@ -22,6 +22,8 @@ Canonical rules live in `.ai/` (never hand-edit compiled files under `.agents/`,
 - Generator ≠ Verifier
 - Bounded self-healing (3-strike cap)
 - Active runtime enforcement
+- Contract-first services
+- Context budgets
 
 ## Required local verification
 

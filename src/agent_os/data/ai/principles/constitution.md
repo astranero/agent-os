@@ -1,9 +1,9 @@
 ---
-version: 0.4.0
+version: 0.5.0
 status: accepted
 owner: project-manager
 approved_by: astranero (project manager)
-approved_on: 2026-12-28
+approved_on: 2026-12-29
 ---
 
 # Project constitution
@@ -70,6 +70,22 @@ decisions.
 16. **Active runtime enforcement.** Destructive-command guards, secret checks,
     role boundaries, and post-edit verification gates are enforced in-loop
     through compiled lifecycle hooks (`.agents/hooks.json`) in addition to CI.
+17. **Contract-first services.** An application with a network backend is
+    split into services under `services/<svc>/`, each described in a
+    Backstage-format `catalog-info.yaml` (ADR-001) with a machine-readable
+    contract in `services/<svc>/contracts/` and a `README.md` with the fixed
+    sections. A service depends only on other services' published contracts,
+    never their internals. `modular-monolith` and `microservices` are
+    co-equal topologies; `modular-monolith` is the solo/early-stage default.
+18. **Context budgets.** No agent holds more than it can reliably reason
+    about: one fresh agent per card, budgets from
+    `.ai/policies/context-budget.yaml`, and tokens counted with
+    file-type-weighted divisors or a BPE tokenizer, never `chars/4`. Prompts
+    are assembled static-first (sorted tools, rules, contracts, stable files,
+    then the per-card payload) so cache prefixes stay byte-stable. Each card
+    is checked by a transcript-isolated verifier that never sees the coder's
+    reasoning but can read the target service, its contracts, and raw gate
+    output.
 
 ## Decision rights
 
@@ -134,3 +150,4 @@ move to `accepted` only when the project manager records `approved_by` and
 | 0.2.0 | 2026-11-20 | Rule 13: reuse first, open source before building, paid last | astranero |
 | 0.3.0 | 2026-12-26 | Rules 14–16: provider compilation, Generator ≠ Verifier, 3-strike cap, active runtime hooks | astranero |
 | 0.4.0 | 2026-12-28 | Multi-harness portability, compiled JSON Hook IR, kernel airlock IFC, ACH JiTTest & DSSE/SLSA v1.2 receipts | astranero |
+| 0.5.0 | 2026-12-29 | Rules 17–18: contract-first service catalog (ADR-001) and context budgets with weighted/BPE counting, static-first caching, transcript-isolated verifier | astranero |

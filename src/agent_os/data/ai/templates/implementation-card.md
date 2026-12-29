@@ -48,8 +48,9 @@ Feature: <feature name>
 ## Contract
 
 <API path and OpenAPI file, data schema, or UI component contract this card
-implements. Link to `.ai/contracts/`. Say "No contract change" with a reason
-if none applies.>
+implements. For catalogued services link the file in `services/<svc>/contracts/`;
+for module or CLI contracts link `.ai/contracts/`. Say "No contract change"
+with a reason if none applies.>
 
 ## Test plan
 
@@ -65,6 +66,16 @@ sensitivity. Say "None" with a reason if nothing changes.>
 
 <Cards, contracts, or services this card needs. Say "None" with a reason if
 there are none.>
+
+<!--
+Machine-readable scheduling fields for the parallel build scheduler.
+depends_on: card IDs that must be Done first, or [] when none.
+touches: repo-relative files or globs this card may write (file leases);
+cards with overlapping leases are serialized.
+-->
+
+depends_on: [<CARD-ID>, ...]
+touches: [<repo-relative file or glob>, ...]
 
 ## Reuse and cost
 
