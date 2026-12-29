@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent_os import validate_card
+from agent_os import telemetry, validate_card
 from agent_os import validate_constitution as constitution
 from agent_os.paths import resolve_project_root
 
@@ -213,16 +213,25 @@ def clean_worktree(root: Path, target: str, *, force: bool = False) -> Path:
     return wt_path
 
 
-def claim_card(
+def _claim_failure_category(error: CoordinatorError) -> str:
+    msg = str(error).lower()
+    if "unknown role" in msg or "lacks required capability" in msg:
+        return "boundary"
+    return "infra"
+
+
+def _claim_card_impl(
     root: Path,
     card_ref: str,
     role: str,
-    options: ClaimOptions | None = None,
+    options: ClaimOptions | None,
+    sp: telemetry.Span,
 ) -> dict[str, Any]:
-    """Validate card readiness and role capability, enforce single owner, and record claim."""
     opts = options or ClaimOptions()
     repo_root = Path(root).resolve()
     card_path = _resolve_card_path(repo_root, card_ref)
+    card_id = _sanitize_id(card_path.stem)
+    sp.set("agent_os.card_id", card_id)
     card_text = card_path.read_text(encoding="utf-8")
 
     card_errors = validate_card.validate_card(card_text, stage="ready")
@@ -230,7 +239,6 @@ def claim_card(
         raise CoordinatorError("card failed Ready validation: " + "; ".join(card_errors))
     _verify_role_can_claim(repo_root, role)
 
-    card_id = _sanitize_id(card_path.stem)
     ledger_path = _run_path(repo_root, card_id)
     if ledger_path.is_file():
         existing = json.loads(ledger_path.read_text(encoding="utf-8"))
@@ -267,6 +275,21 @@ def claim_card(
         encoding="utf-8",
     )
     return run
+
+
+def claim_card(
+    root: Path,
+    card_ref: str,
+    role: str,
+    options: ClaimOptions | None = None,
+) -> dict[str, Any]:
+    """Validate card readiness and role capability, enforce single owner, and record claim."""
+    with telemetry.span("card.claim", role=role) as sp:
+        try:
+            return _claim_card_impl(root, card_ref, role, options, sp)
+        except CoordinatorError as error:
+            sp.fail(_claim_failure_category(error), error_type=type(error).__name__, message=str(error))
+            raise
 
 
 def record_heartbeat(root: Path, card_id: str, note: str = "") -> dict[str, Any]:

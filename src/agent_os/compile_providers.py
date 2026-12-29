@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import __version__, compile_renderers, harness_templates, plugin_bundle, resources
+from agent_os import __version__, compile_renderers, harness_templates, plugin_bundle, resources, telemetry
 from agent_os import validate_constitution as constitution
 from agent_os.compile_renderers import (
     AGENTS_MD_MAX_BYTES,
@@ -360,27 +360,36 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _report_drift(root: Path, targets: Sequence[str], sp: telemetry.Span) -> int:
+    drift = find_drift(root, targets)
+    for relative_path, detail in drift:
+        print(f"STALE: {relative_path} (run {COMPILER_PATH})")
+        if detail:
+            print(detail)
+    if not drift:
+        print("OK: compiled provider artifacts match .ai/")
+        return 0
+    sp.fail("infra", error_type="ProviderDrift", message=f"{len(drift)} stale artifact(s)")
+    return 1
+
+
 def main(arguments: Sequence[str]) -> int:
     """CLI entrypoint for compiling or drift-checking provider artifacts."""
     options = build_argument_parser().parse_args(list(arguments))
     root = resolve_project_root(options.root)
-    try:
-        targets = parse_targets(options.targets, root=root)
-        if options.check:
-            drift = find_drift(root, targets)
-            for relative_path, detail in drift:
-                print(f"STALE: {relative_path} (run {COMPILER_PATH})")
-                if detail:
-                    print(detail)
-            if not drift:
-                print("OK: compiled provider artifacts match .ai/")
-            return 1 if drift else 0
-        written = write_all(root, targets)
-    except (OSError, CompilationError) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
-        return 1
-    print(f"OK: compiled {len(written)} provider artifact(s) under {root}")
-    return 0
+    stage = "compile.check" if options.check else "compile"
+    with telemetry.span(stage) as sp:
+        try:
+            targets = parse_targets(options.targets, root=root)
+            if options.check:
+                return _report_drift(root, targets, sp)
+            written = write_all(root, targets)
+        except (OSError, CompilationError) as error:
+            sp.fail("infra", error_type=type(error).__name__, message=str(error))
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+        print(f"OK: compiled {len(written)} provider artifact(s) under {root}")
+        return 0
 
 
 if __name__ == "__main__":

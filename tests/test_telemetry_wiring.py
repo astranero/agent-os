@@ -15,7 +15,14 @@ from unittest import mock
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from agent_os import repo_guard_bridge, telemetry, verify_harness  # noqa: E402
+from agent_os import (  # noqa: E402
+    compile_providers,
+    coordinator,
+    repo_guard_bridge,
+    telemetry,
+    validate_card,
+    verify_harness,
+)
 
 
 class TelemetryWiringTestBase(unittest.TestCase):
@@ -106,6 +113,67 @@ class VerifyAndRepoGuardSpanTests(TelemetryWiringTestBase):
         finally:
             self.store.chmod(0o700)
         self.assertEqual(report["overall_status"], "PASS")
+        self.assertEqual(stderr.getvalue().count("agent-os telemetry"), 1)
+
+
+class CommandSpanWiringTests(TelemetryWiringTestBase):
+    def test_compile_check_card_validate_and_claim_emit_valid_spans(self) -> None:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc_ok = compile_providers.main(["--check", "--root", str(PROJECT_ROOT)])
+            rc_card = validate_card.main([str(PROJECT_ROOT / ".ai/templates/examples/pilot-create-account.md")])
+            rc_bad = validate_card.main([str(PROJECT_ROOT / ".ai/templates/implementation-card.md")])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(rc_card, 0)
+        self.assertEqual(rc_bad, 1)
+
+        spans = telemetry.read_spans()
+        stages = [s["attributes"]["agent_os.stage"] for s in spans]
+        self.assertIn("compile.check", stages)
+        self.assertEqual(stages.count("card.validate"), 2)
+        card_spans = [s for s in spans if s["attributes"]["agent_os.stage"] == "card.validate"]
+        self.assertEqual(card_spans[0]["status"], "ok")
+        self.assertEqual(card_spans[0]["attributes"]["agent_os.card_id"], "pilot-create-account")
+        self.assertEqual(card_spans[1]["status"], "error")
+        self.assertEqual(card_spans[1]["attributes"]["agent_os.failure_category"], "infra")
+        for sp in spans:
+            self.assertEqual(telemetry.validate_span(sp), [])
+
+    def test_claim_card_emits_span_and_classifies_role_boundary_and_fail_open(self) -> None:
+        repo = self.root / "coord-repo"
+        (repo / ".ai" / "policies").mkdir(parents=True)
+        (repo / ".ai" / "policies" / "role-permissions.yaml").write_text(
+            (PROJECT_ROOT / ".ai/policies/role-permissions.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        card = repo / "pilot-create-account.md"
+        card.write_text((PROJECT_ROOT / ".ai/templates/examples/pilot-create-account.md").read_text(encoding="utf-8"), encoding="utf-8")
+
+        with self.assertRaises(coordinator.CoordinatorError):
+            coordinator.claim_card(repo, str(card), "reviewer")
+        run = coordinator.claim_card(repo, str(card), "backend-developer")
+        self.assertEqual(run["card_id"], "pilot-create-account")
+
+        claim_spans = [s for s in telemetry.read_spans() if s["attributes"]["agent_os.stage"] == "card.claim"]
+        self.assertEqual(len(claim_spans), 2)
+        self.assertEqual(claim_spans[0]["status"], "error")
+        self.assertEqual(claim_spans[0]["attributes"]["agent_os.failure_category"], "boundary")
+        self.assertEqual(claim_spans[0]["attributes"]["agent_os.role"], "reviewer")
+        self.assertEqual(claim_spans[1]["status"], "ok")
+        self.assertEqual(claim_spans[1]["attributes"]["agent_os.card_id"], "pilot-create-account")
+        for sp in claim_spans:
+            self.assertEqual(telemetry.validate_span(sp), [])
+
+        ro_store = self.root / "ro-telemetry"
+        ro_store.mkdir(parents=True)
+        ro_store.chmod(0o500)
+        stderr = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, {"AGENT_OS_TELEMETRY_DIR": str(ro_store)}):
+                with redirect_stderr(stderr), mock.patch("sys.stdout", io.StringIO()):
+                    rc = validate_card.main([str(card)])
+        finally:
+            ro_store.chmod(0o700)
+        self.assertEqual(rc, 0)
         self.assertEqual(stderr.getvalue().count("agent-os telemetry"), 1)
 
 

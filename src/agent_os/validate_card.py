@@ -29,6 +29,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from agent_os import telemetry
+
 REQUIRED_CARD_SECTIONS = (
     "User story",
     "Scope",
@@ -485,31 +487,37 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_card_reports(reports: list[dict[str, Any]], stage: str, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(reports, ensure_ascii=False, indent=2))
+        return
+    for report in reports:
+        if not report["errors"]:
+            print(f"OK: {report['path']} is valid for stage '{stage}'")
+            continue
+        for error in report["errors"]:
+            print(f"ERROR: {report['path']}: {error}")
+
+
 def main(arguments: Sequence[str]) -> int:
     """CLI entrypoint for validating one or more implementation cards."""
     options = build_argument_parser().parse_args(list(arguments))
-    reports = []
-    for card_path in options.cards:
-        card_text = card_path.read_text(encoding="utf-8")
-        reports.append(
+    card_id = options.cards[0].stem if len(options.cards) == 1 else None
+    with telemetry.span("card.validate", card_id=card_id) as sp:
+        reports = [
             {
                 "path": str(card_path),
-                "card": parse_card(card_text),
-                "errors": validate_card(card_text, stage=options.stage),
+                "card": parse_card(text := card_path.read_text(encoding="utf-8")),
+                "errors": validate_card(text, stage=options.stage),
             }
-        )
-
-    if options.json:
-        print(json.dumps(reports, ensure_ascii=False, indent=2))
-    else:
-        for report in reports:
-            if report["errors"]:
-                for error in report["errors"]:
-                    print(f"ERROR: {report['path']}: {error}")
-            else:
-                print(f"OK: {report['path']} is valid for stage '{options.stage}'")
-
-    return 1 if any(report["errors"] for report in reports) else 0
+            for card_path in options.cards
+        ]
+        _print_card_reports(reports, options.stage, options.json)
+        all_errors = [err for report in reports for err in report["errors"]]
+        if all_errors:
+            sp.fail("infra", error_type="CardValidationError", message=all_errors[0])
+            return 1
+        return 0
 
 
 if __name__ == "__main__":
