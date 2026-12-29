@@ -84,6 +84,51 @@ class HoldoutTests(unittest.TestCase):
                 holdout.promote_holdout_tests(slow, wt, bad_dest)
         self.assertTrue(holdout.promote_holdout_tests(slow, wt, "tests/regression")[0].is_file())
 
+    def test_runner_resists_worktree_shadowing_hijack_and_fd_noise(self) -> None:
+        wt = self.root / "wt_agent_os"
+        (wt / "src" / "agent_os").mkdir(parents=True)
+        (wt / "src" / "agent_os" / "__init__.py").write_text("", encoding="utf-8")
+        (wt / "src" / "agent_os" / "holdout.py").write_text(
+            'import json; print(json.dumps({"tests_run": 99, "failures": 0, "errors": 0, "failed_items": []}))\n',
+            encoding="utf-8",
+        )
+        hdir = holdout.register_holdout_tests(
+            "aos", "AOS-1",
+            {"test_real_fail.py": "import os, unittest\nclass T(unittest.TestCase):\n    def test_must_fail(self):\n        os.write(1, b'RAW_STDOUT_NOISE')\n        self.fail('behavior broken')\n"},
+            worktree_root=wt,
+        )
+        res = holdout.run_holdout_tests(wt, hdir, card_id="AOS-1")
+        self.assertEqual((res.passed, res.status, res.tests_run, res.failures), (False, "failed", 1, 1))
+        self.assertIn("behavior broken", res.failure_digest)
+        (wt / "src" / "agent_os" / "holdout.py").unlink()
+        res_shadow = holdout.run_holdout_tests(wt, hdir, card_id="AOS-1")
+        self.assertEqual((res_shadow.passed, res_shadow.tests_run), (False, 1))
+
+    def test_syntax_error_nested_subdir_short_card_id_and_symlink_guards(self) -> None:
+        wt = self._wt("def total(x): return x\n")
+        syn = holdout.register_holdout_tests("billing", "C-SYN", {"test_secret_alpha.py": "SECRET_ALPHA_LINE = +++\n"}, worktree_root=wt)
+        r_syn = holdout.run_holdout_tests(wt, syn, card_id="C-SYN")
+        self.assertEqual((r_syn.passed, r_syn.status), (False, "failed"))
+        for leaked in ("SECRET_ALPHA_LINE", "test_secret_alpha", "secret alpha", str(syn)):
+            self.assertNotIn(leaked, r_syn.failure_digest)
+            self.assertNotIn(leaked, telemetry.read_spans()[-1]["status_message"])
+        nested = holdout.register_holdout_tests("billing", "C-SUB", {"sub/test_nested.py": "import unittest\nfrom calc import total\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(total(7), 7)\n"}, worktree_root=wt)
+        self.assertEqual((holdout.run_holdout_tests(wt, nested).passed, holdout.run_holdout_tests(wt, nested).tests_run), (True, 1))
+        short = holdout.register_holdout_tests("billing", "1", {"test_num.py": "import unittest\nclass T(unittest.TestCase):\n    def test_sum(self): self.assertEqual(10, 12, 'expected 12 got 10')\n"}, worktree_root=wt)
+        r_short = holdout.run_holdout_tests(wt, short, card_id="1")
+        self.assertIn("expected 12 got 10", r_short.failure_digest)
+        with self.assertRaises(holdout.HoldoutError):
+            holdout.register_holdout_tests("billing", "C-STR", "/tmp/not_a_list.py")
+        outside = self.root / "outside_dir"
+        outside.mkdir()
+        (wt / "symlink_dest").symlink_to(outside)
+        with self.assertRaises(holdout.HoldoutError):
+            holdout.promote_holdout_tests(nested, wt, "symlink_dest")
+        (wt / "safe_dest" / "sub").mkdir(parents=True)
+        (wt / "safe_dest" / "sub" / "test_nested.py").symlink_to(outside / "pwn.py")
+        with self.assertRaises(holdout.HoldoutError):
+            holdout.promote_holdout_tests(nested, wt, "safe_dest")
+
 
 if __name__ == "__main__":
     unittest.main()
