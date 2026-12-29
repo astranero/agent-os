@@ -202,6 +202,87 @@ class ServiceBuildGatesTests(unittest.TestCase):
         self.assertIsNotNone(progress_path)
         self.assertIn("BILL-1", progress_path.read_text(encoding="utf-8"))
 
+    def test_fail_fast_terminates_running_test_subprocess_before_returning(self) -> None:
+        marker = self.tmp / "should_not_exist.txt"
+        script = self.tmp / "slow_gate_test.py"
+        script.write_text(f"import pathlib, time\ntime.sleep(0.35)\npathlib.Path({str(marker)!r}).write_text('LEAKED')\n", encoding="utf-8")
+
+        def fail_early(ctx: gates_mod.GateContext) -> gates_mod.GateOutcome:
+            time.sleep(0.05)
+            return gates_mod.GateOutcome("gate.test_tampering", "failed", False, "tampering")
+
+        ok_gate = lambda name: (lambda _ctx: gates_mod.GateOutcome(name, "passed", True))
+        hooks = gates_mod.GateHooks(
+            tampering_fn=fail_early,
+            contract_drift_fn=ok_gate("gate.contract_drift"),
+            repo_guard_diff_fn=ok_gate("gate.repo_guard_diff"),
+            context_fit_fn=ok_gate("gate.context_fit"),
+            mutation_fn=ok_gate("gate.mutation"),
+        )
+        res = gates_mod.run_deterministic_gates(self._ctx(test_commands=(f"python3 {script}",)), hooks=hooks)
+        self.assertFalse(res.passed)
+        self.assertEqual(res.failed_gate, "gate.test_tampering")
+        time.sleep(0.4)
+        self.assertFalse(marker.is_file(), "fail-fast left a running child subprocess alive")
+
+    def test_verifier_prompt_includes_untracked_files_and_review_combines_dual_failures_and_isolates_errors(self) -> None:
+        (self.repo / "services" / "billing" / "brand_new.py").write_text("def added():\n    return 42\n", encoding="utf-8")
+        (self.repo / ".agent-os").mkdir(exist_ok=True)
+        (self.repo / ".agent-os" / "run.json").write_text('{"card_id": "BILL-1"}\n', encoding="utf-8")
+        ho_dir = holdout.register_holdout_tests(
+            "demo-dual", "BILL-1",
+            {
+                "test_hidden_dual.py": (
+                    "import unittest\nfrom services.billing.calc import fee\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_adds_five(self):\n"
+                    "        '''late fee adds five'''\n"
+                    "        self.assertEqual(fee(10), 15)\n"
+                )
+            },
+            state_root=self.tmp / "state", worktree_root=self.repo,
+        )
+        gate_res = gates_mod.GateSuiteResult(
+            passed=True, failed_gate=None, failure_category=None, outcomes=(), digests=(),
+            raw_log_paths={}, unverified_surfaces=(),
+            tampering_findings=({"severity": "medium", "file": "services/billing/tests/test_x.py", "message": "advisory skip"},),
+            duration_ms=5,
+        )
+        rctx = gates_mod.ReviewContext(
+            worktree=self.repo, repo_root=self.repo, card_id="BILL-1", service="billing",
+            attempt=1, base_ref="HEAD", card_text="# BILL-1\n", context_pack_md="# Pack\n",
+            gate_result=gate_res, verifier_model="claude-sonnet-5-5-medium", verifier_family="claude",
+            log_dir=self.tmp / "logs", holdout_path=ho_dir,
+        )
+        reject_runner = _FakeVerifierRunner(verdict="REJECT", issues=["Missing bounds guard in brand_new.py"])
+        review = gates_mod.run_review_stage(rctx, reject_runner)
+        self.assertFalse(review.passed)
+        self.assertIn("brand_new.py", reject_runner.requests[0].prompt)
+        self.assertIn("+def added():", reject_runner.requests[0].prompt)
+        self.assertNotIn("run.json", reject_runner.requests[0].prompt)
+        self.assertIn("advisory skip", reject_runner.requests[0].prompt)
+        self.assertIsNotNone(review.failure_digest)
+        self.assertIn("late fee adds five", review.failure_digest.summary_text)
+        self.assertIn("Missing bounds guard", review.failure_digest.summary_text)
+        self.assertNotIn("test_hidden_dual", review.failure_digest.summary_text)
+
+        class _ExplodingRunner:
+            def run_coder(self, req: runner_mod.RunnerRequest) -> runner_mod.RunnerResponse:
+                raise RuntimeError("unused")
+
+            def run_verifier(self, req: runner_mod.RunnerRequest) -> runner_mod.RunnerResponse:
+                raise RuntimeError("network dropped")
+
+        err_rev = gates_mod.run_review_stage(gates_mod.ReviewContext(
+            worktree=self.repo, repo_root=self.repo, card_id="BILL-1", service="billing",
+            attempt=1, base_ref="HEAD", card_text="# BILL-1\n", context_pack_md="",
+            gate_result=gate_res, verifier_model="claude-sonnet-5-5-medium", verifier_family="claude",
+            log_dir=self.tmp / "logs", holdout_path=None,
+        ), _ExplodingRunner())
+        self.assertFalse(err_rev.passed)
+        self.assertEqual(err_rev.failure_category, "infra")
+        self.assertIn("network dropped", err_rev.verifier_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,14 +10,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from agent_os import (  # noqa: E402
+    context_fit,
+    coordinator,
     cost_policy,
     holdout,
     quota_scheduler,
@@ -333,6 +336,152 @@ class ServiceBuildTests(unittest.TestCase):
             rc_rep = service_build.main(["report", "--root", str(self.repo), "--dir", str(self.tmp / "telemetry"), "--json"])
         self.assertEqual(rc_rep, 0)
         self.assertIn("buckets", json.loads(rep_buf.getvalue()))
+
+    def test_filename_id_mismatch_needs_human_escalation_and_escalated_build_next_guard(self) -> None:
+        # Card filename stem differs from heading card_id -> completes cleanly without ledger key mismatch
+        (self.cards_dir / "01-late-fee.md").write_text(
+            _make_ready_card("BILL-12", "billing", ["services/billing/app.py"], verify_cmd="python3 -c 'pass'"),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add mismatched card"], cwd=str(self.repo), check=True)
+        ok_coder = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0,
+            structured_output={"status": "done", "diff_stat": "0", "tests": [], "receipt": "ok", "needs_human": False, "summary": "done"},
+        )
+        ok_ver = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0, structured_output={"verdict": "PASS", "issues": [], "tampering_checked": True, "summary": "ok"},
+        )
+        cfg = service_build.BuildConfig(cards_dir=self.cards_dir, base_branch="main", quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks())
+        res = service_build.run_build(self.repo, self.cards_dir, runner=_ScriptedRunner(ok_coder, ok_ver), config=cfg)
+        self.assertEqual((res.status, res.completed), ("completed", ("BILL-12",)))
+
+        # Coder needs_human transitions ledger to escalated AND subsequent build next does not crash or re-claim
+        (self.cards_dir / "BILL-NH.md").write_text(_make_ready_card("BILL-NH", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add BILL-NH"], cwd=str(self.repo), check=True)
+        nh_coder = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0,
+            structured_output={"status": "needs_human", "diff_stat": "", "tests": [], "receipt": "", "needs_human": True, "summary": "spec conflict"},
+        )
+        nh_out = service_build.run_next(self.repo, self.cards_dir, runner=_ScriptedRunner(nh_coder, ok_ver), config=cfg)
+        self.assertEqual((nh_out.status, nh_out.needs_human), ("escalated", True))
+        self.assertEqual(run_ledger.load_run(self.repo, "BILL-NH")["status"], "escalated")
+        again = service_build.run_next(self.repo, self.cards_dir, runner=_ScriptedRunner(ok_coder, ok_ver), config=cfg)
+        self.assertEqual((again.status, again.needs_human), ("escalated", True))
+
+    def test_attempt3_claude_weekly_pause_reset_at_and_resume_rehydrates_digest_and_primary_family(self) -> None:
+        (self.cards_dir / "BILL-A3.md").write_text(_make_ready_card("BILL-A3", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add BILL-A3"], cwd=str(self.repo), check=True)
+        snap = quota_scheduler.parse_agy_usage(
+            "Gemini  Five hour limit remaining  80%  2026-12-30 14:00 UTC\n"
+            "Claude  Weekly limit remaining     0%   2027-01-05 00:00 UTC\n"
+            "Claude  Five hour limit remaining  disabled\n"
+        )
+        fail_coder = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0,
+            structured_output={"status": "done", "diff_stat": "0", "tests": [], "receipt": "", "needs_human": False, "summary": "unchanged"},
+        )
+        ok_ver = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0, structured_output={"verdict": "PASS", "issues": [], "tampering_checked": True, "summary": "ok"},
+        )
+        cfg_pause = service_build.BuildConfig(
+            cards_dir=self.cards_dir, base_branch="main",
+            quota_checker=lambda fam: quota_scheduler.check_quota(fam, snapshot=snap), gate_hooks=_passing_gate_hooks(),
+        )
+        out1 = service_build.run_next(self.repo, self.cards_dir, runner=_ScriptedRunner(fail_coder, ok_ver), config=cfg_pause)
+        self.assertEqual((out1.status, out1.reset_at), ("quota_pause", "2027-01-05T00:00:00Z"))
+
+        def fix_a3(req: service_build_runner.RunnerRequest) -> service_build_runner.RunnerResponse:
+            (req.cwd / "services" / "billing" / "app.py").write_text("def late_fee(amount):\n    return amount // 10\n", encoding="utf-8")
+            return fail_coder(req)
+
+        runner2 = _ScriptedRunner(fix_a3, ok_ver)
+        cfg_ok = service_build.BuildConfig(cards_dir=self.cards_dir, base_branch="main", quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks())
+        out2 = service_build.run_next(self.repo, self.cards_dir, runner=runner2, config=cfg_ok)
+        self.assertEqual((out2.status, out2.attempts), ("completed", 3))
+        self.assertEqual(runner2.coder_requests[0].model_family, "claude")
+        self.assertIn("Full log:", runner2.coder_requests[0].prompt)
+        self.assertIn("cross-family", runner2.coder_requests[0].prompt.lower())
+
+        # Routing policy primary family (`claude`) is respected by `run_build`'s scheduler quota callback
+        pol_path = self.repo / ".ai" / "policies" / "model-routing.yaml"
+        pol_path.parent.mkdir(parents=True, exist_ok=True)
+        pol_path.write_text(
+            "version: 0.1.0\nthresholds: {five_hour_pause_pct: 15, max_parallel_default: 4}\n"
+            "roles:\n  service-coder:\n    primary: {model: claude-sonnet-5-5-medium, family: claude}\n"
+            "    attempt_3_fallback: {model: gemini-4-neon-medium, family: gemini}\n"
+            "  service-verifier:\n    by_coder_family:\n"
+            "      claude: {model: gemini-4-neon-medium, family: gemini}\n"
+            "      gemini: {model: claude-sonnet-5-5-medium, family: claude}\n",
+            encoding="utf-8",
+        )
+        seen_fams: list[str] = []
+        def track_q(fam: str) -> quota_scheduler.QuotaDecision:
+            seen_fams.append(fam)
+            return self._healthy_quota(fam)
+        (self.cards_dir / "BILL-CL.md").write_text(_make_ready_card("BILL-CL", "billing", ["services/billing/x.py"], verify_cmd="python3 -c 'pass'"), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "claude primary"], cwd=str(self.repo), check=True)
+        res_cl = service_build.run_build(
+            self.repo, self.cards_dir, runner=_ScriptedRunner(fail_coder, ok_ver),
+            config=service_build.BuildConfig(cards_dir=self.cards_dir, base_branch="main", quota_checker=track_q, gate_hooks=_passing_gate_hooks()),
+        )
+        self.assertEqual(res_cl.status, "completed")
+        self.assertTrue(seen_fams and all(f == "claude" for f in seen_fams))
+
+    def test_post_rebase_red_gate_blocks_merge_without_holdout_leak_and_cli_error_paths(self) -> None:
+        (self.cards_dir / "BILL-RB.md").write_text(_make_ready_card("BILL-RB", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add BILL-RB"], cwd=str(self.repo), check=True)
+        holdout.register_holdout_tests(
+            self.repo.name, "BILL-RB",
+            {"test_secret_rb.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n"},
+            state_root=self.tmp / "state", worktree_root=self.repo,
+        )
+
+        def post_rebase_break_coder(req: service_build_runner.RunnerRequest) -> service_build_runner.RunnerResponse:
+            (self.repo / "services" / "billing" / "tests" / "test_main_extra.py").write_text(
+                "import unittest\nfrom services.billing.app import late_fee\n"
+                "class MainT(unittest.TestCase):\n    def test_20(self): self.assertEqual(late_fee(100), 20)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "services/billing/tests/test_main_extra.py"], cwd=str(self.repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "sibling card merged"], cwd=str(self.repo), check=True)
+            (req.cwd / "services" / "billing" / "app.py").write_text("def late_fee(amount):\n    return amount // 10\n", encoding="utf-8")
+            return service_build_runner.RunnerResponse(
+                ok=True, returncode=0,
+                structured_output={"status": "done", "diff_stat": "1", "tests": ["ok"], "receipt": "ok", "needs_human": False, "summary": "done"},
+            )
+
+        ok_ver = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0, structured_output={"verdict": "PASS", "issues": [], "tampering_checked": True, "summary": "ok"},
+        )
+        res = service_build.run_build(
+            self.repo, self.cards_dir, runner=_ScriptedRunner(post_rebase_break_coder, ok_ver),
+            config=service_build.BuildConfig(
+                cards_dir=self.cards_dir, base_branch="main", max_attempts=1,
+                state_root=self.tmp / "state", quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks(),
+            ),
+        )
+        self.assertEqual(res.status, "escalated")
+        self.assertIn("return 0", (self.repo / "services" / "billing" / "app.py").read_text(encoding="utf-8"))
+        self.assertFalse(list(Path(res.outcomes["BILL-RB"].worktree_path).rglob("test_secret_rb.py")))
+
+        # CLI edge paths: status, record (incl. RetryCapError), --parallel 0, red fit exit 1, non-git error
+        st_buf = io.StringIO()
+        with redirect_stdout(st_buf):
+            self.assertEqual(service_build.main(["status", "--root", str(self.repo), "--json"]), 0)
+        self.assertTrue(json.loads(st_buf.getvalue()))
+        coordinator.abort_run(self.repo, "BILL-RB", "reset for record test")
+        coordinator.claim_card(self.repo, str(self.cards_dir / "BILL-RB.md"), "service-coder", coordinator.ClaimOptions(max_attempts=1))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(service_build.main(["record", "BILL-RB", "--root", str(self.repo), "--hypothesis", "h1", "--outcome", "fail"]), 1)
+            self.assertEqual(service_build.main(["plan", "--root", str(self.repo), "--cards-dir", str(self.cards_dir), "--parallel", "0"]), 1)
+        (self.repo / "services" / "billing" / "contracts" / "huge.yaml").write_text("k: " + ("a" * 150_000), encoding="utf-8")
+        with mock.patch.object(context_fit, "_get_bpe_encoder", return_value=None), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(service_build.main(["plan", "--root", str(self.repo), "--cards-dir", str(self.cards_dir)]), 1)
 
 
 if __name__ == "__main__":

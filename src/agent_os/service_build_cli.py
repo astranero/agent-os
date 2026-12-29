@@ -10,10 +10,13 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from agent_os import (
     coordinator,
     parallel_scheduler,
     paths,
+    quota_scheduler,
     run_ledger,
     service_build,
     service_build_runner,
@@ -89,10 +92,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _emit_warnings(warnings: Sequence[str]) -> None:
+    for warn in warnings:
+        print(f"WARNING: {warn}", file=sys.stderr)
+
+
 def _cfg_from_args(opts: argparse.Namespace) -> service_build.BuildConfig:
     raw_lev = getattr(opts, "levers", None)
     levers = tuple(s.strip() for s in raw_lev.split(",") if s.strip()) if raw_lev else None
-    par = max(1, int(getattr(opts, "parallel", parallel_scheduler.DEFAULT_MAX_PARALLEL)))
+    par = int(getattr(opts, "parallel", parallel_scheduler.DEFAULT_MAX_PARALLEL))
+    if par < 1:
+        raise ValueError(f"--parallel must be a positive integer, got {par}")
     return service_build.BuildConfig(
         cards_dir=getattr(opts, "cards_dir", None),
         base_branch=getattr(opts, "base_branch", None),
@@ -105,12 +115,15 @@ def _cfg_from_args(opts: argparse.Namespace) -> service_build.BuildConfig:
 
 def _cmd_plan(opts: argparse.Namespace, root: Path, _runner: Any) -> int:
     plan = service_build.build_plan(root, opts.cards_dir, config=_cfg_from_args(opts))
-    text = f"Plan: {len(plan.schedule.cards)} card(s), {len(plan.schedule.waves)} wave(s)"
+    _emit_warnings(plan.warnings)
+    fit_tag = f", fit={plan.fit_report.status}" if plan.fit_report is not None else ""
+    text = f"Plan: {len(plan.schedule.cards)} card(s), {len(plan.schedule.waves)} wave(s){fit_tag}"
     print(json.dumps(plan.to_dict(), indent=2) if opts.as_json else text)
-    return 0
+    return 0 if (plan.fit_report is None or plan.fit_report.passed) else 1
 
 
 def _cmd_next(opts: argparse.Namespace, root: Path, runner: Any) -> int:
+    _emit_warnings(service_build_runner.check_disabled_mcp_warning())
     out = service_build.run_next(root, opts.cards_dir, runner=runner, config=_cfg_from_args(opts))
     payload = out.to_dict() if out else {"status": "idle"}
     print(json.dumps(payload, indent=2) if opts.as_json else f"Next: {payload['status']}")
@@ -119,6 +132,7 @@ def _cmd_next(opts: argparse.Namespace, root: Path, runner: Any) -> int:
 
 def _cmd_run(opts: argparse.Namespace, root: Path, runner: Any) -> int:
     res = service_build.run_build(root, opts.cards_dir, runner=runner, config=_cfg_from_args(opts))
+    _emit_warnings(res.warnings)
     msg = f"Build {res.status}: completed={len(res.completed)} paused={len(res.paused)} escalated={len(res.escalated)}"
     print(json.dumps(res.to_dict(), indent=2) if opts.as_json else msg)
     return 0 if res.status in ("completed", "quota_pause") else 1
@@ -156,9 +170,15 @@ def _cmd_report(opts: argparse.Namespace, root: Path, _runner: Any) -> int:
 
 
 def _cmd_emit_workflow(opts: argparse.Namespace, root: Path, _runner: Any) -> int:
-    plan = service_build.build_plan(root, opts.cards_dir)
+    if opts.max_agents < 1 or opts.max_tokens < 1 or opts.max_seconds < 1:
+        raise ValueError("--max-agents, --max-tokens, and --max-seconds must be positive integers")
+    plan = service_build.build_plan(root, opts.cards_dir, config=service_build.BuildConfig(cards_dir=opts.cards_dir, max_parallel=opts.max_agents))
+    pol = quota_scheduler.load_routing_policy(repo_root=root)
+    c_route = quota_scheduler.route_model("service-coder", attempt=1, policy=pol)
+    v_route = quota_scheduler.route_model("service-verifier", coder_family=c_route.family, policy=pol)
     script = service_build_runner.emit_run_workflow_script(
-        plan.schedule, max_tokens=opts.max_tokens, max_seconds=opts.max_seconds, max_agents=opts.max_agents,
+        plan.schedule, max_tokens=opts.max_tokens, max_seconds=opts.max_seconds,
+        max_agents=opts.max_agents, coder_model=c_route.model, verifier_model=v_route.model,
     )
     if opts.output:
         opts.output.write_text(script, encoding="utf-8")
@@ -186,6 +206,6 @@ def main(argv: Sequence[str] | None = None, *, runner: service_build_runner.Buil
     root = paths.resolve_project_root(opts.root)
     try:
         return _HANDLERS[opts.subcommand](opts, root, runner)
-    except (OSError, ValueError, RuntimeError, service_catalog.CatalogError) as exc:
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError, service_catalog.CatalogError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
