@@ -4,27 +4,28 @@
 from __future__ import annotations
 
 import concurrent.futures
-import contextlib
 import contextvars
 import math
 import re
-import subprocess
-import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    _fcntl = None
+from agent_os import quota_scheduler, telemetry, validate_card
+from agent_os.merge_queue import MergeOptions, MergeQueue, MergeResult, merge_completed_worktree
 
-from agent_os import quota_scheduler, run_ledger, telemetry, validate_card
+__all__ = [
+    "DEFAULT_MAX_PARALLEL", "CardExecutionResult", "CardSpec", "CriticalPath", "CycleError",
+    "MergeOptions", "MergeQueue", "MergeResult", "SchedulePlan", "ScheduleRunResult",
+    "SchedulerError", "build_dependency_graph", "compute_critical_path", "leases_conflict",
+    "load_card_spec", "merge_completed_worktree", "parse_card_metadata", "paths_overlap",
+    "plan_schedule", "run_schedule", "select_ready_batch",
+]
 
 DEFAULT_MAX_PARALLEL = 4
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -36,9 +37,12 @@ _FIELD_RE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 _SVC_PATH_RE = re.compile(r"(?:^|/)services/([A-Za-z0-9][A-Za-z0-9._-]*)/")
-_CONTRACT_PATH_RE = re.compile(r"(?:^|/)contracts/|^\.ai/contracts/|(?:^|/)(?:openapi|asyncapi)\.(?:ya?ml|json)$|\.proto$", re.IGNORECASE)
+_CONTRACT_PATH_RE = re.compile(
+    r"(?:^|/)contracts/|^\.ai/contracts/|(?:^|/)(?:openapi|asyncapi)\.(?:ya?ml|json)$|\.proto$",
+    re.IGNORECASE,
+)
 _GLOB_CHARS = frozenset("*?[")
-_MERGE_LOCK_GUARD, _MERGE_THREAD_LOCKS = threading.Lock(), {}
+_BOOL_MAP = {"true": True, "yes": True, "1": True, "false": False, "no": False, "0": False}
 
 
 class SchedulerError(ValueError):
@@ -76,17 +80,6 @@ class SchedulePlan:
     max_parallel: int
 
 @dataclass(frozen=True)
-class MergeResult:
-    card_id: str
-    branch: str
-    merged: bool
-    reason: str
-    detail: str = ""
-    merged_sha: str | None = None
-    regenerated: bool = False
-    lock_wait_ms: int = 0
-
-@dataclass(frozen=True)
 class CardExecutionResult:
     card_id: str
     status: str
@@ -121,8 +114,7 @@ def _norm_api(raw: Any) -> str | None:
     cleaned = str(raw).strip().strip("`\"'") if raw is not None else ""
     if not cleaned or cleaned.lower() in ("none", "null", "n/a"):
         return None
-    cleaned = cleaned.split(":", 1)[-1].rsplit("/", 1)[-1].strip()
-    return cleaned or None
+    return cleaned.split(":", 1)[-1].rsplit("/", 1)[-1].strip() or None
 
 def _parse_list(raw: Any) -> tuple[str, ...]:
     if isinstance(raw, (list, tuple)):
@@ -135,17 +127,20 @@ def _parse_list(raw: Any) -> tuple[str, ...]:
 
 def _extract_fields(card_text: str, sections: Mapping[str, str]) -> dict[str, Any]:
     fields: dict[str, Any] = {}
-    if (fm := _FRONT_MATTER_RE.match(card_text.replace("\r\n", "\n"))) and isinstance(parsed := yaml.safe_load(fm.group(1)), dict):
+    fm = _FRONT_MATTER_RE.match(card_text.replace("\r\n", "\n"))
+    if fm and isinstance(parsed := yaml.safe_load(fm.group(1)), dict):
         fields.update({str(k).lower(): v for k, v in parsed.items()})
     for sec in ("Contract", "Dependencies"):
-        for m in _FIELD_RE.finditer(_COMMENT_RE.sub("", sections.get(sec, ""))):
-            fields[m.group(1).lower()] = m.group(2).strip()
+        for match in _FIELD_RE.finditer(_COMMENT_RE.sub("", sections.get(sec, ""))):
+            fields[match.group(1).lower()] = match.group(2).strip()
     return fields
 
 def _infer_service(explicit: Any, touches: tuple[str, ...], contract: str) -> str | None:
     if isinstance(explicit, str) and (val := explicit.strip().strip("`\"'")) and val.lower() != "none":
         return val
-    found = {m.group(1) for p in touches if (m := _SVC_PATH_RE.search(p.replace("\\", "/")))} or {m.group(1) for m in _SVC_PATH_RE.finditer(contract)}
+    found = {m.group(1) for p in touches if (m := _SVC_PATH_RE.search(p.replace("\\", "/")))}
+    if not found:
+        found = {m.group(1) for m in _SVC_PATH_RE.finditer(contract)}
     return next(iter(found)) if len(found) == 1 else None
 
 def _catalog_apis(catalog_index: Any, service: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -153,12 +148,47 @@ def _catalog_apis(catalog_index: Any, service: str | None) -> tuple[tuple[str, .
         return (), ()
     services = getattr(catalog_index, "services", None)
     if isinstance(services, Mapping) and service in services:
-        raw_p, raw_c = getattr(services[service], "provides_apis", ()), getattr(services[service], "consumes_apis", ())
+        rec = services[service]
+        raw_p, raw_c = getattr(rec, "provides_apis", ()), getattr(rec, "consumes_apis", ())
     elif isinstance(catalog_index, Mapping):
-        raw_p, raw_c = (catalog_index.get("provides") or {}).get(service, ()), (catalog_index.get("consumes") or {}).get(service, ())
+        raw_p = (catalog_index.get("provides") or {}).get(service, ())
+        raw_c = (catalog_index.get("consumes") or {}).get(service, ())
     else:
         return (), ()
     return tuple(a for x in raw_p if (a := _norm_api(x))), tuple(a for x in raw_c if (a := _norm_api(x)))
+
+def _resolve_card_id(explicit: str | None, fields: Mapping[str, Any], title: str | None, path: Path | None) -> str:
+    for candidate in (explicit, fields.get("card_id")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    if title and (match := _CARD_ID_RE.match(title.strip())):
+        return match.group(1)
+    if path is not None:
+        return path.stem
+    raise SchedulerError("unable to determine card_id from card metadata or path")
+
+def _resolve_modifies_contract(fields: Mapping[str, Any], touches: tuple[str, ...]) -> bool:
+    raw = fields.get("modifies_contract")
+    if isinstance(raw, bool):
+        return raw
+    if raw is not None and (mapped := _BOOL_MAP.get(str(raw).strip().lower())) is not None:
+        return mapped
+    return any(_CONTRACT_PATH_RE.search(p.replace("\\", "/")) for p in touches)
+
+def _resolve_api_sets(
+    fields: Mapping[str, Any], service: str | None, catalog_index: Any, modifies_contract: bool
+) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    cat_p, cat_c = _catalog_apis(catalog_index, service)
+    raw_p = _parse_list(fields.get("provides_apis") or fields.get("provides"))
+    raw_c = _parse_list(fields.get("consumes_apis") or fields.get("consumes"))
+    provides = tuple(dict.fromkeys([*(a for x in raw_p if (a := _norm_api(x))), *cat_p]))
+    consumes = tuple(dict.fromkeys([*(a for x in raw_c if (a := _norm_api(x))), *cat_c]))
+    api = _norm_api(fields.get("api"))
+    if api is None and modifies_contract and len(provides) == 1:
+        api = provides[0]
+    if api and api not in provides:
+        provides = (*provides, api)
+    return api, provides, consumes
 
 def parse_card_metadata(
     card_text: str, *, card_id: str | None = None, card_path: str | Path | None = None, catalog_index: Any = None
@@ -166,20 +196,10 @@ def parse_card_metadata(
     """Parse scheduling metadata (`depends_on`, `touches`, `service`, `modifies_contract`, `api`) from a card."""
     title, sections = validate_card.split_sections(_FRONT_MATTER_RE.sub("", card_text.replace("\r\n", "\n"), count=1))
     fields, path_obj = _extract_fields(card_text, sections), (Path(card_path) if card_path is not None else None)
-    cid = next((c.strip() for c in (card_id, fields.get("card_id")) if isinstance(c, str) and c.strip()), None)
-    cid = cid or (m.group(1) if title and (m := _CARD_ID_RE.match(title.strip())) else (path_obj.stem if path_obj else None))
-    if not cid:
-        raise SchedulerError("unable to determine card_id from card metadata or path")
-    touches = _parse_list(fields.get("touches"))
+    cid, touches = _resolve_card_id(card_id, fields, title, path_obj), _parse_list(fields.get("touches"))
     service = _infer_service(fields.get("service"), touches, sections.get("Contract", ""))
-    cat_p, cat_c = _catalog_apis(catalog_index, service)
-    provides = tuple(dict.fromkeys([*(a for x in _parse_list(fields.get("provides_apis") or fields.get("provides")) if (a := _norm_api(x))), *cat_p]))
-    consumes = tuple(dict.fromkeys([*(a for x in _parse_list(fields.get("consumes_apis") or fields.get("consumes")) if (a := _norm_api(x))), *cat_c]))
-    raw_mod = fields.get("modifies_contract")
-    exp_mod = raw_mod if isinstance(raw_mod, bool) else ({"true": True, "yes": True, "1": True, "false": False, "no": False, "0": False}.get(str(raw_mod).strip().lower()) if raw_mod is not None else None)
-    mod = exp_mod if exp_mod is not None else any(_CONTRACT_PATH_RE.search(p.replace("\\", "/")) for p in touches)
-    api = _norm_api(fields.get("api")) or (provides[0] if mod and len(provides) == 1 else None)
-    provides = (*provides, api) if (api and api not in provides) else provides
+    mod = _resolve_modifies_contract(fields, touches)
+    api, provides, consumes = _resolve_api_sets(fields, service, catalog_index, mod)
     est = max(0.0, float(fields["estimated_ms"])) if "estimated_ms" in fields else 0.0
     return CardSpec(cid, service, _parse_list(fields.get("depends_on")), touches, mod, api, consumes, provides, est, str(path_obj) if path_obj else None)
 
@@ -188,6 +208,12 @@ def load_card_spec(path: Path, *, catalog_index: Any = None) -> CardSpec:
     card_path = Path(path)
     return parse_card_metadata(card_path.read_text(encoding="utf-8"), card_path=card_path, catalog_index=catalog_index)
 
+def _norm_path(raw: str) -> str:
+    return re.sub(r"^(?:\./)+", "", raw.strip().replace("\\", "/")).rstrip("/")
+
+def _is_glob(path: str) -> bool:
+    return any(ch in path for ch in _GLOB_CHARS)
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     mapping = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
     return re.compile("^" + "".join(mapping.get(t, re.escape(t)) for t in re.split(r"(\*\*/|\*\*|\*|\?)", pattern)) + "$")
@@ -195,7 +221,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
 def _static_prefix(path: str) -> list[str]:
     out: list[str] = []
     for seg in path.split("/"):
-        if any(ch in seg for ch in _GLOB_CHARS):
+        if _is_glob(seg):
             break
         out.append(seg)
     return out
@@ -203,29 +229,38 @@ def _static_prefix(path: str) -> list[str]:
 def _literal_ext(path: str) -> str | None:
     tail = path.rsplit("/", 1)[-1]
     ext = ("." + tail.rsplit(".", 1)[1]) if "." in tail else None
-    return None if not ext or any(ch in ext for ch in _GLOB_CHARS) else ext.lower()
+    return None if not ext or _is_glob(ext) else ext.lower()
+
+def _concrete_vs_glob(concrete: str, pattern: str) -> bool:
+    if _glob_to_regex(pattern).match(concrete):
+        return True
+    prefix = "/".join(_static_prefix(pattern))
+    return bool(prefix) and (prefix == concrete or prefix.startswith(concrete + "/"))
+
+def _globs_overlap(a: str, b: str) -> bool:
+    if any(sa != sb for sa, sb in zip(_static_prefix(a), _static_prefix(b))):
+        return False
+    ea, eb = _literal_ext(a), _literal_ext(b)
+    if ea and eb and ea != eb:
+        return False
+    return "**" in a or "**" in b or len(a.split("/")) == len(b.split("/"))
 
 def paths_overlap(pattern_a: str, pattern_b: str) -> bool:
     """Return True if two repo-relative paths or glob leases may write the same file."""
-    a, b = re.sub(r"^(?:\./)+", "", pattern_a.strip().replace("\\", "/")).rstrip("/"), re.sub(r"^(?:\./)+", "", pattern_b.strip().replace("\\", "/")).rstrip("/")
+    a, b = _norm_path(pattern_a), _norm_path(pattern_b)
     if not a or not b:
         return False
     if a == b or a in ("*", "**") or b in ("*", "**"):
         return True
-    ga, gb = any(c in a for c in _GLOB_CHARS), any(c in b for c in _GLOB_CHARS)
+    ga, gb = _is_glob(a), _is_glob(b)
     if not ga and not gb:
         return a.startswith(b + "/") or b.startswith(a + "/")
-    if ga != gb:
-        concrete, pat = (b, a) if ga else (a, b)
-        pref = "/".join(_static_prefix(pat))
-        return bool(_glob_to_regex(pat).match(concrete)) or (bool(pref) and (pref == concrete or pref.startswith(concrete + "/")))
-    if any(sa != sb for sa, sb in zip(_static_prefix(a), _static_prefix(b))):
-        return False
-    ea, eb = _literal_ext(a), _literal_ext(b)
-    return (not (ea and eb and ea != eb)) and ("**" in a or "**" in b or len(a.split("/")) == len(b.split("/")))
+    return _concrete_vs_glob(b if ga else a, a if ga else b) if ga != gb else _globs_overlap(a, b)
 
 def _modified_apis(card: CardSpec) -> set[str]:
-    return (({card.api} if card.api else set()) | {a for a in card.provides_apis if a}) if card.modifies_contract else set()
+    if not card.modifies_contract:
+        return set()
+    return ({card.api} if card.api else set()) | {a for a in card.provides_apis if a}
 
 def leases_conflict(card_a: CardSpec, card_b: CardSpec) -> bool:
     """Return True when two cards share overlapping file leases or modify the same API contract."""
@@ -233,13 +268,16 @@ def leases_conflict(card_a: CardSpec, card_b: CardSpec) -> bool:
         return True
     return any(paths_overlap(pa, pb) for pa in card_a.touches for pb in card_b.touches)
 
-def _topo_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[list[str], list[str]]:
-    indeg = {cid: len(deps) for cid, deps in dependencies.items()}
+def _build_children(dependencies: Mapping[str, Sequence[str]]) -> dict[str, list[str]]:
     children: dict[str, list[str]] = {cid: [] for cid in dependencies}
     for cid, deps in dependencies.items():
         for dep in deps:
             if dep in children:
                 children[dep].append(cid)
+    return children
+
+def _topo_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[list[str], list[str]]:
+    indeg, children = {cid: len(deps) for cid, deps in dependencies.items()}, _build_children(dependencies)
     queue, order = deque(sorted(cid for cid, deg in indeg.items() if deg == 0)), []
     while queue:
         cur = queue.popleft()
@@ -250,6 +288,29 @@ def _topo_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[list[str], l
                 queue.append(nxt)
     return order, sorted(cid for cid, deg in indeg.items() if deg > 0)
 
+def _collect_explicit_deps(by_id: Mapping[str, CardSpec], done: set[str]) -> dict[str, set[str]]:
+    dep_sets: dict[str, set[str]] = {cid: set() for cid in by_id}
+    for cid, card in by_id.items():
+        for dep in card.depends_on:
+            if dep in done:
+                continue
+            if dep not in by_id:
+                raise SchedulerError(f"card '{cid}' depends on unknown card '{dep}'")
+            dep_sets[cid].add(dep)
+    return dep_sets
+
+def _collect_contract_edges(by_id: Mapping[str, CardSpec], dep_sets: dict[str, set[str]]) -> tuple[tuple[str, str, str], ...]:
+    implicit: list[tuple[str, str, str]] = []
+    for pid, prov in sorted(by_id.items()):
+        if not (mod_apis := _modified_apis(prov)):
+            continue
+        for cid, cons in sorted(by_id.items()):
+            shared = sorted(mod_apis & set(cons.consumes_apis)) if cid != pid else []
+            if shared:
+                dep_sets[cid].add(pid)
+                implicit.append((pid, cid, shared[0]))
+    return tuple(implicit)
+
 def build_dependency_graph(
     cards: Sequence[CardSpec], *, completed_ids: Iterable[str] = ()
 ) -> tuple[dict[str, CardSpec], dict[str, tuple[str, ...]], tuple[tuple[str, str, str], ...]]:
@@ -259,24 +320,13 @@ def build_dependency_graph(
         if card.card_id in by_id:
             raise SchedulerError(f"duplicate card_id '{card.card_id}'")
         by_id[card.card_id] = card
-    dep_sets: dict[str, set[str]] = {cid: set() for cid in by_id}
-    for cid, card in by_id.items():
-        for dep in card.depends_on:
-            if dep not in done:
-                if dep not in by_id:
-                    raise SchedulerError(f"card '{cid}' depends on unknown card '{dep}'")
-                dep_sets[cid].add(dep)
-    implicit: list[tuple[str, str, str]] = []
-    for pid, prov in sorted(by_id.items()):
-        if mod_apis := _modified_apis(prov):
-            for cid, cons in sorted(by_id.items()):
-                if cid != pid and (shared := sorted(mod_apis & set(cons.consumes_apis))):
-                    dep_sets[cid].add(pid)
-                    implicit.append((pid, cid, shared[0]))
+    dep_sets = _collect_explicit_deps(by_id, done)
+    implicit = _collect_contract_edges(by_id, dep_sets)
     deps = {cid: tuple(sorted(vals)) for cid, vals in dep_sets.items()}
-    if cycle := _topo_order(deps)[1]:
+    _, cycle = _topo_order(deps)
+    if cycle:
         raise CycleError(f"dependency cycle detected involving cards: {', '.join(cycle)}")
-    return by_id, deps, tuple(implicit)
+    return by_id, deps, implicit
 
 def compute_critical_path(
     cards: Mapping[str, CardSpec], dependencies: Mapping[str, Sequence[str]],
@@ -300,16 +350,19 @@ def compute_critical_path(
         cur = pred_map.get(cur)
     return CriticalPath(tuple(reversed(chain)), round(finish_ms[end], 3), start_ms)
 
+def _ready_card_ids(
+    cards: Mapping[str, CardSpec], dependencies: Mapping[str, Sequence[str]],
+    completed: set[str], unavailable: set[str] | frozenset[str],
+) -> list[str]:
+    return sorted(cid for cid in cards if cid not in unavailable and all(dep in completed for dep in dependencies.get(cid, ())))
+
 def select_ready_batch(
     cards: Mapping[str, CardSpec], dependencies: Mapping[str, Sequence[str]], *,
     completed: set[str], running: set[str], failed: set[str] | frozenset[str] = frozenset(),
     max_slots: int = DEFAULT_MAX_PARALLEL,
 ) -> tuple[list[str], list[str], list[str]]:
     """Partition dependency-ready cards into `(selected, lease_blocked, slot_queued)`."""
-    ready = sorted(
-        cid for cid in cards if cid not in completed and cid not in running and cid not in failed
-        and all(dep in completed for dep in dependencies.get(cid, ()))
-    )
+    ready = _ready_card_ids(cards, dependencies, completed, completed | running | set(failed))
     selected, lease_blocked, slot_queued = [], [], []
     active = [cards[cid] for cid in running if cid in cards]
     for cid in ready:
@@ -349,112 +402,6 @@ def plan_schedule(
         })
     return SchedulePlan(by_id, deps, implicit, tuple(waves), critical, max_parallel)
 
-def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
-
-@contextlib.contextmanager
-def _merge_lock(repo_root: Path) -> Iterator[int]:
-    lock_file = run_ledger.runs_dir(repo_root) / ".merge-queue.lock"
-    lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _MERGE_LOCK_GUARD:
-        tlock = _MERGE_THREAD_LOCKS.setdefault(lock_file.as_posix(), threading.Lock())
-    t0 = time.monotonic_ns()
-    with tlock, open(lock_file, "a+", encoding="utf-8") as handle:
-        if _fcntl is not None:
-            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
-        try:
-            yield _ns_to_ms(time.monotonic_ns() - t0)
-        finally:
-            if _fcntl is not None:
-                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
-
-def _eval_reverify(reverify_fn: Callable[[Path], Any] | None, wt: Path) -> tuple[bool, str]:
-    if reverify_fn is None:
-        return True, ""
-    try:
-        res = reverify_fn(wt)
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
-    if isinstance(res, tuple) and len(res) >= 2:
-        return bool(res[0]), str(res[1])
-    return (bool(res.get("passed", False)), str(res.get("detail", ""))) if isinstance(res, Mapping) else (bool(res), "")
-
-def _apply_regenerate(repo: Path, card_id: str, fn: Callable[[Path], Any]) -> tuple[bool, bool, str, str | None]:
-    pre = {ln[3:] for ln in _run_git(repo, "status", "--porcelain").stdout.splitlines() if ln.startswith("?? ")}
-    try:
-        returned = fn(repo)
-    except Exception as exc:  # noqa: BLE001
-        for ln in _run_git(repo, "status", "--porcelain").stdout.splitlines():
-            if ln.startswith("?? ") and ln[3:] not in pre:
-                with contextlib.suppress(OSError):
-                    (repo / ln[3:]).unlink()
-        return False, False, f"regenerate failed: {exc}", None
-    if not _run_git(repo, "status", "--porcelain").stdout.strip():
-        return True, False, "", _run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    is_paths = isinstance(returned, Sequence) and not isinstance(returned, (str, bytes)) and bool(returned)
-    add_args = ["add", "--", *[str(p) for p in returned]] if is_paths else ["add", "-A"]
-    if _run_git(repo, *add_args).returncode != 0:
-        return False, False, "failed to stage regenerated artifacts", None
-    commit = _run_git(repo, "commit", "-m", f"chore: regenerate compiled artifacts after {card_id}")
-    return (True, True, "", _run_git(repo, "rev-parse", "HEAD").stdout.strip()) if commit.returncode == 0 else (False, False, commit.stderr.strip() or commit.stdout.strip(), None)
-
-def _merge_fail(sp: telemetry.Span, cid: str, br: str, reason: str, cat: str, err: str, detail: str, wait_ms: int) -> MergeResult:
-    sp.fail(cat, error_type=err, message=detail or reason)
-    return MergeResult(cid, br, False, reason, detail, None, False, wait_ms)
-
-def _ff_or_rollback(repo: Path, base_branch: str, target_sha: str, old_sha: str, *, rollback: bool = False) -> tuple[bool, str]:
-    on_base = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == base_branch
-    cmd = (["reset", "--hard", old_sha] if on_base else ["update-ref", f"refs/heads/{base_branch}", old_sha]) if rollback else (
-        ["merge", "--ff-only", target_sha] if on_base else ["update-ref", f"refs/heads/{base_branch}", target_sha, old_sha]
-    )
-    proc = _run_git(repo, *cmd)
-    return proc.returncode == 0, (proc.stderr.strip() or proc.stdout.strip())
-
-def merge_completed_worktree(
-    repo_root: Path, worktree_path: Path, *, card_id: str, base_branch: str = "main",
-    branch: str | None = None, service: str | None = None,
-    reverify_fn: Callable[[Path], Any] | None = None, regenerate_fn: Callable[[Path], Any] | None = None,
-) -> MergeResult:
-    """Serially rebase `worktree_path` onto `base_branch`, re-verify gates, and fast-forward."""
-    repo, wt = Path(repo_root).resolve(), Path(worktree_path).resolve()
-    with _merge_lock(repo) as wait_ms, telemetry.span("scheduler.merge", card_id=card_id, service=service) as sp:
-        sp.set("agent_os.lock_wait_ms", wait_ms)
-        br = branch or _run_git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        base_p, orig_p = _run_git(repo, "rev-parse", f"refs/heads/{base_branch}"), _run_git(wt, "rev-parse", "HEAD")
-        if base_p.returncode != 0 or orig_p.returncode != 0:
-            return _merge_fail(sp, card_id, br, "merge_conflict", "infra", "InvalidGitRef", base_p.stderr.strip() or orig_p.stderr.strip(), wait_ms)
-        base_sha, orig_sha = base_p.stdout.strip(), orig_p.stdout.strip()
-        if (rebase := _run_git(wt, "rebase", base_branch)).returncode != 0:
-            _run_git(wt, "rebase", "--abort")
-            return _merge_fail(sp, card_id, br, "merge_conflict", "infra", "MergeConflict", rebase.stderr.strip() or rebase.stdout.strip(), wait_ms)
-        ok, detail = _eval_reverify(reverify_fn, wt)
-        if not ok:
-            _run_git(wt, "reset", "--hard", orig_sha)
-            return _merge_fail(sp, card_id, br, "gate_failed", "test_fail", "PostRebaseGateFailed", detail, wait_ms)
-        rebased_sha = _run_git(wt, "rev-parse", "HEAD").stdout.strip()
-        ff_ok, ff_detail = _ff_or_rollback(repo, base_branch, rebased_sha, base_sha)
-        if not ff_ok:
-            _run_git(wt, "reset", "--hard", orig_sha)
-            return _merge_fail(sp, card_id, br, "merge_conflict", "infra", "FastForwardFailed", ff_detail, wait_ms)
-        final_sha, regen = rebased_sha, False
-        if regenerate_fn is not None:
-            reg_ok, regen, reg_detail, reg_sha = _apply_regenerate(repo, card_id, regenerate_fn)
-            if not reg_ok:
-                _ff_or_rollback(repo, base_branch, rebased_sha, base_sha, rollback=True)
-                _run_git(wt, "reset", "--hard", orig_sha)
-                return _merge_fail(sp, card_id, br, "gate_failed", "infra", "RegenerateFailed", reg_detail, wait_ms)
-            final_sha = reg_sha or final_sha
-        sp.set("agent_os.regenerated", regen)
-        return MergeResult(card_id, br, True, "merged", "", final_sha, regen, wait_ms)
-
-class MergeQueue:
-    """Cohesive serial merge queue bound to one repository and post-rebase gate hooks."""
-    def __init__(self, repo_root: Path, *, base_branch: str = "main", reverify_fn: Callable[[Path], Any] | None = None, regenerate_fn: Callable[[Path], Any] | None = None) -> None:
-        self.repo_root, self.base_branch, self.reverify_fn, self.regenerate_fn = Path(repo_root).resolve(), base_branch, reverify_fn, regenerate_fn
-    def merge(self, worktree_path: Path, *, card_id: str, branch: str | None = None, service: str | None = None) -> MergeResult:
-        return merge_completed_worktree(self.repo_root, worktree_path, card_id=card_id, base_branch=self.base_branch, branch=branch, service=service, reverify_fn=self.reverify_fn, regenerate_fn=self.regenerate_fn)
-
-
 def _resolve_quota_slots(quota_fn: Callable[[], Any] | None, max_parallel: int) -> int:
     if quota_fn is None:
         return max_parallel
@@ -491,13 +438,14 @@ def _execute_one_card(
         except Exception as exc:  # noqa: BLE001
             sp.fail("infra", error_type=type(exc).__name__, message=str(exc))
             return CardExecutionResult(card.card_id, "failed", None, None, str(exc), q_ms, l_ms, qa_ms, (time.monotonic_ns() - t0) / 1e6)
-        merge_res = merge_queue.merge(wt, card_id=card.card_id, service=card.service) if (merge_queue and (wt := _extract_wt(output))) else None
+        wt = _extract_wt(output) if merge_queue is not None else None
+        merge_res = merge_queue.merge(wt, card_id=card.card_id, service=card.service) if (merge_queue and wt) else None
         dur = (time.monotonic_ns() - t0) / 1e6
         if merge_res is not None and not merge_res.merged:
             sp.fail("test_fail" if merge_res.reason == "gate_failed" else "infra", error_type=merge_res.reason, message=merge_res.detail)
             return CardExecutionResult(card.card_id, merge_res.reason, output, merge_res, merge_res.detail, q_ms, l_ms + merge_res.lock_wait_ms, qa_ms, dur)
-        return CardExecutionResult(card.card_id, "completed", output, merge_res, "", q_ms, l_ms + (merge_res.lock_wait_ms if merge_res else 0), qa_ms, dur)
-
+        extra_lock = merge_res.lock_wait_ms if merge_res else 0
+        return CardExecutionResult(card.card_id, "completed", output, merge_res, "", q_ms, l_ms + extra_lock, qa_ms, dur)
 
 class _WaitTracker:
     def __init__(self) -> None:
@@ -505,38 +453,123 @@ class _WaitTracker:
         self._totals: dict[str, dict[str, int]] = {}
 
     def mark(self, cid: str, kind: str, now_ns: int) -> None:
-        if (prev := self._state.get(cid)) is None or prev[0] != kind:
-            if (old := self._state.pop(cid, None)) is not None:
-                self._totals.setdefault(cid, {"queue": 0, "lock": 0, "quota": 0})[old[0]] += max(0, now_ns - old[1])
+        prev = self._state.get(cid)
+        if prev is None or prev[0] != kind:
+            self._flush(cid, now_ns)
             self._state[cid] = (kind, now_ns)
 
-    def consume_ms(self, cid: str, now_ns: int) -> tuple[int, int, int]:
+    def _flush(self, cid: str, now_ns: int) -> None:
         if (old := self._state.pop(cid, None)) is not None:
             self._totals.setdefault(cid, {"queue": 0, "lock": 0, "quota": 0})[old[0]] += max(0, now_ns - old[1])
+
+    def consume_ms(self, cid: str, now_ns: int) -> tuple[int, int, int]:
+        self._flush(cid, now_ns)
         b = self._totals.pop(cid, {"queue": 0, "lock": 0, "quota": 0})
         return _ns_to_ms(b["queue"]), _ns_to_ms(b["lock"]), _ns_to_ms(b["quota"])
 
-def _mark_blocked(plan: SchedulePlan, completed: set[str], failed: set[str], blocked: set[str]) -> None:
-    while added := [c for c, ds in plan.dependencies.items() if c not in completed and c not in failed and c not in blocked and any(d in failed or d in blocked for d in ds)]:
-        blocked.update(added)
+@dataclass
+class _RunState:
+    plan: SchedulePlan
+    completed: set[str] = field(default_factory=set)
+    failed: set[str] = field(default_factory=set)
+    blocked: set[str] = field(default_factory=set)
+    paused: set[str] = field(default_factory=set)
+    results: dict[str, CardExecutionResult] = field(default_factory=dict)
+    running: dict[concurrent.futures.Future[CardExecutionResult], str] = field(default_factory=dict)
+    tracker: _WaitTracker = field(default_factory=_WaitTracker)
+    history: list[int] = field(default_factory=list)
+    max_obs: int = 0
 
-def _pause_unresolved(unresolved: set[str], cards: Mapping[str, CardSpec], tracker: _WaitTracker) -> dict[str, CardExecutionResult]:
-    now_ns, out = time.monotonic_ns(), {}
-    for cid in sorted(unresolved):
-        q_ms, l_ms, qa_ms = tracker.consume_ms(cid, now_ns)
-        qa_ms = max(qa_ms, 1)
-        with telemetry.span("scheduler.dispatch", card_id=cid, service=cards[cid].service) as sp:
-            sp.update({"agent_os.queue_wait_ms": q_ms, "agent_os.lock_wait_ms": l_ms, "agent_os.quota_wait_ms": qa_ms})
-            sp.fail("quota_pause", error_type="QuotaPause", message="paused due to zero available quota slots")
-        out[cid] = CardExecutionResult(cid, "paused_quota", None, None, "quota_pause", q_ms, l_ms, qa_ms, 0.0)
-    return out
+    def mark_blocked(self) -> None:
+        while True:
+            done_or_bad = self.completed | self.failed | self.blocked
+            added = [c for c, ds in self.plan.dependencies.items() if c not in done_or_bad and any(d in self.failed or d in self.blocked for d in ds)]
+            if not added:
+                return
+            self.blocked.update(added)
 
-def _finalize_run(plan: SchedulePlan, results: dict[str, CardExecutionResult], completed: set[str], failed: set[str], paused: set[str], blocked: set[str], max_obs: int, history: list[int]) -> ScheduleRunResult:
-    for cid in sorted(blocked):
-        results.setdefault(cid, CardExecutionResult(cid, "blocked", error="upstream dependency failed"))
-    durs = {cid: r.duration_ms for cid, r in results.items() if r.duration_ms > 0}
-    status = "quota_pause" if paused else ("partial" if failed and completed else ("failed" if failed else "completed"))
-    return ScheduleRunResult(status, tuple(sorted(completed)), tuple(sorted(failed)), tuple(sorted(paused)), tuple(sorted(blocked)), results, compute_critical_path(plan.cards, plan.dependencies, durations_ms=durs), max_obs, tuple(history), sum(r.queue_wait_ms for r in results.values()), sum(r.lock_wait_ms for r in results.values()), sum(r.quota_wait_ms for r in results.values()))
+    def unresolved(self) -> set[str]:
+        return set(self.plan.cards) - self.completed - self.failed - self.blocked - set(self.running.values())
+
+    def record_result(self, cid: str, res: CardExecutionResult) -> None:
+        self.results[cid] = res
+        (self.completed if res.status == "completed" else self.failed).add(cid)
+
+    def pause_remaining(self, unresolved: set[str]) -> None:
+        now_ns = time.monotonic_ns()
+        self.paused.update(unresolved)
+        self.history.append(0)
+        for cid in sorted(unresolved):
+            q_ms, l_ms, qa_ms = self.tracker.consume_ms(cid, now_ns)
+            qa_ms = max(qa_ms, 1)
+            with telemetry.span("scheduler.dispatch", card_id=cid, service=self.plan.cards[cid].service) as sp:
+                sp.update({"agent_os.queue_wait_ms": q_ms, "agent_os.lock_wait_ms": l_ms, "agent_os.quota_wait_ms": qa_ms})
+                sp.fail("quota_pause", error_type="QuotaPause", message="paused due to zero available quota slots")
+            self.results[cid] = CardExecutionResult(cid, "paused_quota", None, None, "quota_pause", q_ms, l_ms, qa_ms, 0.0)
+
+    def finalize(self) -> ScheduleRunResult:
+        for cid in sorted(self.blocked):
+            self.results.setdefault(cid, CardExecutionResult(cid, "blocked", error="upstream dependency failed"))
+        durs = {cid: r.duration_ms for cid, r in self.results.items() if r.duration_ms > 0}
+        cp = compute_critical_path(self.plan.cards, self.plan.dependencies, durations_ms=durs)
+        status = "quota_pause" if self.paused else ("partial" if self.failed and self.completed else ("failed" if self.failed else "completed"))
+        return ScheduleRunResult(
+            status, tuple(sorted(self.completed)), tuple(sorted(self.failed)), tuple(sorted(self.paused)),
+            tuple(sorted(self.blocked)), self.results, cp, self.max_obs, tuple(self.history),
+            sum(r.queue_wait_ms for r in self.results.values()), sum(r.lock_wait_ms for r in self.results.values()),
+            sum(r.quota_wait_ms for r in self.results.values()),
+        )
+
+def _dispatch_selected(
+    state: _RunState, pool: concurrent.futures.ThreadPoolExecutor, selected: Sequence[str],
+    worker_fn: Callable[[CardSpec], Any], merge_queue: MergeQueue | None, slot_meta: tuple[int, int, int],
+) -> None:
+    max_par, q_slots, now_ns = slot_meta
+    for cid in selected:
+        waits = state.tracker.consume_ms(cid, now_ns)
+        args = (state.plan.cards[cid], worker_fn, merge_queue, waits, (len(state.running) + 1, max_par, q_slots))
+        if max_par == 1:
+            state.record_result(cid, _execute_one_card(*args))
+        else:
+            state.running[pool.submit(contextvars.copy_context().run, _execute_one_card, *args)] = cid
+
+def _record_wait_states(
+    tracker: _WaitTracker, lease_blocked: Sequence[str], slot_queued: Sequence[str], quota_capped: bool, now_ns: int
+) -> None:
+    for cid in lease_blocked:
+        tracker.mark(cid, "lock", now_ns)
+    kind = "quota" if quota_capped else "queue"
+    for cid in slot_queued:
+        tracker.mark(cid, kind, now_ns)
+
+def _step_schedule(
+    state: _RunState, pool: concurrent.futures.ThreadPoolExecutor, worker_fn: Callable[[CardSpec], Any],
+    merge_queue: MergeQueue | None, quota_fn: Callable[[], Any] | None, max_parallel: int,
+) -> bool:
+    state.mark_blocked()
+    unresolved = state.unresolved()
+    if not unresolved and not state.running:
+        return False
+    q_slots = _resolve_quota_slots(quota_fn, max_parallel)
+    eff = min(max_parallel, q_slots)
+    if eff == 0 and not state.running:
+        state.pause_remaining(unresolved)
+        return False
+    sel, l_blk, s_q = select_ready_batch(
+        state.plan.cards, state.plan.dependencies, completed=state.completed,
+        running=set(state.running.values()), failed=state.failed | state.blocked, max_slots=eff,
+    )
+    now_ns = time.monotonic_ns()
+    _record_wait_states(state.tracker, l_blk, s_q, q_slots < max_parallel, now_ns)
+    if sel:
+        state.history.append(eff)
+        state.max_obs = max(state.max_obs, len(state.running) + len(sel))
+        _dispatch_selected(state, pool, sel, worker_fn, merge_queue, (max_parallel, q_slots, now_ns))
+    if not state.running:
+        return bool(sel)
+    for fut in concurrent.futures.wait(state.running, return_when=concurrent.futures.FIRST_COMPLETED)[0]:
+        state.record_result(state.running.pop(fut), fut.result())
+    return True
 
 def run_schedule(
     cards: Sequence[CardSpec], worker_fn: Callable[[CardSpec], Any], *,
@@ -544,46 +577,8 @@ def run_schedule(
     merge_queue: MergeQueue | None = None, completed_ids: Iterable[str] = (),
 ) -> ScheduleRunResult:
     """Execute a card DAG in parallel respecting leases, contract changes, and quota slots."""
-    plan = plan_schedule(cards, max_parallel=max_parallel, completed_ids=completed_ids)
-    completed, failed, blocked, paused, results = set(), set(), set(), set(), {}
-    running: dict[concurrent.futures.Future[CardExecutionResult], str] = {}
-    tracker, history, max_obs = _WaitTracker(), [], 0
+    state = _RunState(plan_schedule(cards, max_parallel=max_parallel, completed_ids=completed_ids))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:
-        while True:
-            _mark_blocked(plan, completed, failed, blocked)
-            unresolved = set(plan.cards) - completed - failed - blocked - set(running.values())
-            if not unresolved and not running:
-                break
-            q_slots = _resolve_quota_slots(quota_fn, max_parallel)
-            eff = min(max_parallel, q_slots)
-            if eff == 0 and not running:
-                paused.update(unresolved)
-                results.update(_pause_unresolved(unresolved, plan.cards, tracker))
-                history.append(0)
-                break
-            sel, l_blk, s_q = select_ready_batch(plan.cards, plan.dependencies, completed=completed, running=set(running.values()), failed=failed | blocked, max_slots=eff)
-            now_ns = time.monotonic_ns()
-            for cid in l_blk:
-                tracker.mark(cid, "lock", now_ns)
-            for cid in s_q:
-                tracker.mark(cid, "quota" if q_slots < max_parallel else "queue", now_ns)
-            if sel:
-                history.append(eff)
-                max_obs = max(max_obs, len(running) + len(sel))
-            for cid in sel:
-                args = (plan.cards[cid], worker_fn, merge_queue, tracker.consume_ms(cid, now_ns), (len(running) + 1, max_parallel, q_slots))
-                if max_parallel == 1:
-                    res = _execute_one_card(*args)
-                    results[cid] = res
-                    (completed if res.status == "completed" else failed).add(cid)
-                else:
-                    running[pool.submit(contextvars.copy_context().run, _execute_one_card, *args)] = cid
-            if not running:
-                if not sel:
-                    break
-                continue
-            for fut in concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)[0]:
-                cid, res = running.pop(fut), fut.result()
-                results[cid] = res
-                (completed if res.status == "completed" else failed).add(cid)
-    return _finalize_run(plan, results, completed, failed, paused, blocked, max_obs, history)
+        while _step_schedule(state, pool, worker_fn, merge_queue, quota_fn, max_parallel):
+            pass
+    return state.finalize()

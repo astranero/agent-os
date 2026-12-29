@@ -353,6 +353,33 @@ class ParallelSchedulerTests(unittest.TestCase):
         self.assertEqual(_git(repo, "rev-parse", "main").stdout.strip(), sha_before)
         self.assertFalse((repo / "stray_gen.txt").exists())
 
+        # Direct merge_completed_worktree call + concurrent thread serialization via MergeQueue
+        wt_4 = _make_worktree_commit(repo, wt_root, "card/M4", {"p4.txt": "v4\n"}, "M4")
+        wt_5 = _make_worktree_commit(repo, wt_root, "card/M5", {"p5.txt": "v5\n"}, "M5")
+        direct_res = ps.merge_completed_worktree(
+            repo, wt_3, card_id="M3", options=ps.MergeOptions(base_branch="main", service="billing")
+        )
+        self.assertTrue(direct_res.merged)
+        barrier = threading.Barrier(2)
+        conc_results: list[ps.MergeResult] = []
+        conc_lock = threading.Lock()
+
+        def merge_worker(wt: Path, cid: str) -> None:
+            barrier.wait()
+            r = mq.merge(wt, card_id=cid)
+            with conc_lock:
+                conc_results.append(r)
+
+        t1 = threading.Thread(target=merge_worker, args=(wt_4, "M4"))
+        t2 = threading.Thread(target=merge_worker, args=(wt_5, "M5"))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(len(conc_results), 2)
+        self.assertTrue(all(r.merged for r in conc_results))
+        self.assertTrue((repo / "p4.txt").is_file() and (repo / "p5.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
