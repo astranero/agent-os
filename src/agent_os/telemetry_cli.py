@@ -460,25 +460,27 @@ def build_where_report(
     }
 
 
+def _format_funnel_row(row: dict[str, Any], by: str) -> str:
+    extras: list[str] = []
+    if by == "lever":
+        extras.append(f"pass={row['pass_rate_pct']:.1f}%")
+        tok_total = (row.get("tokens") or {}).get("total", 0)
+        if tok_total:
+            extras.append(f"tok={tok_total}")
+    why = ", ".join(f"{r['reason']} ({r['count']})" for r in row["top_reasons"])
+    if why:
+        extras.append(f"[{why}]")
+    suffix = ("  " + " ".join(extras)) if extras else ""
+    return f"  {row['failure_share_pct']:5.1f}%  {row['key']:<22} {row['failures']}/{row['total_spans']} failed{suffix}"
+
+
 def _render_funnel_lines(report: dict[str, Any]) -> list[str]:
     total_err, by = report["total_failures"], report["by"]
-    lines: list[str] = []
-    if total_err == 0 and by != "lever":
-        lines.append("  0 failures recorded.")
+    lines = ["  0 failures recorded."] if (total_err == 0 and by != "lever") else []
     for row in report["funnel"]:
         if total_err and row["failures"] == 0 and by != "lever":
             continue
-        why = ", ".join(f"{r['reason']} ({r['count']})" for r in row["top_reasons"])
-        extras: list[str] = []
-        if by == "lever":
-            extras.append(f"pass={row['pass_rate_pct']:.1f}%")
-            tok_total = (row.get("tokens") or {}).get("total", 0)
-            if tok_total:
-                extras.append(f"tok={tok_total}")
-        if why:
-            extras.append(f"[{why}]")
-        suffix = ("  " + " ".join(extras)) if extras else ""
-        lines.append(f"  {row['failure_share_pct']:5.1f}%  {row['key']:<22} {row['failures']}/{row['total_spans']} failed{suffix}")
+        lines.append(_format_funnel_row(row, by))
     return lines
 
 

@@ -339,6 +339,16 @@ def _verify_failure_category(
     return "infra"
 
 
+def _traced_diff_audit(repo_root: Path, diff_base: str | None, strict_batch: bool) -> dict[str, Any]:
+    with telemetry.span("gate.diff_audit") as diff_sp:
+        diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
+        if diff_audit["hazards"]:
+            diff_sp.fail(_diff_hazard_category(diff_audit["hazards"]), error_type="DiffHazard", message=diff_audit["hazards"][0])
+        elif strict_batch and diff_audit["hard_limit_exceeded"]:
+            diff_sp.fail("infra", error_type="BatchLimitExceeded", message=f"net_loc={diff_audit['net_loc']} exceeds hard limit")
+        return diff_audit
+
+
 def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
     """Execute the full verification harness and return a structured report dictionary."""
     repo_root = Path(root).resolve()
@@ -347,12 +357,7 @@ def build_verification_report(root: Path, **options: Any) -> dict[str, Any]:
     with telemetry.span("verify") as run_sp:
         test_check, test_stats = _traced_tests_stage(repo_root, options.get("junit_path"))
         checks: list[CheckResult] = [test_check, *run_governance_checks(repo_root)]
-        with telemetry.span("gate.diff_audit") as diff_sp:
-            diff_audit = audit_git_diff(repo_root, diff_base=diff_base)
-            if diff_audit["hazards"]:
-                diff_sp.fail(_diff_hazard_category(diff_audit["hazards"]), error_type="DiffHazard", message=diff_audit["hazards"][0])
-            elif strict_batch and diff_audit["hard_limit_exceeded"]:
-                diff_sp.fail("infra", error_type="BatchLimitExceeded", message=f"net_loc={diff_audit['net_loc']} exceeds hard limit")
+        diff_audit = _traced_diff_audit(repo_root, diff_base, strict_batch)
         rg_check, rg_info = run_repo_guard(repo_root, disabled=bool(options.get("no_repo_guard", False)), diff_range=options.get("repo_guard_diff"))
         if rg_check is not None:
             checks.append(rg_check)

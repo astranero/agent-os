@@ -248,22 +248,11 @@ def export_request(otlp_spans: list[dict[str, Any]]) -> dict[str, Any]:
     return {"resourceSpans": [{"resource": resource, "scopeSpans": [{"scope": scope, "spans": otlp_spans}]}]}
 
 
-def export_otlp_http(
-    otlp_spans: list[dict[str, Any]], endpoint: str | None = None, *, timeout_s: float = 2.0
-) -> bool:
-    """POST OTLP/JSON spans to an `http(s)://` endpoint; fails open and returns True on 2xx."""
-    url = (endpoint if endpoint is not None else otlp_endpoint()).strip()
-    if not url or not otlp_spans:
-        return False
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        warn_once(f"invalid OTLP endpoint scheme/host ({parsed.scheme or 'missing'})")
-        return False
+def _post_otlp_payload(parsed: Any, body: bytes, timeout_s: float) -> bool:
     target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn: http.client.HTTPConnection | None = None
     try:
-        body = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
         conn = conn_cls(parsed.hostname, port=parsed.port, timeout=timeout_s)
         conn.request("POST", target, body=body, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
@@ -278,6 +267,25 @@ def export_otlp_http(
     finally:
         if conn is not None:
             conn.close()
+
+
+def export_otlp_http(
+    otlp_spans: list[dict[str, Any]], endpoint: str | None = None, *, timeout_s: float = 2.0
+) -> bool:
+    """POST OTLP/JSON spans to an `http(s)://` endpoint; fails open and returns True on 2xx."""
+    url = (endpoint if endpoint is not None else otlp_endpoint()).strip()
+    if not url or not otlp_spans:
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        warn_once(f"invalid OTLP endpoint scheme/host ({parsed.scheme or 'missing'})")
+        return False
+    try:
+        body = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
+    except ValueError as error:
+        warn_once(f"OTLP export failed: {error}")
+        return False
+    return _post_otlp_payload(parsed, body, timeout_s)
 
 
 def _append_locked_line(path: Path, line: str) -> None:
@@ -406,8 +414,7 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _flatten(otlp_span: dict[str, Any]) -> dict[str, Any]:
-    raw_attrs = otlp_span.get("attributes")
+def _decode_attributes(raw_attrs: Any) -> dict[str, Any]:
     attrs = {
         str(item["key"]): _decode_value(item.get("value"))
         for item in (raw_attrs if isinstance(raw_attrs, list) else ())
@@ -416,6 +423,11 @@ def _flatten(otlp_span: dict[str, Any]) -> dict[str, Any]:
     for alias, canonical in _ALIAS_TO_CANONICAL.items():
         if attrs.get(canonical) is None and attrs.get(alias) is not None:
             attrs[canonical] = attrs[alias]
+    return attrs
+
+
+def _flatten(otlp_span: dict[str, Any]) -> dict[str, Any]:
+    attrs = _decode_attributes(otlp_span.get("attributes"))
     start = _safe_int(otlp_span.get("startTimeUnixNano"), 0)
     end = _safe_int(otlp_span.get("endTimeUnixNano"), start)
     status_obj = otlp_span.get("status") if isinstance(otlp_span.get("status"), dict) else {}
