@@ -115,10 +115,103 @@ class LoadCatalogTests(CatalogFixture):
                          self.root / "services/accounts/contracts/openapi.yaml")
         self.assertEqual(catalog.definition_text(api), "openapi: 3.1.0\n")
 
+    def test_nested_location_and_cycles_are_followed_once(self) -> None:
+        self.write("catalog-info.yaml", ROOT_CATALOG + textwrap.dedent("""\
+            ---
+            apiVersion: backstage.io/v1alpha1
+            kind: Location
+            metadata: {name: loop}
+            spec: {target: ./catalog-info.yaml}
+            """))
+        catalog = sc.load_catalog(self.root)
+        self.assertEqual(len(catalog.by_kind("Component")), 2)
+        self.assertEqual(self.codes(), [])
+
     def test_missing_root_file_raises_catalog_error(self) -> None:
         (self.root / "catalog-info.yaml").unlink()
         with self.assertRaises(sc.CatalogError):
             sc.load_catalog(self.root)
+
+    def test_yaml_error_is_reported_not_raised(self) -> None:
+        self.write("services/billing/catalog-info.yaml", "kind: [unclosed\n")
+        self.assertIn("yaml-error", self.codes())
+
+
+class LocationAndTextIssueTests(CatalogFixture):
+    def test_missing_location_target_is_reported(self) -> None:
+        self.write("catalog-info.yaml", ROOT_CATALOG.replace(
+            "targets: [./services/*/catalog-info.yaml]", "target: ./nope/catalog-info.yaml"))
+        self.assertIn("location-target-missing", self.codes())
+
+    def test_location_target_escaping_root_is_rejected(self) -> None:
+        self.write("catalog-info.yaml", ROOT_CATALOG.replace(
+            "./services/*/catalog-info.yaml", "../outside/catalog-info.yaml"))
+        self.assertIn("path-outside-root", self.codes())
+
+    def test_missing_text_file_is_reported(self) -> None:
+        (self.root / "services/accounts/contracts/openapi.yaml").unlink()
+        self.assertIn("text-missing", self.codes())
+
+    def test_text_escaping_root_is_rejected(self) -> None:
+        self.write("services/accounts/catalog-info.yaml",
+                   ACCOUNTS.replace("./contracts/openapi.yaml", "../../../etc/passwd"))
+        self.assertIn("path-outside-root", self.codes())
+
+
+class CrossReferenceIssueTests(CatalogFixture):
+    def test_duplicate_names_within_a_kind_are_reported(self) -> None:
+        self.write("services/billing/catalog-info.yaml", BILLING.replace("name: billing", "name: accounts"))
+        issues = sc.validate_catalog(self.root)
+        dup = [i for i in issues if i.code == "duplicate-name"]
+        self.assertEqual(len(dup), 1)
+        self.assertEqual(dup[0].entity, "component:accounts")
+
+    def test_unresolved_consumed_and_provided_apis_are_reported(self) -> None:
+        self.write("services/billing/catalog-info.yaml",
+                   BILLING.replace("providesApis: []", "providesApis: [billing-http]")
+                   .replace("api:accounts-http", "api:ghost-http"))
+        messages = [i.message for i in sc.validate_catalog(self.root) if i.code == "unresolved-ref"]
+        self.assertTrue(any("ghost-http" in m for m in messages), messages)
+        self.assertTrue(any("billing-http" in m for m in messages), messages)
+
+    def test_unresolved_system_and_domain_are_reported(self) -> None:
+        self.write("services/billing/catalog-info.yaml", BILLING.replace("system: shop", "system: nowhere"))
+        self.write("catalog-info.yaml", ROOT_CATALOG.replace("domain: commerce", "domain: lost"))
+        messages = [i.message for i in sc.validate_catalog(self.root) if i.code == "unresolved-ref"]
+        self.assertEqual(len(messages), 2, messages)
+
+    def test_api_with_two_providers_is_reported(self) -> None:
+        self.write("services/billing/catalog-info.yaml",
+                   BILLING.replace("providesApis: []", "providesApis: [accounts-http]"))
+        self.assertIn("api-multiple-providers", self.codes())
+
+
+class ReadmeAndEnvIssueTests(CatalogFixture):
+    def test_missing_readme_is_reported(self) -> None:
+        (self.root / "services/billing/README.md").unlink()
+        self.assertIn("readme-missing", self.codes())
+
+    def test_readme_missing_section_names_the_section(self) -> None:
+        self.write("services/billing/README.md", README.replace("## Failure modes", "## Failures"))
+        issues = [i for i in sc.validate_catalog(self.root) if i.code == "readme-section-missing"]
+        self.assertEqual(len(issues), 1)
+        self.assertIn("Failure modes", issues[0].message)
+
+    def test_consumer_without_base_url_env_is_reported(self) -> None:
+        self.write("services/billing/catalog-info.yaml", BILLING.replace(
+            "  annotations: {agent-os.dev/base-url-env: ACCOUNTS_BASE_URL}\n", ""))
+        self.assertIn("base-url-env-missing", self.codes())
+
+    def test_invalid_base_url_env_name_is_reported(self) -> None:
+        self.write("services/billing/catalog-info.yaml", BILLING.replace("ACCOUNTS_BASE_URL", "accounts-url"))
+        self.assertIn("invalid-field", self.codes())
+
+    def test_issue_string_format_is_stable(self) -> None:
+        (self.root / "services/billing/README.md").unlink()
+        issue = next(i for i in sc.validate_catalog(self.root) if i.code == "readme-missing")
+        self.assertEqual(issue.source, "services/billing/catalog-info.yaml")
+        self.assertTrue(str(issue).startswith(
+            "services/billing/catalog-info.yaml: error [readme-missing] component:billing: "))
 
 
 VALID_DOCS = [

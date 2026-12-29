@@ -405,10 +405,131 @@ def load_catalog(root_or_file: Path | str) -> Catalog:
     return Catalog(root, entry, tuple(entities), tuple(loaded_files), tuple(load_issues))
 
 
+def _check_api_definitions(catalog: Catalog) -> list[CatalogIssue]:
+    issues: list[CatalogIssue] = []
+    for entity in catalog.by_kind("API"):
+        defn = entity.spec.get("definition")
+        if not isinstance(defn, dict) or not _is_nonempty_str(defn.get("$text")):
+            continue
+        rel = _rel_source(entity.source, catalog.root)
+        resolved = _resolve_inside_root(entity.source.parent, defn["$text"], catalog.root)
+        if resolved is None:
+            issues.append(CatalogIssue("path-outside-root", f"$text '{defn['$text']}' escapes root", rel, entity.ref))
+        elif not resolved.is_file():
+            issues.append(CatalogIssue("text-missing", f"$text file not found: '{defn['$text']}'", rel, entity.ref))
+    return issues
+
+
+def _check_duplicates(catalog: Catalog) -> list[CatalogIssue]:
+    seen: dict[tuple[str, str], Entity] = {}
+    issues: list[CatalogIssue] = []
+    for entity in catalog.entities:
+        if not entity.kind or not entity.name:
+            continue
+        key = (entity.kind.lower(), entity.name)
+        if key in seen:
+            first = _rel_source(seen[key].source, catalog.root)
+            msg = f"duplicate {entity.kind} name '{entity.name}' (first defined in {first})"
+            issues.append(CatalogIssue("duplicate-name", msg, _rel_source(entity.source, catalog.root), entity.ref))
+        else:
+            seen[key] = entity
+    return issues
+
+
+def _check_single_ref(
+    raw_ref: Any, default_kind: str, known: set[str], field_name: str, source: str, entity_ref: str
+) -> tuple[str | None, CatalogIssue | None]:
+    if not _is_nonempty_str(raw_ref):
+        return None, None
+    ref_kind, ref_name = parse_entity_ref(raw_ref, default_kind=default_kind)
+    if ref_kind != default_kind.lower() or ref_name not in known:
+        msg = f"unresolved {field_name} reference '{raw_ref}'"
+        return None, CatalogIssue("unresolved-ref", msg, source, entity_ref)
+    return ref_name, None
+
+
+def _check_references(catalog: Catalog) -> list[CatalogIssue]:
+    domains = {e.name for e in catalog.by_kind("Domain") if e.name}
+    systems = {e.name for e in catalog.by_kind("System") if e.name}
+    apis = {e.name for e in catalog.by_kind("API") if e.name}
+    providers: dict[str, list[Entity]] = {}
+    issues: list[CatalogIssue] = []
+    for entity in catalog.entities:
+        rel = _rel_source(entity.source, catalog.root)
+        if entity.kind == "System":
+            _, issue = _check_single_ref(entity.spec.get("domain"), "Domain", domains, "domain", rel, entity.ref)
+            if issue:
+                issues.append(issue)
+        elif entity.kind in ("Component", "API"):
+            _, issue = _check_single_ref(entity.spec.get("system"), "System", systems, "system", rel, entity.ref)
+            if issue:
+                issues.append(issue)
+        if entity.kind == "Component":
+            issues.extend(_check_component_api_refs(entity, apis, providers, rel))
+    for api_name, owners in sorted(providers.items()):
+        for extra in owners[1:]:
+            msg = f"API '{api_name}' provided by multiple components (first: {owners[0].name})"
+            rel_extra = _rel_source(extra.source, catalog.root)
+            issues.append(CatalogIssue("api-multiple-providers", msg, rel_extra, extra.ref))
+    return issues
+
+
+def _check_component_api_refs(
+    entity: Entity, apis: set[str], providers: dict[str, list[Entity]], rel: str
+) -> list[CatalogIssue]:
+    issues: list[CatalogIssue] = []
+    seen_provided: set[str] = set()
+    for field_name in ("providesApis", "consumesApis"):
+        raw_list = entity.spec.get(field_name)
+        if not isinstance(raw_list, list):
+            continue
+        for raw_ref in raw_list:
+            resolved_name, issue = _check_single_ref(raw_ref, "API", apis, field_name, rel, entity.ref)
+            if issue:
+                issues.append(issue)
+            elif field_name == "providesApis" and resolved_name and resolved_name not in seen_provided:
+                seen_provided.add(resolved_name)
+                providers.setdefault(resolved_name, []).append(entity)
+    return issues
+
+
+def _check_component_readme(entity: Entity, root: Path, rel: str) -> list[CatalogIssue]:
+    readme_path = entity.source.parent / "README.md"
+    if (readme_path.exists() or readme_path.is_symlink()) and not paths.is_within_root(readme_path, root):
+        return [CatalogIssue("path-outside-root", "service README.md escapes catalog root", rel, entity.ref)]
+    if not readme_path.is_file():
+        return [CatalogIssue("readme-missing", "missing required service README.md", rel, entity.ref)]
+    headings = set(H2_HEADING_PATTERN.findall(readme_path.read_text(encoding="utf-8")))
+    return [
+        CatalogIssue("readme-section-missing", f"README.md missing required section '## {section}'", rel, entity.ref)
+        for section in README_REQUIRED_SECTIONS
+        if section not in headings
+    ]
+
+
+def _check_components(catalog: Catalog) -> list[CatalogIssue]:
+    issues: list[CatalogIssue] = []
+    for entity in catalog.by_kind("Component"):
+        rel = _rel_source(entity.source, catalog.root)
+        issues.extend(_check_component_readme(entity, catalog.root, rel))
+        consumes = entity.spec.get("consumesApis")
+        if isinstance(consumes, list) and consumes:
+            raw_meta = entity.raw.get("metadata")
+            raw_ann = raw_meta.get("annotations") if isinstance(raw_meta, dict) else None
+            if not (isinstance(raw_ann, dict) and BASE_URL_ENV_ANNOTATION in raw_ann):
+                msg = f"component consumes APIs but omits annotation '{BASE_URL_ENV_ANNOTATION}'"
+                issues.append(CatalogIssue("base-url-env-missing", msg, rel, entity.ref))
+    return issues
+
+
 def validate_catalog(target: Catalog | Path | str) -> list[CatalogIssue]:
-    """Validate every document and catalog rule; return all issues."""
+    """Validate every document, `$text` file, reference, README, and env annotation."""
     catalog = target if isinstance(target, Catalog) else load_catalog(target)
     issues = list(catalog.load_issues)
     for entity in catalog.entities:
         issues.extend(validate_document(entity.raw, source=_rel_source(entity.source, catalog.root)))
+    issues.extend(_check_duplicates(catalog))
+    issues.extend(_check_references(catalog))
+    issues.extend(_check_api_definitions(catalog))
+    issues.extend(_check_components(catalog))
     return issues
