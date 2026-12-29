@@ -392,29 +392,34 @@ def _emit_tool_span(
     extra: dict[str, Any],
 ) -> None:
     """Emit one fail-open `execute_tool` span for pre-tool/post-tool hook execution."""
-    tool_name, _ = extract_tool_info(payload)
-    tool = tool_name or "unknown"
-    cur = telemetry.current_span()
-    parent = (cur.trace_id, cur.span_id) if cur else telemetry.parse_traceparent(os.environ.get("TRACEPARENT"))
-    sp = telemetry.Span("execute_tool", f"execute_tool:{tool}", parent).set_timing(timing[0], timing[1])
-    sp.update({
-        "gen_ai.operation.name": "execute_tool",
-        "gen_ai.tool.name": tool,
-        "agent_os.hook_event": event,
-        "agent_os.role": detect_active_role(repo_root),
-        "agent_os.tool_decision": extra["decision"],
-    })
-    if "hazard_count" in extra:
-        sp.set("agent_os.hazard_count", extra["hazard_count"])
-    if extra.get("fail_category"):
-        sp.fail(extra["fail_category"], error_type=extra.get("error_type"), message=extra.get("message", ""))
-    telemetry.write_otlp_spans([sp.to_otlp()])
+    if not telemetry.enabled():
+        return
+    try:
+        tool_name, _ = extract_tool_info(payload)
+        tool = tool_name or "unknown"
+        cur = telemetry.current_span()
+        parent = (cur.trace_id, cur.span_id) if cur else telemetry.parse_traceparent(os.environ.get("TRACEPARENT"))
+        sp = telemetry.Span("execute_tool", f"execute_tool:{tool}", parent).set_timing(timing[0], timing[1])
+        sp.update({
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": tool,
+            "agent_os.hook_event": event,
+            "agent_os.role": detect_active_role(repo_root),
+            "agent_os.tool_decision": extra["decision"],
+        })
+        if "hazard_count" in extra:
+            sp.set("agent_os.hazard_count", extra["hazard_count"])
+        if extra.get("fail_category"):
+            sp.fail(extra["fail_category"], error_type=extra.get("error_type"), message=extra.get("message", ""))
+        telemetry.write_otlp_spans([sp.to_otlp()])
+    except Exception as exc:
+        telemetry.warn_once(f"hook span emission failed: {exc}")
 
 
 def run_hook(event: str, fmt: str, payload: dict[str, Any], repo_root: Path) -> tuple[int, dict[str, Any] | None, str]:
     """Execute one lifecycle event and return `(exit_code, stdout_json, stderr_text)`."""
     if event == "pre-tool":
-        start_ns = time.time_ns()
+        start_ns, start_mono = time.time_ns(), time.monotonic_ns()
         try:
             decision = evaluate_pre_tool(payload, repo_root)
         except Exception as exc:
@@ -424,10 +429,11 @@ def run_hook(event: str, fmt: str, payload: dict[str, Any], repo_root: Path) -> 
             if decision
             else {"decision": "allowed"}
         )
-        _emit_tool_span("pre-tool", payload, repo_root, (start_ns, time.time_ns()), extra)
+        end_ns = start_ns + max(0, time.monotonic_ns() - start_mono)
+        _emit_tool_span("pre-tool", payload, repo_root, (start_ns, end_ns), extra)
         return _format_pre_tool_decision(fmt, decision)
     if event == "post-tool":
-        start_ns = time.time_ns()
+        start_ns, start_mono = time.time_ns(), time.monotonic_ns()
         alerts = handle_post_tool(payload, repo_root)
         errored = _has_tool_error(payload)
         extra = {
@@ -435,7 +441,8 @@ def run_hook(event: str, fmt: str, payload: dict[str, Any], repo_root: Path) -> 
             "hazard_count": len(alerts),
             **({"fail_category": "infra", "error_type": "ToolError", "message": "tool execution returned error"} if errored else {}),
         }
-        _emit_tool_span("post-tool", payload, repo_root, (start_ns, time.time_ns()), extra)
+        end_ns = start_ns + max(0, time.monotonic_ns() - start_mono)
+        _emit_tool_span("post-tool", payload, repo_root, (start_ns, end_ns), extra)
         out = {"systemMessage": "Agent OS hazard alert: " + "; ".join(alerts)} if (fmt in ("claude", "gemini") and alerts) else {}
         return 0, out, ""
     if event == "pre-invocation":

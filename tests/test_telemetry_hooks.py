@@ -117,6 +117,17 @@ class HookTelemetryTests(unittest.TestCase):
         self.assertEqual(code_post, 0)
         self.assertEqual(stderr.getvalue().count("agent-os telemetry"), 1)
 
+    def test_hook_stays_fail_open_when_role_detection_inside_span_emission_raises(self) -> None:
+        payload = {"toolCall": {"name": "read_file", "args": {"Path": "README.md"}}}
+        stderr = io.StringIO()
+        with mock.patch("agent_os.hook_runtime.detect_active_role", side_effect=OSError("disk unavailable")):
+            with redirect_stderr(stderr):
+                code_pre, out_pre, _ = hook_runtime.run_hook("pre-tool", "antigravity", payload, self.repo)
+                code_post, _, _ = hook_runtime.run_hook("post-tool", "antigravity", payload, self.repo)
+        self.assertEqual((code_pre, code_post), (0, 0))
+        self.assertEqual(out_pre, {"decision": "allow"})
+        self.assertEqual(stderr.getvalue().count("agent-os telemetry"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

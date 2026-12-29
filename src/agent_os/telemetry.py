@@ -42,15 +42,22 @@ import contextlib
 import contextvars
 import http.client
 import json
+import math
 import os
 import re
 import ssl
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 from agent_os import __version__
 
@@ -82,6 +89,9 @@ _ALIAS_TO_CANONICAL = {alias: key for key, aliases in ATTRIBUTE_ALIASES.items() 
 _TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$")
 _TIMEOUT_TYPES = frozenset({"TimeoutError", "TimeoutExpired"})
 _CURRENT: contextvars.ContextVar[Span | None] = contextvars.ContextVar("agent_os_span", default=None)
+_ENV_LOCK = threading.Lock()
+_ACTIVE_SPANS: list[tuple[str, str]] = []
+_BASE_TRACEPARENT: list[str | None] = [None]
 _WARNED: list[bool] = [False]
 
 
@@ -106,13 +116,20 @@ def otlp_endpoint() -> str:
 
 def reset_warning_state() -> None:
     """Re-arm the one-time fail-open warning (tests and long-lived processes)."""
-    _WARNED[0] = False
+    with _ENV_LOCK:
+        _WARNED[0] = False
 
 
-def _warn_once(message: str) -> None:
-    if not _WARNED[0]:
+def warn_once(message: str) -> None:
+    """Emit at most one fail-open stderr warning per process (thread-safe)."""
+    with _ENV_LOCK:
+        if _WARNED[0]:
+            return
         _WARNED[0] = True
-        sys.stderr.write(f"WARNING: agent-os telemetry disabled for this process: {message}\n")
+    sys.stderr.write(f"WARNING: agent-os telemetry disabled for this process: {message}\n")
+
+
+_warn_once = warn_once
 
 
 def parse_traceparent(value: str | None) -> tuple[str, str] | None:
@@ -133,6 +150,7 @@ class Span:
         self.name = name
         self.start_ns = time.time_ns()
         self.end_ns = self.start_ns
+        self._timing_overridden = False
         self.status = "ok"
         self.status_message = ""
         self.attributes: dict[str, Any] = dict.fromkeys(SCHEMA_KEYS)
@@ -142,6 +160,7 @@ class Span:
         """Override timestamps (and optional deterministic `span_id`) for ingested/replayed spans."""
         self.start_ns = int(start_ns)
         self.end_ns = self.start_ns if end_ns is None else max(self.start_ns, int(end_ns))
+        self._timing_overridden = True
         if span_id:
             self.span_id = span_id
         return self
@@ -197,20 +216,25 @@ def _encode_value(value: Any) -> dict[str, Any]:
     if isinstance(value, int):
         return {"intValue": str(value)}
     if isinstance(value, float):
-        return {"doubleValue": value}
+        return {"doubleValue": value} if math.isfinite(value) else {}
     if isinstance(value, (list, tuple)):
         return {"arrayValue": {"values": [_encode_value(item) for item in value]}}
     return {"stringValue": str(value)}
 
 
 def _decode_value(raw: Any) -> Any:
-    """Decode an OTLP AnyValue back into a Python value."""
+    """Decode an OTLP AnyValue back into a Python value (never raises on corrupt entries)."""
     if not isinstance(raw, dict) or not raw:
         return None
     if "intValue" in raw:
-        return int(raw["intValue"])
+        try:
+            return int(raw["intValue"])
+        except (TypeError, ValueError):
+            return None
     if "arrayValue" in raw:
-        return [_decode_value(item) for item in raw["arrayValue"].get("values", [])]
+        arr = raw["arrayValue"]
+        values = arr.get("values") if isinstance(arr, dict) else None
+        return [_decode_value(item) for item in values] if isinstance(values, list) else None
     for key in ("stringValue", "boolValue", "doubleValue"):
         if key in raw:
             return raw[key]
@@ -233,27 +257,40 @@ def export_otlp_http(
         return False
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        _warn_once(f"invalid OTLP endpoint URL: {url}")
+        warn_once(f"invalid OTLP endpoint scheme/host ({parsed.scheme or 'missing'})")
         return False
-    body = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str).encode("utf-8")
     target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     conn: http.client.HTTPConnection | None = None
     try:
+        body = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
         conn = conn_cls(parsed.hostname, port=parsed.port, timeout=timeout_s)
         conn.request("POST", target, body=body, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         resp.read()
         if 200 <= resp.status < 300:
             return True
-        _warn_once(f"OTLP endpoint returned HTTP {resp.status}")
+        warn_once(f"OTLP endpoint returned HTTP {resp.status}")
         return False
     except (OSError, ValueError, ssl.SSLError, http.client.HTTPException) as error:
-        _warn_once(f"OTLP export failed: {error}")
+        warn_once(f"OTLP export failed: {error}")
         return False
     finally:
         if conn is not None:
             conn.close()
+
+
+def _append_locked_line(path: Path, line: str) -> None:
+    """Append one JSONL line with POSIX advisory locking so concurrent writers never interleave."""
+    with open(path, "a", encoding="utf-8") as handle:
+        if _fcntl is not None:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX)
+        try:
+            handle.write(line + "\n")
+            handle.flush()
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
 
 
 def write_otlp_spans(
@@ -266,17 +303,16 @@ def write_otlp_spans(
     """Append OTLP spans as one JSON line to today's store file (and optional OTLP HTTP); never raises."""
     if not enabled() or not otlp_spans:
         return False
-    line = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str)
     day = file_date or time.strftime("%Y%m%d")
     wrote = False
     try:
+        line = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str, allow_nan=False)
         store = directory or telemetry_dir()
         store.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(store / f"spans-{day}.jsonl", "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        _append_locked_line(store / f"spans-{day}.jsonl", line)
         wrote = True
     except (OSError, ValueError) as error:
-        _warn_once(str(error))
+        warn_once(str(error))
     target_endpoint = (endpoint if endpoint is not None else otlp_endpoint()).strip()
     if target_endpoint:
         export_otlp_http(otlp_spans, target_endpoint)
@@ -290,32 +326,63 @@ def _record_exception(sp: Span, exc: BaseException) -> None:
     sp.fail("timeout" if name in _TIMEOUT_TYPES else "infra", error_type=name, message=str(exc))
 
 
+def _enter_span(stage: str, name: str | None) -> tuple[Span, contextvars.Token[Span | None], int]:
+    """Create a span with thread-safe `TRACEPARENT` resolution and registration."""
+    parent = _CURRENT.get()
+    with _ENV_LOCK:
+        if parent is not None:
+            context: tuple[str, str] | None = (parent.trace_id, parent.span_id)
+        else:
+            env_tp = os.environ.get("TRACEPARENT")
+            if _ACTIVE_SPANS and any(tp == env_tp for _, tp in _ACTIVE_SPANS):
+                context = parse_traceparent(_BASE_TRACEPARENT[0])
+            else:
+                _BASE_TRACEPARENT[0] = env_tp
+                context = parse_traceparent(env_tp)
+        sp = Span(stage, name or stage, context)
+        tp = sp.traceparent()
+        _ACTIVE_SPANS.append((sp.span_id, tp))
+        os.environ["TRACEPARENT"] = tp
+    return sp, _CURRENT.set(sp), time.monotonic_ns()
+
+
+def _exit_span(sp: Span, token: contextvars.Token[Span | None], start_mono: int) -> None:
+    """Restore context and `TRACEPARENT` safely under concurrent threads, then emit the span."""
+    _CURRENT.reset(token)
+    with _ENV_LOCK:
+        for idx in range(len(_ACTIVE_SPANS) - 1, -1, -1):
+            if _ACTIVE_SPANS[idx][0] == sp.span_id:
+                _ACTIVE_SPANS.pop(idx)
+                break
+        if _ACTIVE_SPANS:
+            os.environ["TRACEPARENT"] = _ACTIVE_SPANS[-1][1]
+        else:
+            base = _BASE_TRACEPARENT[0]
+            _BASE_TRACEPARENT[0] = None
+            if base is None:
+                os.environ.pop("TRACEPARENT", None)
+            else:
+                os.environ["TRACEPARENT"] = base
+    if not sp._timing_overridden:
+        sp.end_ns = sp.start_ns + max(0, time.monotonic_ns() - start_mono)
+    write_otlp_spans([sp.to_otlp()])
+
+
 @contextlib.contextmanager
 def span(
     stage: str, attrs: Mapping[str, Any] | None = None, *, name: str | None = None, **short: Any
 ) -> Iterator[Span]:
     """Open a span for `stage` (context manager or decorator); see module docstring."""
-    parent = _CURRENT.get()
-    context = (parent.trace_id, parent.span_id) if parent else parse_traceparent(os.environ.get("TRACEPARENT"))
-    sp = Span(stage, name or stage, context)
+    sp, token, start_mono = _enter_span(stage, name)
     sp.update(attrs)
     sp.update({f"agent_os.{key}": value for key, value in short.items()})
-    token = _CURRENT.set(sp)
-    previous_env = os.environ.get("TRACEPARENT")
-    os.environ["TRACEPARENT"] = sp.traceparent()
     try:
         yield sp
     except BaseException as exc:
         _record_exception(sp, exc)
         raise
     finally:
-        _CURRENT.reset(token)
-        if previous_env is None:
-            os.environ.pop("TRACEPARENT", None)
-        else:
-            os.environ["TRACEPARENT"] = previous_env
-        sp.end_ns = time.time_ns()
-        write_otlp_spans([sp.to_otlp()])
+        _exit_span(sp, token, start_mono)
 
 
 def current_span() -> Span | None:
@@ -346,6 +413,9 @@ def _flatten(otlp_span: dict[str, Any]) -> dict[str, Any]:
         for item in (raw_attrs if isinstance(raw_attrs, list) else ())
         if isinstance(item, dict) and "key" in item
     }
+    for alias, canonical in _ALIAS_TO_CANONICAL.items():
+        if attrs.get(canonical) is None and attrs.get(alias) is not None:
+            attrs[canonical] = attrs[alias]
     start = _safe_int(otlp_span.get("startTimeUnixNano"), 0)
     end = _safe_int(otlp_span.get("endTimeUnixNano"), start)
     status_obj = otlp_span.get("status") if isinstance(otlp_span.get("status"), dict) else {}
@@ -364,10 +434,16 @@ def _flatten(otlp_span: dict[str, Any]) -> dict[str, Any]:
 
 
 def _iter_scope_spans(resource_spans: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    for scope_spans in resource_spans.get("scopeSpans") or ():
+    scope_list = resource_spans.get("scopeSpans")
+    if not isinstance(scope_list, list):
+        return
+    for scope_spans in scope_list:
         if not isinstance(scope_spans, dict):
             continue
-        for item in scope_spans.get("spans") or ():
+        span_list = scope_spans.get("spans")
+        if not isinstance(span_list, list):
+            continue
+        for item in span_list:
             if isinstance(item, dict) and item.get("traceId") and item.get("spanId"):
                 yield item
 
@@ -379,7 +455,10 @@ def _iter_otlp_spans(line: str) -> Iterator[dict[str, Any]]:
         return
     if not isinstance(payload, dict):
         return
-    for resource_spans in payload.get("resourceSpans") or ():
+    resource_list = payload.get("resourceSpans")
+    if not isinstance(resource_list, list):
+        return
+    for resource_spans in resource_list:
         if isinstance(resource_spans, dict):
             yield from _iter_scope_spans(resource_spans)
 

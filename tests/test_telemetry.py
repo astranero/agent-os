@@ -151,6 +151,59 @@ class PropagationTests(TelemetryTestCase):
         self.assertEqual(sp.parent_span_id, "")
         self.assertIsNone(telemetry.parse_traceparent("garbage"))
 
+    def test_concurrent_threads_do_not_cross_parent_or_leak_traceparent(self) -> None:
+        import threading
+
+        e_t1_in, e_t2_in, e_t1_out = threading.Event(), threading.Event(), threading.Event()
+        seen: dict[str, tuple[str, str, str, str]] = {}
+
+        def worker1() -> None:
+            with telemetry.span("worker1") as sp:
+                seen["t1"] = (sp.trace_id, sp.span_id, sp.parent_span_id, telemetry.child_env()["TRACEPARENT"])
+                e_t1_in.set()
+                e_t2_in.wait(timeout=3)
+            e_t1_out.set()
+
+        def worker2() -> None:
+            e_t1_in.wait(timeout=3)
+            with telemetry.span("worker2") as sp:
+                seen["t2"] = (sp.trace_id, sp.span_id, sp.parent_span_id, telemetry.child_env()["TRACEPARENT"])
+                e_t2_in.set()
+                e_t1_out.wait(timeout=3)
+
+        t1, t2 = threading.Thread(target=worker1), threading.Thread(target=worker2)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(seen["t1"][2], "")
+        self.assertEqual(seen["t2"][2], "")
+        self.assertNotEqual(seen["t1"][0], seen["t2"][0])
+        self.assertEqual(seen["t1"][3], f"00-{seen['t1'][0]}-{seen['t1'][1]}-01")
+        self.assertEqual(seen["t2"][3], f"00-{seen['t2'][0]}-{seen['t2'][1]}-01")
+        self.assertNotIn("TRACEPARENT", os.environ)
+
+    def test_concurrent_threads_preserve_external_traceparent_on_exit(self) -> None:
+        import threading
+
+        external = "00-" + "e" * 32 + "-" + "f" * 16 + "-01"
+        os.environ["TRACEPARENT"] = external
+        barrier = threading.Barrier(2)
+        parents: list[tuple[str, str]] = []
+
+        def worker(name: str) -> None:
+            with telemetry.span(name) as sp:
+                barrier.wait(timeout=3)
+                parents.append((sp.trace_id, sp.parent_span_id))
+
+        threads = [threading.Thread(target=worker, args=(f"w{i}",)) for i in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5)
+        self.assertEqual(parents, [("e" * 32, "f" * 16), ("e" * 32, "f" * 16)])
+        self.assertEqual(os.environ.get("TRACEPARENT"), external)
+
 
 class FailOpenTests(TelemetryTestCase):
     def test_read_only_store_never_raises_and_warns_once(self) -> None:
@@ -177,17 +230,64 @@ class FailOpenTests(TelemetryTestCase):
     def test_malformed_jsonl_lines_are_skipped_by_read_spans(self) -> None:
         self.store.mkdir(parents=True)
         path = self.store / "spans-20260101.jsonl"
+        corrupt_anyvalue = json.dumps({
+            "resourceSpans": [{
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "a" * 32, "spanId": "b" * 16, "name": "corrupt",
+                        "attributes": [
+                            {"key": "bad_int", "value": {"intValue": "not-an-int"}},
+                            {"key": "bad_arr", "value": {"arrayValue": None}},
+                            {"key": "gen_ai.system", "value": {"stringValue": "anthropic"}},
+                            {"key": "gen_ai.usage.prompt_tokens", "value": {"intValue": "420"}},
+                            {"key": "gen_ai.usage.cache_creation_input_tokens", "value": {"intValue": "75"}},
+                        ],
+                    }]
+                }]
+            }]
+        })
         path.write_text(
             "not-json\n"
             "{\"resourceSpans\": null}\n"
-            "{\"resourceSpans\": [{\"scopeSpans\": [{\"spans\": [{\"traceId\": \"x\", \"startTimeUnixNano\": \"bad\", \"attributes\": [\"bad\"]}]}]}]}\n",
+            "{\"resourceSpans\": 123}\n"
+            "{\"resourceSpans\": [{\"scopeSpans\": \"bad\"}]}\n"
+            "{\"resourceSpans\": [{\"scopeSpans\": [{\"spans\": \"bad\"}]}]}\n"
+            + corrupt_anyvalue + "\n",
             encoding="utf-8",
         )
-        with telemetry.span("verify"):
-            pass
+        with telemetry.span("verify") as sp:
+            sp.set("agent_os.score", float("nan"))
         spans = telemetry.read_spans()
-        self.assertGreaterEqual(len(spans), 1)
-        self.assertIn("verify", [s["attributes"]["agent_os.stage"] for s in spans])
+        by_name = {s["name"]: s for s in spans}
+        self.assertIn("verify", by_name)
+        self.assertIn("corrupt", by_name)
+        self.assertIsNone(by_name["corrupt"]["attributes"]["bad_int"])
+        self.assertIsNone(by_name["corrupt"]["attributes"]["bad_arr"])
+        self.assertEqual(by_name["corrupt"]["attributes"]["gen_ai.provider.name"], "anthropic")
+        self.assertEqual(by_name["corrupt"]["attributes"]["gen_ai.usage.input_tokens"], 420)
+        self.assertEqual(by_name["corrupt"]["attributes"]["gen_ai.usage.cache_write_input_tokens"], 75)
+        self.assertIsNone(by_name["verify"]["attributes"]["agent_os.score"])
+        for file_path in self.store.glob("spans-*.jsonl"):
+            self.assertNotIn("NaN", file_path.read_text(encoding="utf-8"))
+
+    def test_multiprocess_large_batch_writes_do_not_interleave(self) -> None:
+        worker_code = (
+            "import os, sys; "
+            "from agent_os import telemetry; "
+            "wid = sys.argv[1]; "
+            "batch = [telemetry.Span('chat', f'chat-{wid}-{i}', None).update({'agent_os.service': 's'*200}).to_otlp() for i in range(15)]; "
+            "assert telemetry.write_otlp_spans(batch, file_date='20261229')"
+        )
+        env = {**os.environ, "PYTHONPATH": str(PROJECT_ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+        procs = [subprocess.Popen([sys.executable, "-c", worker_code, str(i)], env=env) for i in range(4)]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=15), 0)
+        raw_lines = (self.store / "spans-20261229.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(raw_lines), 4)
+        for line in raw_lines:
+            self.assertGreater(len(line), 8192)
+            self.assertIn("resourceSpans", json.loads(line))
+        self.assertEqual(len(telemetry.read_spans()), 60)
 
 
 class OtlpHttpExportTests(TelemetryTestCase):
@@ -228,6 +328,8 @@ class OtlpHttpExportTests(TelemetryTestCase):
             server.server_close()
 
     def test_otlp_http_export_rejects_non_http_and_fails_open_on_unreachable(self) -> None:
+        import ssl
+
         sp = telemetry.Span("verify", "verify", None).set_timing(100, 200, span_id="1" * 16)
         self.assertEqual(sp.span_id, "1" * 16)
         self.assertEqual(sp.end_ns - sp.start_ns, 100)
@@ -238,6 +340,14 @@ class OtlpHttpExportTests(TelemetryTestCase):
             with mock.patch.dict(os.environ, {"AGENT_OS_OTLP_ENDPOINT": "http://127.0.0.1:1/v1/traces"}):
                 with telemetry.span("verify"):
                     pass
+            telemetry.reset_warning_state()
+            with mock.patch("agent_os.telemetry.http.client.HTTPSConnection") as https_cls:
+                https_cls.return_value.getresponse.return_value = mock.MagicMock(status=200, read=lambda: b"")
+                self.assertTrue(telemetry.export_otlp_http([sp.to_otlp()], "https://otel.local:4318/v1/traces"))
+                https_cls.return_value.getresponse.return_value = mock.MagicMock(status=503, read=lambda: b"err")
+                self.assertFalse(telemetry.export_otlp_http([sp.to_otlp()], "https://otel.local:4318/v1/traces"))
+                https_cls.return_value.request.side_effect = ssl.SSLError("cert verify failed")
+                self.assertFalse(telemetry.export_otlp_http([sp.to_otlp()], "https://otel.local:4318/v1/traces"))
         self.assertEqual(len(telemetry.read_spans()), 1)
         self.assertIn("agent-os telemetry", stderr.getvalue())
 
