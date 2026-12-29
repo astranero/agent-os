@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""CLI for inspecting Agent OS step-level telemetry (`trace`, `export`)."""
+"""CLI for inspecting Agent OS step-level telemetry (`trace`, `where`, `ingest`, `export`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from agent_os import telemetry
+
+_SINCE_RE = re.compile(r"^(\d+)([dhms])$", re.IGNORECASE)
+_UNIT_SECONDS: dict[str, int] = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+_WHERE_BY_CHOICES: tuple[str, ...] = ("stage", "category", "service", "lever")
 
 _META_FIELDS: tuple[tuple[str, str], ...] = (
     ("agent_os.failure_category", "cat"), ("error.type", "error"), ("agent_os.service", "svc"),
@@ -195,6 +201,179 @@ def _cmd_ingest(options: argparse.Namespace) -> int:
     return 0
 
 
+def parse_since_seconds(raw: str) -> int | None:
+    """Parse `--since` window (`7d`, `24h`, `30m`, `60s`, or `all`) into seconds."""
+    text = raw.strip().lower()
+    if text == "all":
+        return None
+    match = _SINCE_RE.match(text)
+    if not match:
+        raise ValueError(f"invalid --since duration '{raw}' (expected e.g. 7d, 24h, 30m, 60s, or all)")
+    return int(match.group(1)) * _UNIT_SECONDS[match.group(2)]
+
+
+def _leaf_error_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    errors = [s for s in spans if s.get("status") == "error"]
+    failing_parents = {(s["trace_id"], s["parent_span_id"]) for s in errors if s.get("parent_span_id")}
+    return [s for s in errors if (s["trace_id"], s["span_id"]) not in failing_parents]
+
+
+def _normalize_levers(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        items = sorted(str(item).strip() for item in value if str(item).strip())
+        return "+".join(items) or "(none)"
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return "(none)"
+
+
+def _bucket_key(span: dict[str, Any], by: str) -> str:
+    attrs = span.get("attributes") or {}
+    if by == "category":
+        return str(attrs.get("agent_os.failure_category") or "infra")
+    if by == "service":
+        return str(attrs.get("agent_os.service") or "(unscoped)")
+    if by == "lever":
+        return _normalize_levers(attrs.get("agent_os.levers"))
+    return str(attrs.get("agent_os.stage") or span.get("name") or "(unknown)")
+
+
+def _leaf_llm_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    token_keys = ("gen_ai.usage.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.output_tokens")
+    llm = [
+        s for s in spans
+        if (s.get("attributes") or {}).get("gen_ai.operation.name") == "chat"
+        or any((s.get("attributes") or {}).get(k) is not None for k in token_keys)
+    ]
+    llm_parents = {(s["trace_id"], s["parent_span_id"]) for s in llm if s.get("parent_span_id")}
+    return [s for s in llm if (s["trace_id"], s["span_id"]) not in llm_parents]
+
+
+def _summarize_tokens(spans: list[dict[str, Any]], top: int) -> dict[str, Any]:
+    leaves = _leaf_llm_spans(spans)
+    by_label: dict[str, dict[str, int]] = defaultdict(lambda: {"input": 0, "cache_read": 0, "output": 0, "calls": 0})
+    tot_in = tot_cache = tot_out = 0
+    for sp in leaves:
+        attrs = sp.get("attributes") or {}
+        in_t = int(attrs.get("gen_ai.usage.input_tokens") or 0)
+        cr_t = int(attrs.get("gen_ai.usage.cache_read_input_tokens") or 0)
+        out_t = int(attrs.get("gen_ai.usage.output_tokens") or 0)
+        tot_in, tot_cache, tot_out = tot_in + in_t, tot_cache + cr_t, tot_out + out_t
+        label = str(attrs.get("gen_ai.request.model") or attrs.get("agent_os.stage") or "chat")
+        row = by_label[label]
+        row["input"] += in_t
+        row["cache_read"] += cr_t
+        row["output"] += out_t
+        row["calls"] += 1
+    ranked = sorted(
+        [{"label": k, **v, "total": v["input"] + v["cache_read"] + v["output"]} for k, v in by_label.items()],
+        key=lambda r: (-r["total"], r["label"]),
+    )
+    return {"leaf_calls": len(leaves), "total_input_tokens": tot_in, "total_cache_read_tokens": tot_cache, "total_output_tokens": tot_out, "top": ranked[:top]}
+
+
+def _summarize_slowest(spans: list[dict[str, Any]], top: int) -> list[dict[str, Any]]:
+    stats: dict[str, list[float]] = defaultdict(list)
+    for sp in spans:
+        stage = str((sp.get("attributes") or {}).get("agent_os.stage") or sp.get("name") or "(unknown)")
+        stats[stage].append(float(sp.get("duration_ms") or 0.0))
+    rows = [
+        {"stage": k, "count": len(vals), "total_ms": round(sum(vals), 1), "max_ms": round(max(vals), 1)}
+        for k, vals in stats.items()
+    ]
+    return sorted(rows, key=lambda r: (-r["total_ms"], r["stage"]))[:top]
+
+
+def _build_funnel_rows(
+    spans: list[dict[str, Any]], leaf_errors: list[dict[str, Any]], by: str, top: int
+) -> list[dict[str, Any]]:
+    totals: Counter[str] = Counter(_bucket_key(s, by) for s in (leaf_errors if by == "category" else spans))
+    err_counts: Counter[str] = Counter()
+    reasons: dict[str, Counter[str]] = defaultdict(Counter)
+    for sp in leaf_errors:
+        key = _bucket_key(sp, by)
+        err_counts[key] += 1
+        attrs = sp.get("attributes") or {}
+        reason = str(attrs.get("agent_os.stage") if by == "category" else (attrs.get("agent_os.failure_category") or "infra"))
+        reasons[key][reason] += 1
+    total_err = len(leaf_errors)
+    keys = sorted(err_counts.keys() if err_counts else totals.keys(), key=lambda k: (-err_counts[k], -totals[k], k))
+    rows: list[dict[str, Any]] = []
+    for key in keys[:top]:
+        errs, total = err_counts[key], totals[key]
+        rows.append({
+            "key": key,
+            "failures": errs,
+            "failure_share_pct": round(100.0 * errs / total_err, 1) if total_err else 0.0,
+            "total_spans": total,
+            "fail_rate_pct": round(100.0 * errs / total, 1) if total else 0.0,
+            "top_reasons": [{"reason": r, "count": c} for r, c in reasons[key].most_common(3)],
+        })
+    return rows
+
+
+def build_where_report(
+    spans: list[dict[str, Any]], *, since: str = "7d", by: str = "stage", top: int = 10, now_ns: int | None = None
+) -> dict[str, Any]:
+    """Compute failure funnel, slowest stages, leaf LLM tokens, and wait times."""
+    since_sec = parse_since_seconds(since)
+    ref_ns = time.time_ns() if now_ns is None else now_ns
+    filtered = spans if since_sec is None else [s for s in spans if s["start_ns"] >= ref_ns - since_sec * 1_000_000_000]
+    leaf_errors = _leaf_error_spans(filtered)
+    waits = {
+        k.split(".", 1)[1]: sum(int((s.get("attributes") or {}).get(k) or 0) for s in filtered)
+        for k in _WAIT_KEYS
+    }
+    return {
+        "since": since,
+        "by": by,
+        "total_spans": len(filtered),
+        "total_failures": len(leaf_errors),
+        "funnel": _build_funnel_rows(filtered, leaf_errors, by, top),
+        "slowest_stages": _summarize_slowest(filtered, top),
+        "tokens": _summarize_tokens(filtered, top),
+        "waits_ms": waits,
+    }
+
+
+def render_where_report(report: dict[str, Any]) -> str:
+    """Render a concise terminal failure funnel report."""
+    total_spans, total_err = report["total_spans"], report["total_failures"]
+    if total_spans == 0:
+        return f"No telemetry spans in window (--since {report['since']}): 0 spans."
+    lines = [f"Telemetry failure funnel (--since {report['since']}, --by {report['by']}) | {total_err} failure(s) across {total_spans} span(s)"]
+    if total_err == 0:
+        lines.append("  0 failures recorded.")
+    for row in report["funnel"]:
+        if total_err and row["failures"] == 0:
+            continue
+        why = ", ".join(f"{r['reason']} ({r['count']})" for r in row["top_reasons"])
+        suffix = f"  [{why}]" if why else ""
+        lines.append(f"  {row['failure_share_pct']:5.1f}%  {row['key']:<22} {row['failures']}/{row['total_spans']} failed{suffix}")
+    tok = report["tokens"]
+    if tok["leaf_calls"]:
+        lines.append(f"Leaf LLM tokens ({tok['leaf_calls']} calls): in={tok['total_input_tokens']} cache_read={tok['total_cache_read_tokens']} out={tok['total_output_tokens']}")
+    waits = report["waits_ms"]
+    if any(waits.values()):
+        lines.append(f"Wait time (ms): queue={waits['queue_wait_ms']} lock={waits['lock_wait_ms']} quota={waits['quota_wait_ms']}")
+    return "\n".join(lines)
+
+
+def _cmd_where(options: argparse.Namespace) -> int:
+    try:
+        report = build_where_report(
+            telemetry.read_spans(options.directory), since=options.since, by=options.by, top=options.top
+        )
+    except ValueError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    if options.as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_where_report(report))
+    return 0
+
+
 def build_telemetry_parser() -> argparse.ArgumentParser:
     """Build the `agent-os telemetry` CLI parser."""
     parser = argparse.ArgumentParser(prog="agent-os telemetry", description="Inspect and export Agent OS step-level telemetry.")
@@ -224,6 +403,14 @@ def build_telemetry_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--otlp-endpoint", default=None)
     p_ing.add_argument("--json", action="store_true", dest="as_json")
     p_ing.set_defaults(func=_cmd_ingest)
+
+    p_where = sub.add_parser("where", help="Failure funnel showing which stage fails most often and why")
+    p_where.add_argument("--since", default="7d", help="Time window (e.g. 7d, 24h, 30m, 60s, all)")
+    p_where.add_argument("--by", choices=_WHERE_BY_CHOICES, default="stage")
+    p_where.add_argument("--top", type=int, default=10)
+    p_where.add_argument("--dir", dest="directory", type=Path, default=None)
+    p_where.add_argument("--json", action="store_true", dest="as_json")
+    p_where.set_defaults(func=_cmd_where)
     return parser
 
 
