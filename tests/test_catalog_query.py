@@ -11,7 +11,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from agent_os import catalog_extract as ce, service_catalog as sc  # noqa: E402
+from agent_os import catalog_extract as ce, catalog_query as cq, context_fit as cf, service_catalog as sc  # noqa: E402
 
 ROOT_CAT = (
     "apiVersion: backstage.io/v1alpha1\nkind: System\n"
@@ -112,6 +112,74 @@ class CatalogContractExtractTests(unittest.TestCase):
         self.assertEqual(billing.verify_commands, ("pytest services/billing/tests",))
         self.assertEqual(billing.missing_sections, ())
         self.assertEqual((len(idx.adrs), idx.adrs[0].path, idx.adrs[0].status), (1, ".ai/architecture/adr/001-billing-accounts.md", "accepted"))
+
+
+class CatalogQueryContextPackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        for rel, body in (
+            ("catalog-info.yaml", ROOT_CAT),
+            ("services/accounts/catalog-info.yaml", ACCOUNTS_CAT),
+            ("services/accounts/contracts/openapi.yaml", ACCOUNTS_OPENAPI),
+            ("services/accounts/contracts/accounts.proto", ACCOUNTS_PROTO),
+            ("services/accounts/README.md", make_readme("Manage accounts.", "Postgres accounts.", "pytest services/accounts/tests")),
+            ("services/billing/catalog-info.yaml", BILLING_CAT),
+            ("services/billing/contracts/asyncapi.yaml", BILLING_ASYNCAPI),
+            ("services/billing/README.md", make_readme("Manage billing.", "Postgres invoices.", "pytest services/billing/tests")),
+            ("services/billing/clients/accounts_client.py", "# client\n"),
+            ("services/billing/uv.lock", "# lockfile must not appear\n"),
+            (".ai/architecture/adr/001-billing-accounts.md", "# ADR-001 Billing Boundary\n\n- Status: accepted\n"),
+        ):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(textwrap.dedent(body), encoding="utf-8")
+
+    def test_static_first_context_pack_cache_prefix_stability_and_sections(self) -> None:
+        p1 = cq.query_catalog(self.root, "fetch customer account for billing invoice", service="billing", budget=3000, prefer_bpe=False)
+        p2 = cq.query_catalog(self.root, "update payment retry handling", service="billing", budget=3000, prefer_bpe=False)
+        self.assertIn("--- [CACHE BREAKPOINT] ---", p1.markdown)
+        # Static prefix above breakpoint must be byte-identical across tasks on the same scope
+        self.assertEqual(
+            p1.markdown.split("--- [CACHE BREAKPOINT] ---")[0],
+            p2.markdown.split("--- [CACHE BREAKPOINT] ---")[0],
+        )
+        for heading in (
+            "## Services in Scope", "## Operations & Schemas", "## Events",
+            "## Wiring", "## Affected Consumers", "## ADRs", "## Verify Commands", "## Gaps",
+        ):
+            self.assertIn(heading, p1.markdown)
+        self.assertIn("getAccount", p1.markdown)
+        self.assertIn("services/accounts/contracts/openapi.yaml:5", p1.markdown)
+        self.assertIn("ACCOUNTS_BASE_URL", p1.markdown)
+        self.assertIn("services/billing/clients/accounts_client.py", p1.markdown)
+        self.assertIn("invoicePaid", p1.markdown)
+        self.assertNotIn("uv.lock", p1.markdown)
+        self.assertLessEqual(p1.tokens_used, 3000)
+
+    def test_budget_truncation_uses_accurate_counter_and_gaps_never_invent(self) -> None:
+        tight = cq.query_catalog(self.root, "accounts billing invoice", service="billing", budget=220, prefer_bpe=False)
+        self.assertTrue(tight.truncated)
+        self.assertGreater(tight.omitted_count, 0)
+        self.assertLessEqual(cf.count_tokens(tight.markdown, file_type="markdown", prefer_bpe=False), 220)
+        self.assertIn("## Gaps", tight.markdown)
+
+        missing = cq.query_catalog(self.root, "quantum teleportation", service="ghost-svc", budget=3000, prefer_bpe=False)
+        self.assertEqual(missing.services_in_scope, ())
+        self.assertTrue(any("ghost-svc" in g and "service-contracts" in g for g in missing.gaps))
+        self.assertIn("service-contracts", missing.markdown)
+
+        unmatched = cq.query_catalog(self.root, "zzz_unmatched_feature_xyz", budget=3000, prefer_bpe=False)
+        self.assertEqual(unmatched.services_in_scope, ())
+        self.assertTrue(any("service-contracts" in g for g in unmatched.gaps))
+
+    def test_graph_report_lists_systems_services_and_edges(self) -> None:
+        graph = cq.build_graph_report(self.root)
+        self.assertEqual(graph["edges"], [{"consumer": "billing", "api": "accounts-http", "provider": "accounts"}])
+        md = cq.render_graph_markdown(graph)
+        self.assertIn("billing --[accounts-http]--> accounts", md)
+        self.assertIn("`shop` (microservices)", md)
 
 
 if __name__ == "__main__":
