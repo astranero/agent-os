@@ -35,6 +35,7 @@ class AgentOsCliTests(unittest.TestCase):
             "verify", "audit", "card", "pr", "packet", "hook",
             "claim", "worktree", "watchdog", "status",
             "attempt", "complete", "heartbeat", "abort", "queue",
+            "catalog", "service", "build", "bench",
         ):
             self.assertIn(cmd, help_proc.stdout)
 
@@ -65,6 +66,16 @@ class AgentOsCliTests(unittest.TestCase):
         hook_proc = self._run_module(["hook", "pre-tool", "--format", "antigravity"], stdin_data=hook_payload)
         self.assertEqual(hook_proc.returncode, 0)
         self.assertEqual(json.loads(hook_proc.stdout)["decision"], "deny")
+
+        build_help = self._run_module(["build", "--help"])
+        self.assertEqual(build_help.returncode, 0, build_help.stderr)
+        for sub in ("plan", "next", "record", "status", "run", "integrate", "report", "emit-workflow"):
+            self.assertIn(sub, build_help.stdout)
+
+        bench_help = self._run_module(["bench", "--help"])
+        self.assertEqual(bench_help.returncode, 0, bench_help.stderr)
+        for sub in ("run", "report", "label"):
+            self.assertIn(sub, bench_help.stdout)
 
     def test_cli_init_adopt_and_direct_script_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

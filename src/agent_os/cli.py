@@ -31,6 +31,8 @@ Commands:
     telemetry Inspect step-level trace waterfalls, failure funnels, and OTLP exports
     catalog   Validate, query, and inspect contract-first service catalogs
     service   Scaffold and manage contract-first services
+    build     Plan, run, resume, integrate, and report contract-first service builds
+    bench     Run paired benchmarks and human verifier calibration
 """
 
 from __future__ import annotations
@@ -74,6 +76,8 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "telemetry": "Inspect step-level trace waterfalls, failure funnels, and OTLP exports",
     "catalog": "Validate, query, and inspect contract-first service catalogs",
     "service": "Scaffold and manage contract-first services",
+    "build": "Plan, run, resume, integrate, and report contract-first service builds",
+    "bench": "Run paired benchmarks and human verifier calibration",
 }
 
 
@@ -184,6 +188,16 @@ def _dispatch_queue(rest: list[str]) -> int:
     return int(offpeak_queue.main(rest))
 
 
+def _dispatch_build(rest: list[str]) -> int:
+    from agent_os import service_build
+    return int(service_build.main(rest))
+
+
+def _dispatch_bench(rest: list[str]) -> int:
+    from agent_os import bench
+    return int(bench.main(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -209,6 +223,8 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "catalog": _dispatch_catalog,
     "service": _dispatch_service,
     "queue": _dispatch_queue,
+    "build": _dispatch_build,
+    "bench": _dispatch_bench,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),

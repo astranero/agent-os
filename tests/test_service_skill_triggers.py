@@ -90,6 +90,29 @@ CONTRACT_RETRIEVAL_EVALS: tuple[tuple[str, bool], ...] = (
     ("Promote recurring agent mistakes up the deterministic constraint ladder in harness hardening.", False),
 )
 
+SERVICE_BUILD_EVALS: tuple[tuple[str, bool], ...] = (
+    # 9 Positive prompts (4 direct + 5 realistic paraphrases without naming the skill)
+    ("Run service-build with agent-os build run across our Ready cards using parallel DAG scheduling.", True),
+    ("Use service-build to execute agent-os build plan, run, integrate, and report in strict cost mode.", True),
+    ("Resume our paused card via service-build and agent-os build next with diversified 3-strike retries.", True),
+    ("Run the service-build loop with fail-fast gates and strict cost mode across billing cards.", True),
+    ("Execute our Ready cards through agent-os build run with parallel DAG scheduling and fail-fast gates.", True),
+    ("Plan and run the contract-first service build loop over Ready cards with diversified 3-strike retries.", True),
+    ("Run agent-os build plan and agent-os build next to resume paused Ready cards in strict cost mode.", True),
+    ("Run agent-os build integrate and agent-os build report after executing Ready cards with fail-fast gates.", True),
+    ("Kick off the service build loop in parallel DAG mode over Ready cards and check fail-fast gates.", True),
+    # 9 Negative prompts (near-misses for sibling skills)
+    ("Split this new e-commerce product goal into bounded modular-monolith services with ADRs and contract stubs.", False),
+    ("Evolve our billing OpenAPI 3.1 contract spec using expand-migrate-remove and regenerate typed clients.", False),
+    ("Invoke the read-only contract-retriever subagent to fetch consumed contracts Context Pack with a Gaps section.", False),
+    ("Review this git PR diff for security boundaries, complexity, and test integrity.", False),
+    ("Run a repository-wide multi-pass security and documentation drift review sweep.", False),
+    ("Debug this crash in calc.py with a minimal reproducer and root-cause hypothesis.", False),
+    ("Write a failing unit test first for one calculator helper in RED-GREEN-REFACTOR TDD.", False),
+    ("Audit a third-party MCP plugin for prompt injection and data exfiltration combos.", False),
+    ("Author a new portable agent skill SKILL.md with YAML frontmatter and trigger eval sets.", False),
+)
+
 
 _PAREN_USE_RE = re.compile(r"\(use\s+[^)]+\)", re.IGNORECASE)
 
@@ -223,6 +246,25 @@ class ServiceSkillTriggerTests(unittest.TestCase):
             ),
         )
         self._assert_trigger_eval_set("contract-retrieval", CONTRACT_RETRIEVAL_EVALS)
+
+    def test_service_build_workflow_valid_and_triggers_accurately(self) -> None:
+        self._assert_workflow_basics(
+            "service-build",
+            (
+                "agent-os build plan",
+                "agent-os build run",
+                "agent-os build next",
+                "agent-os build integrate",
+                "agent-os build report",
+                "--parallel 1",
+                "3-strike",
+                "strict",
+                "needs_human",
+                "## Stop-and-Ask boundaries",
+                "## Verification gate",
+            ),
+        )
+        self._assert_trigger_eval_set("service-build", SERVICE_BUILD_EVALS)
 
     def test_global_rules_include_single_conditional_service_catalog_bullet_within_module_ceiling(self) -> None:
         bundle_src = PROJECT_ROOT / "src" / "agent_os" / "plugin_bundle.py"
