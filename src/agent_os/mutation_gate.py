@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import telemetry
+from agent_os import _yaml_fast, telemetry
 
 DEFAULT_MIN_SCORE, DEFAULT_TIMEOUT_S = 0.70, 120
 _PY_EXTS, _JS_EXTS = frozenset({".py"}), frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
@@ -76,7 +76,7 @@ def load_mutation_threshold(repo_root: Path | str) -> float:
     """Read minimum mutation score threshold from `.ai/policies/context-budget.yaml` (default 0.70)."""
     policy = Path(repo_root).expanduser().resolve() / ".ai" / "policies" / "context-budget.yaml"
     try:
-        data = yaml.safe_load(policy.read_text(encoding="utf-8")) if policy.is_file() else None
+        data = _yaml_fast.load_single(policy.read_text(encoding="utf-8")) if policy.is_file() else None
     except (OSError, yaml.YAMLError):
         return DEFAULT_MIN_SCORE
     mut = data.get("mutation") if isinstance(data, dict) and isinstance(data.get("mutation"), dict) else {}

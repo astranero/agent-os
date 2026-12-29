@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import audit_agent_surface, harness_adapters, paths, shell_safety
+from agent_os import _yaml_fast, audit_agent_surface, harness_adapters, paths, shell_safety
 
 SAFE_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -296,7 +296,7 @@ def load_profile_manifest(manifest_path: Path) -> dict[str, Any]:
             f"profile manifest contains live secret material ({live_secret}); use ${{ENV_VAR}} placeholders only"
         )
     try:
-        parsed = yaml.safe_load(raw_text)
+        parsed = _yaml_fast.load_single(raw_text)
     except yaml.YAMLError as error:
         raise ProfileError(f"invalid YAML in '{manifest_path}': {error}") from error
     if not isinstance(parsed, dict):

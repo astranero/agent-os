@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import __version__, plugin_bundle
+from agent_os import __version__, _yaml_fast, plugin_bundle
 from agent_os import validate_constitution as constitution
 from agent_os.harness_templates import AGENTS_END_MARKER, AGENTS_START_MARKER
 
@@ -215,7 +215,7 @@ def render_skill_md(workflow: dict[str, Any]) -> str:
         f"---\nname: {workflow['name']}\ndescription: >-\n  {wrapped_desc}\n---\n\n"
         f"{generated_comment(workflow['source'])}\n\n{workflow['body']}\n"
     )
-    meta = yaml.safe_load(rendered.split("---\n", 2)[1])
+    meta = _yaml_fast.load_single(rendered.split("---\n", 2)[1])
     if not isinstance(meta, dict) or meta.get("name") != workflow["name"]:
         raise CompilationError(f"compiled SKILL.md for '{workflow['name']}' has invalid frontmatter")
     line_count, byte_count = len(rendered.splitlines()), len(rendered.encode("utf-8"))

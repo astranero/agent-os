@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import quota_scheduler, telemetry, validate_card
+from agent_os import _yaml_fast, quota_scheduler, telemetry, validate_card
 from agent_os.merge_queue import MergeOptions, MergeQueue, MergeResult, merge_completed_worktree
 from agent_os.path_leases import paths_overlap
 
@@ -133,7 +133,7 @@ def _extract_fields(card_text: str, sections: Mapping[str, str]) -> dict[str, An
     fm = _FRONT_MATTER_RE.match(normalized)
     if fm:
         try:
-            parsed = yaml.safe_load(fm.group(1))
+            parsed = _yaml_fast.load_single(fm.group(1))
         except yaml.YAMLError as exc:
             raise SchedulerError(f"invalid YAML frontmatter in card: {exc}") from exc
         if isinstance(parsed, dict):

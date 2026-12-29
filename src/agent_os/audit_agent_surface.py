@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import plugin_agents, shell_safety
+from agent_os import _yaml_fast, plugin_agents, shell_safety
 from agent_os.paths import is_within_root, resolve_project_root
 
 ROOT_SURFACE_FILES = (
@@ -290,7 +290,7 @@ def _parse_skill_front_matter(rel_path: str, text: str) -> tuple[dict[str, Any] 
     if not match:
         return None, "", [AuditFinding("HIGH", "skill-compliance", rel_path, 1, "SKILL.md missing YAML frontmatter")]
     try:
-        meta = yaml.safe_load(match.group(1))
+        meta = _yaml_fast.load_single(match.group(1))
     except yaml.YAMLError as error:
         return None, "", [AuditFinding("HIGH", "skill-compliance", rel_path, 1, f"invalid YAML frontmatter: {error}")]
     if not isinstance(meta, dict):

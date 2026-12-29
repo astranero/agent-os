@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import context_fit, paths, service_catalog
+from agent_os import _yaml_fast, context_fit, paths, service_catalog
 from agent_os.service_catalog_schema import H2_HEADING_PATTERN
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
@@ -69,9 +70,12 @@ class EventEntry:
 
 def _rel(path: Path, root: Path) -> str:
     try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
+        return path.relative_to(root).as_posix()
     except ValueError:
-        return path.as_posix()
+        try:
+            return path.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            return path.as_posix()
 
 
 def _mapping_children(node: yaml.Node | None) -> dict[str, tuple[int, yaml.Node]]:
@@ -142,7 +146,7 @@ def _resolve_schema_ref(raw: Any, ctx: _ContractCtx, depth: int = 0) -> Any:
         if not paths.is_within_root(candidate, ctx.root) or not candidate.is_file():
             return raw
         try:
-            target_doc = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+            target_doc = _yaml_fast.load_file_cached(candidate)
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             return raw
         next_base = candidate.parent
@@ -363,8 +367,7 @@ def parse_api_contract(api: service_catalog.ApiRecord, root: Path) -> tuple[list
         ops, schemas = _extract_proto(api.name, text, source)
         return ops, schemas, [], []
     try:
-        doc = yaml.safe_load(text)
-        node = yaml.compose(text, Loader=yaml.SafeLoader)
+        doc, node = _yaml_fast.compose_and_load(text)
     except yaml.YAMLError as err:
         return [], [], [], [f"API '{api.name}' contract '{source}' has invalid YAML ({err}); route to `service-contracts`."]
     if not isinstance(doc, dict):
@@ -449,20 +452,57 @@ def _extract_readme(readme_path: Path | None) -> tuple[dict[str, tuple[int, str,
     return parsed, tuple(s for s in service_catalog.README_REQUIRED_SECTIONS if s not in parsed)
 
 
+def _match_client_file(entry: os.DirEntry[str], root: Path, rel_parts: tuple[str, ...]) -> str | None:
+    if entry.name in context_fit.EXCLUDED_FILE_NAMES:
+        return None
+    p = Path(entry.path)
+    if p.suffix.lower() in context_fit.BINARY_EXTENSIONS:
+        return None
+    if entry.is_symlink() and not p.resolve().is_relative_to(root):
+        return None
+    if any(part in _CLIENT_DIRS for part in rel_parts) or "client" in p.stem.lower():
+        return _rel(p, root)
+    return None
+
+
+def _resolve_client_subdir(entry: os.DirEntry[str], root: Path) -> Path | None:
+    target = Path(entry.path)
+    if not entry.is_symlink():
+        return target
+    resolved = target.resolve()
+    return resolved if resolved.is_relative_to(root) else None
+
+
+def _walk_client_dir(
+    cur_dir: Path, root: Path, rel_parts: tuple[str, ...], found: list[str], visited_dirs: set[Path]
+) -> None:
+    if cur_dir in visited_dirs:
+        return
+    visited_dirs.add(cur_dir)
+    try:
+        entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in context_fit.EXCLUDED_DIR_NAMES:
+            continue
+        if entry.is_dir(follow_symlinks=True):
+            sub = _resolve_client_subdir(entry, root)
+            if sub is not None:
+                _walk_client_dir(sub, root, (*rel_parts, entry.name.lower()), found, visited_dirs)
+            continue
+        if entry.is_file(follow_symlinks=True) and (hit := _match_client_file(entry, root, rel_parts)) is not None:
+            found.append(hit)
+
+
 def _find_client_paths(svc: service_catalog.ServiceRecord, root: Path) -> tuple[str, ...]:
     base = svc.service_dir.resolve()
-    if not base.is_dir() or not paths.is_within_root(base, root):
+    resolved_root = root.resolve()
+    if not base.is_dir() or not base.is_relative_to(resolved_root):
         return ()
     found: list[str] = []
-    for entry in sorted(base.rglob("*")):
-        if not entry.is_file() or not paths.is_within_root(entry, root):
-            continue
-        rel_svc = entry.relative_to(base)
-        if not context_fit.is_excluded_path(rel_svc) and (
-            any(p.lower() in _CLIENT_DIRS for p in rel_svc.parts[:-1]) or "client" in entry.stem.lower()
-        ):
-            found.append(_rel(entry, root))
-    return tuple(found)
+    _walk_client_dir(base, resolved_root, (), found, set())
+    return tuple(sorted(found))
 
 
 def _discover_adrs(root: Path) -> tuple[AdrEntry, ...]:
@@ -499,12 +539,15 @@ def _build_service_detail(svc: service_catalog.ServiceRecord, root: Path) -> Ser
     )
 
 
-def extract_search_index(target: service_catalog.CatalogIndex | service_catalog.Catalog | Path | str) -> CatalogSearchIndex:
-    """Build a deterministic in-memory search index over contracts, READMEs, clients, and ADRs."""
-    index = target if isinstance(target, service_catalog.CatalogIndex) else service_catalog.build_index(target)
+def extract_scoped_search_index(
+    index: service_catalog.CatalogIndex,
+    service_names: tuple[str, ...] | set[str],
+    api_names: tuple[str, ...] | set[str],
+) -> CatalogSearchIndex:
+    """Build a deterministic search index restricted to `service_names` and `api_names`."""
     ops, schemas, events, gaps = [], [], [], []
     api_gaps: dict[str, tuple[str, ...]] = {}
-    for api_name in sorted(index.apis):
+    for api_name in sorted(a for a in api_names if a in index.apis):
         a_ops, a_schemas, a_events, a_gaps = parse_api_contract(index.apis[api_name], index.root)
         ops.extend(a_ops)
         schemas.extend(a_schemas)
@@ -512,5 +555,14 @@ def extract_search_index(target: service_catalog.CatalogIndex | service_catalog.
         gaps.extend(a_gaps)
         if a_gaps:
             api_gaps[api_name] = tuple(a_gaps)
-    details = {name: _build_service_detail(index.services[name], index.root) for name in sorted(index.services)}
+    details = {
+        name: _build_service_detail(index.services[name], index.root)
+        for name in sorted(s for s in service_names if s in index.services)
+    }
     return CatalogSearchIndex(index, tuple(ops), tuple(schemas), tuple(events), details, _discover_adrs(index.root), tuple(gaps), api_gaps)
+
+
+def extract_search_index(target: service_catalog.CatalogIndex | service_catalog.Catalog | Path | str) -> CatalogSearchIndex:
+    """Build a deterministic in-memory search index over contracts, READMEs, clients, and ADRs."""
+    index = target if isinstance(target, service_catalog.CatalogIndex) else service_catalog.build_index(target)
+    return extract_scoped_search_index(index, tuple(index.services), tuple(index.apis))

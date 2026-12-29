@@ -7,15 +7,17 @@ auto-uses `tiktoken` (`o200k_base`) when installed.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import math
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from agent_os import paths, resources, service_catalog, telemetry
+from agent_os import _yaml_fast, paths, resources, service_catalog, telemetry
 
 POLICY_REL_PATH = ".ai/policies/context-budget.yaml"
 SUPPORTED_COUNTING_METHODS: tuple[str, ...] = ("weighted", "bpe")
@@ -121,7 +123,7 @@ def _parse_policy_mapping(raw: dict[str, Any], base: ContextBudgetPolicy) -> Con
 
 def _load_yaml_mapping(text: str, source: str) -> dict[str, Any]:
     try:
-        loaded = yaml.safe_load(text)
+        loaded = _yaml_fast.load_single(text)
     except yaml.YAMLError as err:
         raise ValueError(f"invalid YAML in {source}: {err}") from err
     if loaded is not None and not isinstance(loaded, dict):
@@ -129,15 +131,20 @@ def _load_yaml_mapping(text: str, source: str) -> dict[str, Any]:
     return loaded or {}
 
 
-def load_budget_policy(root: Path | str | None = None) -> ContextBudgetPolicy:
-    """Load context-budget thresholds from `<root>/.ai/policies/context-budget.yaml` or bundled policy."""
+@functools.lru_cache(maxsize=1)
+def _load_bundled_policy() -> ContextBudgetPolicy:
     base = ContextBudgetPolicy()
     try:
-        base = _parse_policy_mapping(
+        return _parse_policy_mapping(
             _load_yaml_mapping(resources.read_bundled_text(POLICY_REL_PATH), f"bundled:{POLICY_REL_PATH}"), base
         )
     except FileNotFoundError:
-        pass
+        return base
+
+
+def load_budget_policy(root: Path | str | None = None) -> ContextBudgetPolicy:
+    """Load context-budget thresholds from `<root>/.ai/policies/context-budget.yaml` or bundled policy."""
+    base = _load_bundled_policy()
     if root is None:
         return base
     resolved_root = Path(root).resolve()
@@ -206,17 +213,20 @@ def count_tokens(
 
 def count_file_tokens(path: Path, *, policy: ContextBudgetPolicy | None = None, prefer_bpe: bool = True) -> int:
     """Count tokens in a UTF-8 text file, returning 0 for binary or unreadable files."""
-    if not path.is_file() or path.suffix.lower() in BINARY_EXTENSIONS:
+    if path.suffix.lower() in BINARY_EXTENSIONS or not path.is_file():
         return 0
     try:
-        with path.open("rb") as handle:
-            head = handle.read(4096)
-            if b"\x00" in head:
-                return 0
-            raw_bytes = head + handle.read()
+        raw_bytes = path.read_bytes()
     except OSError:
         return 0
-    return count_tokens(raw_bytes.decode("utf-8", errors="replace"), path=path, policy=policy, prefer_bpe=prefer_bpe)
+    if not raw_bytes or b"\x00" in raw_bytes[:4096]:
+        return 0
+    cfg = policy or ContextBudgetPolicy()
+    encoder = _get_bpe_encoder(cfg.bpe_encoding) if prefer_bpe else None
+    if encoder is None and raw_bytes.isascii():
+        raw = len(raw_bytes) / cfg.divisor_for(classify_file_type(path))
+        return max(1, math.ceil(raw * cfg.calibration_factor))
+    return count_tokens(raw_bytes.decode("utf-8", errors="replace"), path=path, policy=cfg, prefer_bpe=prefer_bpe)
 
 
 _STATUS_RANK: dict[str, int] = {"green": 0, "amber": 1, "red": 2}
@@ -283,35 +293,96 @@ def _worst_status(statuses: list[str]) -> str:
     return max(statuses, key=lambda s: _STATUS_RANK.get(s, 0), default="green")
 
 
-def _collect_service_files(index: service_catalog.CatalogIndex, svc: service_catalog.ServiceRecord) -> list[Path]:
+def _resolve_entry_in_root(entry: os.DirEntry[str], resolved_root: Path) -> tuple[Path, Path] | None:
+    target = Path(entry.path)
+    if not entry.is_symlink():
+        return target, target
+    resolved = target.resolve()
+    return (resolved, target) if resolved.is_relative_to(resolved_root) else None
+
+
+def _visit_service_entry(
+    entry: os.DirEntry[str], resolved_root: Path, seen: dict[Path, Path], visited_dirs: set[Path]
+) -> None:
+    if entry.name in EXCLUDED_DIR_NAMES:
+        return
+    if entry.is_dir(follow_symlinks=True):
+        pair = _resolve_entry_in_root(entry, resolved_root)
+        if pair is not None:
+            _walk_service_dir(pair[0], resolved_root, seen, visited_dirs)
+        return
+    if not entry.is_file(follow_symlinks=True) or entry.name in EXCLUDED_FILE_NAMES:
+        return
+    pair = _resolve_entry_in_root(entry, resolved_root)
+    if pair is not None and pair[1].suffix.lower() not in BINARY_EXTENSIONS:
+        seen[pair[0]] = pair[1]
+
+
+def _walk_service_dir(
+    cur_dir: Path, resolved_root: Path, seen: dict[Path, Path], visited_dirs: set[Path]
+) -> None:
+    if cur_dir in visited_dirs:
+        return
+    visited_dirs.add(cur_dir)
+    try:
+        entries = list(os.scandir(cur_dir))
+    except OSError:
+        return
+    for entry in entries:
+        _visit_service_entry(entry, resolved_root, seen, visited_dirs)
+
+
+def _collect_service_files(index: service_catalog.CatalogIndex, svc: service_catalog.ServiceRecord) -> dict[Path, Path]:
     seen: dict[Path, Path] = {}
+    resolved_root = index.root.resolve()
     base = svc.service_dir.resolve()
-    if base.is_dir() and paths.is_within_root(base, index.root):
-        for entry in sorted(base.rglob("*")):
-            if entry.is_file() and paths.is_within_root(entry, index.root) and not is_excluded_path(entry.relative_to(base)):
-                seen[entry.resolve()] = entry
+    if base.is_dir() and base.is_relative_to(resolved_root):
+        _walk_service_dir(base, resolved_root, seen, set())
     for api_name in svc.provides_apis:
         api = index.apis.get(api_name)
-        if api and api.definition_path and api.definition_path.is_file() and paths.is_within_root(api.definition_path, index.root):
-            seen[api.definition_path.resolve()] = api.definition_path
-    return sorted(seen.values())
+        if api and api.definition_path and api.definition_path.is_file():
+            resolved = api.definition_path.resolve()
+            if resolved.is_relative_to(resolved_root):
+                seen[resolved] = api.definition_path
+    return seen
+
+
+def _count_surface_path(
+    raw_path: Path | None,
+    resolved_root: Path,
+    seen_files: set[Path],
+    cache: dict[Path, int],
+    policy: ContextBudgetPolicy,
+    prefer_bpe: bool,
+) -> int:
+    if not raw_path or not raw_path.is_file():
+        return 0
+    resolved = raw_path.resolve()
+    if not resolved.is_relative_to(resolved_root) or resolved in seen_files:
+        return 0
+    seen_files.add(resolved)
+    if resolved not in cache:
+        cache[resolved] = count_file_tokens(raw_path, policy=policy, prefer_bpe=prefer_bpe)
+    return cache[resolved]
 
 
 def _count_public_surface(
-    index: service_catalog.CatalogIndex, svc: service_catalog.ServiceRecord, policy: ContextBudgetPolicy, prefer_bpe: bool
+    index: service_catalog.CatalogIndex,
+    svc: service_catalog.ServiceRecord,
+    policy: ContextBudgetPolicy,
+    prefer_bpe: bool,
+    tok_cache: dict[Path, int] | None = None,
 ) -> int:
-    total, seen_files = 0, set()
-    if svc.readme_path and svc.readme_path.is_file() and paths.is_within_root(svc.readme_path, index.root):
-        seen_files.add(svc.readme_path.resolve())
-        total += count_file_tokens(svc.readme_path, policy=policy, prefer_bpe=prefer_bpe)
+    seen_files: set[Path] = set()
+    resolved_root = index.root.resolve()
+    cache = tok_cache if tok_cache is not None else {}
+    total = _count_surface_path(svc.readme_path, resolved_root, seen_files, cache, policy, prefer_bpe)
     for api_name in svc.provides_apis:
         api = index.apis.get(api_name)
         if api is None:
             continue
-        if api.definition_path and api.definition_path.is_file() and paths.is_within_root(api.definition_path, index.root):
-            if (resolved := api.definition_path.resolve()) not in seen_files:
-                seen_files.add(resolved)
-                total += count_file_tokens(api.definition_path, policy=policy, prefer_bpe=prefer_bpe)
+        if api.definition_path and api.definition_path.is_file():
+            total += _count_surface_path(api.definition_path, resolved_root, seen_files, cache, policy, prefer_bpe)
         elif isinstance(api.entity.spec.get("definition"), str):
             total += count_tokens(api.entity.spec["definition"], file_type="structured", policy=policy, prefer_bpe=prefer_bpe)
     return total
@@ -353,11 +424,14 @@ def evaluate_service_fit(
     if (svc := index.services.get(service_name)) is None:
         raise service_catalog.CatalogError(f"unknown service '{service_name}'")
     cfg = policy or load_budget_policy(index.root)
-    files = _collect_service_files(index, svc)
-    counted_files = {f.resolve() for f in files}
-    svc_tokens = sum(count_file_tokens(f, policy=cfg, prefer_bpe=prefer_bpe) for f in files)
-    svc_tokens += _count_external_inline_api_tokens(index, svc, counted_files, cfg, prefer_bpe)
-    pub_tokens = _count_public_surface(index, svc, cfg, prefer_bpe)
+    files_map = _collect_service_files(index, svc)
+    tok_cache: dict[Path, int] = {
+        resolved: count_file_tokens(raw_p, policy=cfg, prefer_bpe=prefer_bpe)
+        for resolved, raw_p in files_map.items()
+    }
+    svc_tokens = sum(tok_cache.values())
+    svc_tokens += _count_external_inline_api_tokens(index, svc, set(files_map), cfg, prefer_bpe)
+    pub_tokens = _count_public_surface(index, svc, cfg, prefer_bpe, tok_cache=tok_cache)
     fan_out, fan_in = len(svc.consumes_apis), len(svc.consumed_by_services)
     ref = ("component", svc.name)
     checks = (
@@ -367,7 +441,7 @@ def evaluate_service_fit(
         _band_finding(ref, "fan_in", fan_in, (cfg.consumed_by_warn, cfg.consumed_by_max), "consumedBy fan-in"),
     )
     findings = tuple(f for f in checks if f is not None)
-    return ServiceFitResult(svc.name, svc.system, _worst_status([f.status for f in findings]), svc_tokens, pub_tokens, len(files), fan_out, fan_in, findings)
+    return ServiceFitResult(svc.name, svc.system, _worst_status([f.status for f in findings]), svc_tokens, pub_tokens, len(files_map), fan_out, fan_in, findings)
 
 
 def _evaluate_system_fit(sys_rec: service_catalog.SystemRecord, cfg: ContextBudgetPolicy) -> SystemFitResult:

@@ -340,6 +340,23 @@ def _fit_to_budget(
     return md, tokens, (omitted > 0 or compact or head_trimmed), omitted, gaps
 
 
+def _resolve_search_index(
+    target: ce.CatalogSearchIndex | service_catalog.CatalogIndex | service_catalog.Catalog | Path | str,
+    service: str | None,
+) -> ce.CatalogSearchIndex:
+    if isinstance(target, ce.CatalogSearchIndex):
+        return target
+    idx = target if isinstance(target, service_catalog.CatalogIndex) else service_catalog.build_index(target)
+    if service is None:
+        return ce.extract_search_index(idx)
+    if service not in idx.services:
+        return ce.extract_scoped_search_index(idx, (), ())
+    svc = idx.services[service]
+    scope_names = (service, *svc.depends_on_services)
+    apis = set(svc.provides_apis) | set(svc.consumes_apis)
+    return ce.extract_scoped_search_index(idx, scope_names, apis)
+
+
 def query_catalog(
     target: ce.CatalogSearchIndex | service_catalog.CatalogIndex | service_catalog.Catalog | Path | str,
     task: str, *, service: str | None = None, budget: int = DEFAULT_BUDGET_TOKENS, prefer_bpe: bool = True,
@@ -347,7 +364,7 @@ def query_catalog(
     """Query a service catalog and build a static-first, budget-bounded Context Pack."""
     if budget <= 0:
         raise ValueError(f"budget must be > 0, got {budget}")
-    search = target if isinstance(target, ce.CatalogSearchIndex) else ce.extract_search_index(target)
+    search = _resolve_search_index(target, service)
     policy = context_fit.load_budget_policy(search.catalog_index.root)
     method = context_fit.active_counter_method(policy, prefer_bpe=prefer_bpe)
     q_terms = _terms(task)
