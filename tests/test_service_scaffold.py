@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,13 @@ class ServiceScaffoldMicroservicesAndCliTests(unittest.TestCase):
         rep = verify_harness.build_verification_report(self.root, no_repo_guard=True)
         by_name = {c["name"]: c for c in rep["checks"]}
         self.assertEqual((by_name["service-catalog"]["status"], rep["overall_status"]), ("PASS", "PASS"))
+
+        if shutil.which("node"):
+            ts_proc = subprocess.run(
+                ["node", "--test", str(self.root / "services/billing/tests/contract/contract.test.ts")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ts_proc.returncode, 0, ts_proc.stdout + ts_proc.stderr)
 
 
 if __name__ == "__main__":

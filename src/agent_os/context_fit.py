@@ -201,10 +201,14 @@ def count_file_tokens(path: Path, *, policy: ContextBudgetPolicy | None = None, 
     if not path.is_file() or path.suffix.lower() in BINARY_EXTENSIONS:
         return 0
     try:
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as handle:
+            head = handle.read(4096)
+            if b"\x00" in head:
+                return 0
+            raw_bytes = head + handle.read()
     except OSError:
         return 0
-    return 0 if b"\x00" in raw_bytes[:4096] else count_tokens(raw_bytes.decode("utf-8", errors="replace"), path=path, policy=policy, prefer_bpe=prefer_bpe)
+    return count_tokens(raw_bytes.decode("utf-8", errors="replace"), path=path, policy=policy, prefer_bpe=prefer_bpe)
 
 
 _STATUS_RANK: dict[str, int] = {"green": 0, "amber": 1, "red": 2}

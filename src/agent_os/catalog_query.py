@@ -296,7 +296,8 @@ def _fit_to_budget(
         tail = "\n".join(_render_dynamic_tail(task, service, f"limit={budget} tokens ({method}, truncated=yes)", gaps)) + "\n"
         static_budget = max(1, budget - context_fit.count_tokens(tail, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe))
         head = md.split(CACHE_BREAKPOINT, 1)[0]
-        md = head[: max(0, int(static_budget * policy.divisor_markdown) - 24)].rstrip() + "\n\n" + tail.lstrip("\n")
+        keep_chars = max(0, int((static_budget * policy.divisor_markdown) / policy.calibration_factor) - 24)
+        md = head[:keep_chars].rstrip() + "\n\n" + tail.lstrip("\n")
         tokens = context_fit.count_tokens(md, file_type="markdown", policy=policy, prefer_bpe=prefer_bpe)
     return md, tokens, (omitted > 0 or compact), omitted, gaps
 
@@ -319,7 +320,11 @@ def query_catalog(
     wiring, verify_cmds, detail_gaps = _collect_wiring_and_verify(search, scope_names)
     affected = _collect_affected_consumers(search.catalog_index, scope_names)
     parse_gaps = [g for g in search.parse_gaps if not apis or any(a in g for a in apis)]
-    draft = _PackDraft(scope_names, ops, schemas, events, adrs, wiring, affected, verify_cmds, list(dict.fromkeys([*scope_gaps, *detail_gaps, *parse_gaps])))
+    missing_api_gaps = [
+        f"API '{a}' referenced by scope service is not defined in catalog-info.yaml; route to `service-contracts`."
+        for a in sorted(apis) if a not in search.catalog_index.apis
+    ]
+    draft = _PackDraft(scope_names, ops, schemas, events, adrs, wiring, affected, verify_cmds, list(dict.fromkeys([*scope_gaps, *detail_gaps, *missing_api_gaps, *parse_gaps])))
     md, tokens_used, truncated, omitted, final_gaps = _fit_to_budget(search, draft, task, service, (budget, policy, prefer_bpe, method))
     return ContextPack(
         task, service, budget, tokens_used, method, truncated, omitted, scope_names,

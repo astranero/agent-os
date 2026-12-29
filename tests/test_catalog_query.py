@@ -179,6 +179,13 @@ class CatalogQueryContextPackTests(unittest.TestCase):
         self.assertEqual(unmatched.services_in_scope, ())
         self.assertTrue(any("service-contracts" in g for g in unmatched.gaps))
 
+        # Unresolved consumed API must surface as an explicit Gap
+        (self.root / "services/billing/catalog-info.yaml").write_text(
+            BILLING_CAT.replace("[accounts-http]", "[accounts-http, payments-missing]"), encoding="utf-8"
+        )
+        unresolved = cq.query_catalog(self.root, "payments", service="billing", budget=3000, prefer_bpe=False)
+        self.assertTrue(any("payments-missing" in g and "service-contracts" in g for g in unresolved.gaps))
+
     def test_graph_report_lists_systems_services_and_edges(self) -> None:
         graph = cq.build_graph_report(self.root)
         self.assertEqual(graph["edges"], [{"consumer": "billing", "api": "accounts-http", "provider": "accounts"}])
