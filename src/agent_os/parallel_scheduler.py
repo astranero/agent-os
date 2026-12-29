@@ -410,6 +410,18 @@ def _extract_wt_and_branch(output: Any) -> tuple[Path | None, str | None]:
     br_val = output.get("branch") if isinstance(output, Mapping) else getattr(output, "branch", None)
     return (Path(str(wt_val)) if wt_val else None), (str(br_val) if br_val else None)
 
+def _fail_worker_card(
+    sp: telemetry.Span, card: CardSpec, exc: Exception, waits: tuple[int, int, int], t0: int
+) -> CardExecutionResult:
+    q_ms, l_ms, qa_ms = waits
+    cat = str(getattr(exc, "failure_category", "") or "infra")
+    status = "paused_quota" if cat == "quota_pause" else "failed"
+    eff_qa = max(qa_ms, 1) if status == "paused_quota" else qa_ms
+    if eff_qa != qa_ms:
+        sp.set("agent_os.quota_wait_ms", eff_qa)
+    sp.fail(cat, error_type=type(exc).__name__, message=str(exc))
+    return CardExecutionResult(card.card_id, status, None, None, str(exc), q_ms, l_ms, eff_qa, (time.monotonic_ns() - t0) / 1e6)
+
 def _execute_one_card(
     card: CardSpec, worker_fn: Callable[[CardSpec], Any], merge_queue: MergeQueue | None,
     waits: tuple[int, int, int], slot_info: tuple[int, int, int],
@@ -426,8 +438,7 @@ def _execute_one_card(
         try:
             output = worker_fn(card)
         except Exception as exc:  # noqa: BLE001
-            sp.fail("infra", error_type=type(exc).__name__, message=str(exc))
-            return CardExecutionResult(card.card_id, "failed", None, None, str(exc), q_ms, l_ms, qa_ms, (time.monotonic_ns() - t0) / 1e6)
+            return _fail_worker_card(sp, card, exc, waits, t0)
         wt, branch = _extract_wt_and_branch(output) if merge_queue is not None else (None, None)
         merge_res = merge_queue.merge(wt, card_id=card.card_id, branch=branch, service=card.service) if (merge_queue and wt) else None
         dur = (time.monotonic_ns() - t0) / 1e6
@@ -479,11 +490,12 @@ class _RunState:
             self.blocked.update(added)
 
     def unresolved(self) -> set[str]:
-        return set(self.plan.cards) - self.completed - self.failed - self.blocked - set(self.running.values())
+        return set(self.plan.cards) - self.completed - self.failed - self.blocked - self.paused - set(self.running.values())
 
     def record_result(self, cid: str, res: CardExecutionResult) -> None:
         self.results[cid] = res
-        (self.completed if res.status == "completed" else self.failed).add(cid)
+        bucket = self.completed if res.status == "completed" else (self.paused if res.status == "paused_quota" else self.failed)
+        bucket.add(cid)
 
     def pause_remaining(self, unresolved: set[str]) -> None:
         now_ns = time.monotonic_ns()
@@ -533,6 +545,15 @@ def _record_wait_states(
     for cid in slot_queued:
         tracker.mark(cid, kind, now_ns)
 
+def _drain_or_pause(state: _RunState, sel: Sequence[str]) -> bool:
+    if not state.running:
+        if not sel and state.paused and (rem := state.unresolved()):
+            state.pause_remaining(rem)
+        return bool(sel)
+    for fut in concurrent.futures.wait(state.running, return_when=concurrent.futures.FIRST_COMPLETED)[0]:
+        state.record_result(state.running.pop(fut), fut.result())
+    return True
+
 def _step_schedule(
     state: _RunState, pool: concurrent.futures.ThreadPoolExecutor, worker_fn: Callable[[CardSpec], Any],
     merge_queue: MergeQueue | None, quota_fn: Callable[[], Any] | None, max_parallel: int,
@@ -550,18 +571,14 @@ def _step_schedule(
         return False
     sel, l_blk, s_q = select_ready_batch(
         state.plan.cards, state.plan.dependencies, completed=state.completed,
-        running=set(state.running.values()), failed=state.failed | state.blocked, max_slots=eff,
+        running=set(state.running.values()), failed=state.failed | state.blocked | state.paused, max_slots=eff,
     )
     now_ns = time.monotonic_ns()
     _record_wait_states(state.tracker, l_blk, s_q, q_slots < max_parallel, now_ns)
     if sel:
         state.max_obs = max(state.max_obs, len(state.running) + len(sel))
         _dispatch_selected(state, pool, sel, worker_fn, merge_queue, (max_parallel, q_slots, now_ns))
-    if not state.running:
-        return bool(sel)
-    for fut in concurrent.futures.wait(state.running, return_when=concurrent.futures.FIRST_COMPLETED)[0]:
-        state.record_result(state.running.pop(fut), fut.result())
-    return True
+    return _drain_or_pause(state, sel)
 
 def run_schedule(
     cards: Sequence[CardSpec], worker_fn: Callable[[CardSpec], Any], *,

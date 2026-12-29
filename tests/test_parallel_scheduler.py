@@ -513,6 +513,27 @@ class ParallelSchedulerTests(unittest.TestCase):
         final_main_files = _git(repo, "ls-tree", "--name-only", "main").stdout.splitlines()
         self.assertTrue({"mp1.txt", "mp2.txt", "mp3.txt"}.issubset(final_main_files))
 
+    def test_worker_quota_pause_exception_preserves_failure_category_and_pauses_dependents(self) -> None:
+        class _QuotaPauseErr(RuntimeError):
+            failure_category = "quota_pause"
+
+        def worker(card: ps.CardSpec) -> str:
+            if card.card_id == "P1":
+                raise _QuotaPauseErr("paused mid-card")
+            return card.card_id
+
+        res = ps.run_schedule(
+            [ps.CardSpec(card_id="P1"), ps.CardSpec(card_id="P2", depends_on=("P1",))],
+            worker, max_parallel=2,
+        )
+        self.assertEqual(res.status, "quota_pause")
+        self.assertEqual(res.paused, ("P1", "P2"))
+        self.assertEqual(res.failed, ())
+        spans = telemetry.read_spans(self.tmp / "telemetry")
+        p1_spans = [s for s in spans if s["attributes"].get("agent_os.card_id") == "P1" and s["attributes"].get("agent_os.stage") == "scheduler.dispatch"]
+        self.assertEqual(len(p1_spans), 1)
+        self.assertEqual(p1_spans[0]["attributes"]["agent_os.failure_category"], "quota_pause")
+
 
 if __name__ == "__main__":
     unittest.main()
