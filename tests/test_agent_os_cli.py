@@ -34,6 +34,7 @@ class AgentOsCliTests(unittest.TestCase):
             "init", "adopt", "setup", "doctor", "profile", "compile",
             "verify", "audit", "card", "pr", "packet", "hook",
             "claim", "worktree", "watchdog", "status",
+            "attempt", "complete", "heartbeat", "abort", "queue",
         ):
             self.assertIn(cmd, help_proc.stdout)
 
@@ -112,6 +113,55 @@ class AgentOsCliTests(unittest.TestCase):
             exp_proc = self._run_module(["profile", "export", "--home", str(fake_home), "--output", str(out_yaml)])
             self.assertEqual(exp_proc.returncode, 0, exp_proc.stdout + exp_proc.stderr)
             self.assertTrue(out_yaml.is_file())
+
+    def test_cli_exposes_coordinator_lifecycle_and_offpeak_queue_subcommands(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            repo = base / "repo"
+            (repo / ".ai" / "policies").mkdir(parents=True)
+            (repo / ".ai" / "policies" / "role-permissions.yaml").write_text(
+                (PROJECT_ROOT / ".ai" / "policies" / "role-permissions.yaml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            card = repo / "pilot-create-account.md"
+            card.write_text(
+                (PROJECT_ROOT / ".ai" / "templates" / "examples" / "pilot-create-account.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            receipt = base / "receipt.md"
+            receipt.write_text("PASS\n", encoding="utf-8")
+            env = dict(
+                os.environ,
+                PYTHONDONTWRITEBYTECODE="1",
+                PYTHONPATH=str(PROJECT_ROOT / "src"),
+                AGENT_OS_STATE_DIR=str(base / "state"),
+                AGENT_OS_TELEMETRY_DIR=str(base / "telemetry"),
+            )
+
+            def run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-m", "agent_os", *args],
+                    capture_output=True, text=True, env=env, cwd=str(PROJECT_ROOT), check=False,
+                )
+
+            self.assertEqual(run_cli(["claim", str(card), "--role", "service-coder", "--root", str(repo)]).returncode, 0)
+            self.assertEqual(run_cli(["heartbeat", "pilot-create-account", "--note", "alive", "--root", str(repo)]).returncode, 0)
+            self.assertEqual(
+                run_cli(["attempt", "pilot-create-account", "--hypothesis", "h1", "--outcome", "pass", "--root", str(repo)]).returncode,
+                0,
+            )
+            self.assertEqual(run_cli(["complete", "pilot-create-account", "--receipt", str(receipt), "--root", str(repo)]).returncode, 0)
+            self.assertEqual(run_cli(["claim", str(card), "--role", "service-coder", "--root", str(repo)]).returncode, 0)
+            self.assertEqual(run_cli(["abort", "pilot-create-account", "--reason", "done", "--root", str(repo)]).returncode, 0)
+
+            q_add = run_cli(["queue", "add", "custom", "--id", "q-cli", "--json", "--", sys.executable, "-c", "print('q')"])
+            self.assertEqual(q_add.returncode, 0, q_add.stdout + q_add.stderr)
+            q_list = run_cli(["queue", "list", "--json"])
+            self.assertEqual(q_list.returncode, 0, q_list.stdout + q_list.stderr)
+            self.assertEqual([item["job_id"] for item in json.loads(q_list.stdout)], ["q-cli"])
+            q_run = run_cli(["queue", "run", "--force", "--json"])
+            self.assertEqual(q_run.returncode, 0, q_run.stdout + q_run.stderr)
+            self.assertEqual(json.loads(q_run.stdout)["executed"][0]["status"], "completed")
 
 
 if __name__ == "__main__":

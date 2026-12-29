@@ -20,9 +20,14 @@ Commands:
     attest    Emit offline-verifiable DSSE / in-toto v1 / SLSA v1.2 Verification Receipt
     verify-receipt  Verify a signed DSSE / in-toto / SLSA v1.2 receipt offline
     claim     Claim a Ready card under role-permissions and optional git worktree
+    attempt   Record a hypothesis attempt against an active card (3-strike cap)
+    complete  Complete an active card run with a verified receipt
+    heartbeat Record a liveness heartbeat for an active card run
+    abort     Abort an active or paused card run and release ownership
     worktree  Create, list, or safely clean isolated git worktrees
     watchdog  Evaluate run liveness and emit Kill-and-Recover escalation packets
     status    Inspect active and historical coordinator runs
+    queue     Add, list, or run local-disk off-peak jobs near quota window reset
     telemetry Inspect step-level trace waterfalls, failure funnels, and OTLP exports
     catalog   Validate, query, and inspect contract-first service catalogs
     service   Scaffold and manage contract-first services
@@ -58,9 +63,14 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "attest": "Emit signed offline-verifiable DSSE / in-toto / SLSA v1.2 Verification Receipt",
     "verify-receipt": "Verify a signed DSSE / in-toto / SLSA v1.2 Verification Receipt offline",
     "claim": "Claim a Ready card for a permitted role with optional worktree",
+    "attempt": "Record a hypothesis attempt on an active card (3-strike cap)",
+    "complete": "Complete an active card run with a Verification Receipt",
+    "heartbeat": "Record a liveness heartbeat on an active card run",
+    "abort": "Abort an active, escalated, or paused card run",
     "worktree": "Create, list, or cleanly remove isolated git worktrees",
     "watchdog": "Classify active run health and emit escalation packets",
     "status": "Show tracked coordinator run ledgers",
+    "queue": "Add, list, or run off-peak jobs when spare quota is near reset",
     "telemetry": "Inspect step-level trace waterfalls, failure funnels, and OTLP exports",
     "catalog": "Validate, query, and inspect contract-first service catalogs",
     "service": "Scaffold and manage contract-first services",
@@ -169,6 +179,11 @@ def _dispatch_service(rest: list[str]) -> int:
     return int(service_scaffold.main(rest))
 
 
+def _dispatch_queue(rest: list[str]) -> int:
+    from agent_os import offpeak_queue
+    return int(offpeak_queue.main(rest))
+
+
 def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
     """Lazily load workflow handlers only when a workflow subcommand is invoked."""
     def _runner(rest: list[str]) -> int:
@@ -193,12 +208,17 @@ DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "telemetry": _dispatch_telemetry,
     "catalog": _dispatch_catalog,
     "service": _dispatch_service,
+    "queue": _dispatch_queue,
     "card": _dispatch_workflow("card"),
     "pr": _dispatch_workflow("pr"),
     "packet": _dispatch_workflow("packet"),
     "patterns": _dispatch_workflow("patterns"),
     "watchdog": _dispatch_workflow("watchdog"),
     "claim": _dispatch_workflow("claim"),
+    "attempt": _dispatch_workflow("attempt"),
+    "complete": _dispatch_workflow("complete"),
+    "heartbeat": _dispatch_workflow("heartbeat"),
+    "abort": _dispatch_workflow("abort"),
     "worktree": _dispatch_workflow("worktree"),
     "status": _dispatch_workflow("status"),
 }
