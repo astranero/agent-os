@@ -213,6 +213,84 @@ class OffpeakQueueTests(unittest.TestCase):
         self.assertEqual(len(timeout_spans), 1)
         self.assertEqual(telemetry.validate_span(timeout_spans[0]), [])
 
+    def test_validation_family_mismatch_runner_crash_and_stale_running_recovery(self) -> None:
+        t0 = datetime(2026, 12, 29, 20, 0, 0, tzinfo=timezone.utc)
+        near = (t0 + timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+        dec_gem = qs.QuotaDecision("allow", "gemini", 80.0, 90.0, 15.0, near, "ok", 4, snapshot=None)
+        dec_probe_fail = qs.QuotaDecision("pause", "gemini", None, None, 15.0, None, "probe_failed", 0, snapshot=None)
+
+        # Family mismatch & probe_failed preservation
+        self.assertEqual(oq.evaluate_offpeak_window(dec_gem, family="claude", now=t0).reason, "family_mismatch")
+        self.assertEqual(oq.evaluate_offpeak_window(dec_probe_fail, family="gemini", now=t0).reason, "probe_failed")
+
+        # Invalid parameters raise QueueError up front (never swallowed into probe_failed or quota_pause)
+        oq.enqueue_job("custom", [sys.executable, "-c", "pass"], job_id="v1", options=oq.EnqueueOptions(now=t0))
+        with self.assertRaises(oq.QueueError):
+            oq.evaluate_offpeak_window(dec_gem, spare_threshold_pct=True, now=t0)  # type: ignore[arg-type]
+        with self.assertRaises(oq.QueueError):
+            oq.run_due_jobs(spare_threshold_pct=150.0, quota_checker=lambda: dec_gem, options=oq.QueueRunOptions(now=t0))
+        with self.assertRaises(oq.QueueError):
+            oq.run_due_jobs(force=True, options=oq.QueueRunOptions(max_jobs=0, now=t0))
+        with self.assertRaises(oq.QueueError):
+            oq.run_due_jobs(force=True, options=oq.QueueRunOptions(timeout_s=-1.0, now=t0))
+
+        # Keyword-only quota_checker works and completed_at >= started_at with injected now
+        def kw_only_checker(*, unused: bool = False) -> qs.QuotaDecision:
+            return dec_gem
+        rep_kw = oq.run_due_jobs(quota_checker=kw_only_checker, options=oq.QueueRunOptions(now=t0))
+        self.assertTrue(rep_kw.eligible)
+        self.assertEqual(len(rep_kw.executed), 1)
+        self.assertGreaterEqual(str(rep_kw.executed[0].completed_at), str(rep_kw.executed[0].started_at))
+
+        # Unexpected runner RuntimeError marks job failed instead of stranding in 'running'
+        oq.enqueue_job("custom", [sys.executable, "-c", "pass"], job_id="crash-1", options=oq.EnqueueOptions(now=t0))
+        def bad_runner(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise RuntimeError("boom")
+        rep_err = oq.run_due_jobs(force=True, options=oq.QueueRunOptions(runner=bad_runner, now=t0))
+        self.assertEqual(rep_err.executed[0].status, "failed")
+        self.assertEqual(oq.list_queue(status="running"), [])
+
+        # Stale 'running' job from crashed worker is automatically reclaimed and executed
+        oq.enqueue_job("custom", [sys.executable, "-c", "print('ok')"], job_id="orphan-1", options=oq.EnqueueOptions(now=t0))
+        self.assertIsNotNone(oq._claim_job(oq.queue_dir(), "orphan-1", oq._fmt_iso(t0)))
+        self.assertEqual(len(oq.list_queue(status="running")), 1)
+        rep_reclaimed = oq.run_due_jobs(force=True, options=oq.QueueRunOptions(now=t0 + timedelta(hours=2)))
+        self.assertEqual([j.job_id for j in rep_reclaimed.executed], ["orphan-1"])
+        self.assertEqual(rep_reclaimed.executed[0].status, "completed")
+
+    def test_multiprocess_flock_prevents_lost_enqueues_and_duplicate_execution(self) -> None:
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(PROJECT_ROOT / "src"))
+        marker_dir = self.tmp / "mp-markers"
+        marker_dir.mkdir()
+        adders = [
+            subprocess.Popen(
+                [sys.executable, "-c",
+                 f"import sys; from agent_os import offpeak_queue as oq; "
+                 f"code = \"from pathlib import Path; Path({str(marker_dir / f'j{i}.log')!r}).open('a').write('x\\\\n')\"; "
+                 f"oq.enqueue_job('custom', [sys.executable, '-c', code], job_id='mp-{i}')"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for i in range(6)
+        ]
+        for proc in adders:
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, out + err)
+        self.assertEqual(len(oq.list_queue(status="pending")), 6)
+
+        runners = [
+            subprocess.Popen(
+                [sys.executable, "-c", "from agent_os import offpeak_queue as oq; oq.run_due_jobs(force=True)"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(4)
+        ]
+        for proc in runners:
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, out + err)
+        self.assertEqual(len(oq.list_queue(status="completed")), 6)
+        for i in range(6):
+            self.assertEqual((marker_dir / f"j{i}.log").read_text(encoding="utf-8").splitlines(), ["x"])
+
 
 if __name__ == "__main__":
     unittest.main()

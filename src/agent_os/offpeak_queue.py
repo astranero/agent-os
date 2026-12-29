@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +69,7 @@ class QueueRunOptions:
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None
     queue_root: Path | None = None
     now: datetime | None = None
+    stale_running_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -99,19 +100,12 @@ class QueuedJob:
         if not isinstance(cmd, list) or not all(isinstance(x, str) for x in cmd):
             raise QueueError("corrupt queue entry: invalid command list")
         return cls(
-            job_id=str(raw["job_id"]),
-            job_type=str(raw["job_type"]),
-            command=tuple(cmd),
-            status=str(raw.get("status") or "pending"),
-            family=str(raw.get("family") or "gemini"),
-            cwd=_opt_str(raw, "cwd"),
-            priority=int(raw.get("priority") or 0),
-            enqueued_at=str(raw.get("enqueued_at") or ""),
-            started_at=_opt_str(raw, "started_at"),
-            completed_at=_opt_str(raw, "completed_at"),
-            returncode=_opt_int(raw, "returncode"),
-            quota_wait_ms=int(raw.get("quota_wait_ms") or 0),
-            duration_ms=int(raw.get("duration_ms") or 0),
+            job_id=str(raw["job_id"]), job_type=str(raw["job_type"]), command=tuple(cmd),
+            status=str(raw.get("status") or "pending"), family=str(raw.get("family") or "gemini"),
+            cwd=_opt_str(raw, "cwd"), priority=int(raw.get("priority") or 0),
+            enqueued_at=str(raw.get("enqueued_at") or ""), started_at=_opt_str(raw, "started_at"),
+            completed_at=_opt_str(raw, "completed_at"), returncode=_opt_int(raw, "returncode"),
+            quota_wait_ms=int(raw.get("quota_wait_ms") or 0), duration_ms=int(raw.get("duration_ms") or 0),
             error=str(raw.get("error") or ""),
         )
 
@@ -137,11 +131,9 @@ class QueueRunReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "eligible": self.eligible,
-            "forced": self.forced,
-            "reason": self.reason,
-            "executed": [job.to_dict() for job in self.executed],
-            "deferred": [job.to_dict() for job in self.deferred],
+            "eligible": self.eligible, "forced": self.forced, "reason": self.reason,
+            "executed": [j.to_dict() for j in self.executed],
+            "deferred": [j.to_dict() for j in self.deferred],
             "quota_wait_ms": self.quota_wait_ms,
         }
 
@@ -281,20 +273,52 @@ def list_queue(*, status: str | None = None, queue_root: Path | None = None) -> 
     return sorted(filtered, key=lambda j: (j.priority, j.enqueued_at, j.job_id))
 
 
+def _is_finite_num(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _validate_window_params(spare_threshold_pct: float, near_reset_minutes: float) -> None:
+    if not _is_finite_num(spare_threshold_pct) or not (0.0 <= spare_threshold_pct <= 100.0):
+        raise QueueError("spare_threshold_pct must be between 0 and 100")
+    if not _is_finite_num(near_reset_minutes) or near_reset_minutes < 0:
+        raise QueueError("near_reset_minutes must be non-negative")
+
+
+def _validate_run_options(opts: QueueRunOptions) -> float:
+    if opts.max_jobs is not None and (isinstance(opts.max_jobs, bool) or not isinstance(opts.max_jobs, int) or opts.max_jobs < 1):
+        raise QueueError("max_jobs must be a positive integer or None")
+    if not _is_finite_num(opts.timeout_s) or opts.timeout_s <= 0:
+        raise QueueError("timeout_s must be a positive finite number")
+    stale = opts.stale_running_seconds
+    if stale is None:
+        return max(float(opts.timeout_s) * 2.0, 1800.0)
+    if not _is_finite_num(stale) or stale < 0:
+        raise QueueError("stale_running_seconds must be a non-negative finite number")
+    return float(stale)
+
+
+def _extract_decision_metrics(
+    decision: quota_scheduler.QuotaDecision, family: str
+) -> tuple[bool, float | None, str | None, str | None]:
+    if decision.snapshot is not None:
+        return _extract_quota_metrics(decision.snapshot, family)
+    if decision.reason == "probe_failed":
+        return True, None, None, "probe_failed"
+    if decision.family.strip().lower() != family:
+        return True, None, None, "family_mismatch"
+    weekly_out = decision.remaining_weekly_pct is not None and decision.remaining_weekly_pct <= 0
+    return (decision.action != "allow" or weekly_out), decision.remaining_5h_pct, decision.reset_at, None
+
+
 def _extract_quota_metrics(
     quota_result: quota_scheduler.QuotaSnapshot | quota_scheduler.QuotaDecision, family: str
-) -> tuple[bool, float | None, str | None]:
+) -> tuple[bool, float | None, str | None, str | None]:
     if isinstance(quota_result, quota_scheduler.QuotaDecision):
-        if quota_result.snapshot is not None:
-            return _extract_quota_metrics(quota_result.snapshot, family)
-        exhausted = quota_result.action != "allow" or (
-            quota_result.remaining_weekly_pct is not None and quota_result.remaining_weekly_pct <= 0
-        )
-        return exhausted, quota_result.remaining_5h_pct, quota_result.reset_at
+        return _extract_decision_metrics(quota_result, family)
     if isinstance(quota_result, quota_scheduler.QuotaSnapshot):
         fh = quota_result.bucket(family, "five_hour")
         rem = None if fh is None or fh.disabled else fh.remaining_pct
-        return quota_result.is_family_exhausted(family), rem, (fh.reset_at if fh else None)
+        return quota_result.is_family_exhausted(family), rem, (fh.reset_at if fh else None), None
     raise QueueError(f"unsupported quota_checker result: {type(quota_result).__name__}")
 
 
@@ -307,12 +331,11 @@ def evaluate_offpeak_window(
     now: datetime | None = None,
 ) -> QuotaWindowStatus:
     """Return whether `family` has spare 5-hour quota close enough to its window reset."""
-    if not math.isfinite(spare_threshold_pct) or not (0.0 <= spare_threshold_pct <= 100.0):
-        raise QueueError("spare_threshold_pct must be between 0 and 100")
-    if not math.isfinite(near_reset_minutes) or near_reset_minutes < 0:
-        raise QueueError("near_reset_minutes must be non-negative")
+    _validate_window_params(spare_threshold_pct, near_reset_minutes)
     fam = family.strip().lower()
-    exhausted, rem_5h, reset_at = _extract_quota_metrics(quota_result, fam)
+    exhausted, rem_5h, reset_at, override_reason = _extract_quota_metrics(quota_result, fam)
+    if override_reason is not None:
+        return QuotaWindowStatus(False, fam, rem_5h, None, reset_at, override_reason)
     if exhausted or rem_5h is None:
         return QuotaWindowStatus(False, fam, rem_5h, None, reset_at, "family_exhausted")
     if rem_5h < spare_threshold_pct:
@@ -328,6 +351,15 @@ def evaluate_offpeak_window(
     return QuotaWindowStatus(True, fam, rem_5h, mins_left, reset_at, "spare_near_reset")
 
 
+def _accepts_positional_arg(fn: Callable[..., Any]) -> bool:
+    pos_kinds = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.VAR_POSITIONAL,
+    )
+    return any(param.kind in pos_kinds for param in inspect.signature(fn).parameters.values())
+
+
 def _probe_family_window(
     quota_checker: Callable[..., Any] | None, family: str, spare_pct: float, near_mins: float, now_dt: datetime
 ) -> QuotaWindowStatus:
@@ -335,10 +367,29 @@ def _probe_family_window(
         if quota_checker is None:
             raw = quota_scheduler.check_quota(family)
         else:
-            raw = quota_checker() if len(inspect.signature(quota_checker).parameters) == 0 else quota_checker(family)
+            raw = quota_checker(family) if _accepts_positional_arg(quota_checker) else quota_checker()
         return evaluate_offpeak_window(raw, family=family, spare_threshold_pct=spare_pct, near_reset_minutes=near_mins, now=now_dt)
+    except QueueError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return QuotaWindowStatus(False, family, None, None, None, f"probe_failed: {exc}")
+
+
+def _reclaim_stale_running(qdir: Path, now_dt: datetime, stale_seconds: float) -> int:
+    reclaimed = 0
+    with _queue_lock(qdir):
+        jobs = _load_jobs(qdir)
+        updated: list[QueuedJob] = []
+        for job in jobs:
+            started = _parse_iso(job.started_at) if job.status == "running" else None
+            if job.status == "running" and (started is None or (now_dt - started).total_seconds() >= stale_seconds):
+                updated.append(QueuedJob(**{**asdict(job), "status": "pending", "started_at": None}))
+                reclaimed += 1
+            else:
+                updated.append(job)
+        if reclaimed:
+            _save_jobs(qdir, updated)
+    return reclaimed
 
 
 def _update_job_record(qdir: Path, updated: QueuedJob) -> None:
@@ -373,8 +424,8 @@ def _run_subprocess(
         return rc, err, ("infra" if rc != 0 else None), ("JobFailed" if rc != 0 else None)
     except subprocess.TimeoutExpired as exc:
         return -1, f"timed out after {timeout_s}s: {exc}", "timeout", "TimeoutExpired"
-    except OSError as exc:
-        return -1, str(exc), "infra", type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 - ensure claimed job is always finalized
+        return -1, str(exc)[:400], "infra", type(exc).__name__
 
 
 def _execute_claimed_job(
@@ -390,10 +441,11 @@ def _execute_claimed_job(
         dur_ms = max(0, int((time.monotonic_ns() - t0) / 1_000_000))
         if cat is not None:
             sp.fail(cat, error_type=err_type, message=err or f"exit {rc}")
+        done_dt = (now_dt + timedelta(milliseconds=dur_ms)) if opts.now is not None else _utc_now()
         final = QueuedJob(
             **{
                 **asdict(job), "status": "completed" if rc == 0 else "failed",
-                "completed_at": _fmt_iso(_utc_now()), "returncode": rc,
+                "completed_at": _fmt_iso(done_dt), "returncode": rc,
                 "quota_wait_ms": q_wait, "duration_ms": dur_ms, "error": err,
             }
         )
@@ -438,7 +490,10 @@ def run_due_jobs(
 ) -> QueueRunReport:
     """Execute pending off-peak jobs only when spare quota is near window reset (or `force=True`)."""
     opts = options or QueueRunOptions()
+    _validate_window_params(spare_threshold_pct, near_reset_minutes)
+    stale_s = _validate_run_options(opts)
     qdir, now_dt = queue_dir(opts.queue_root), _utc_now(opts.now)
+    _reclaim_stale_running(qdir, now_dt, stale_s)
     pending = list_queue(status="pending", queue_root=qdir)
     if not pending:
         with telemetry.span("queue.run") as sp:
