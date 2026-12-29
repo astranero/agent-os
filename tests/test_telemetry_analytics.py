@@ -74,6 +74,50 @@ class TelemetryAnalyticsTests(unittest.TestCase):
             rep_db = telemetry_analytics.build_calibration_report([], mk(40), since="all", use_duckdb=True)
         self.assertEqual((rep_db["engine"], rep_db["buckets"][0]["n"]), ("duckdb", 40))
 
+    def test_leaf_accounting_inherited_attrs_non_card_exclusion_and_nested_ledgers(self) -> None:
+        now = telemetry.time.time_ns()
+        spans = [
+            {"trace_id": "t-cli", "span_id": "cli1", "parent_span_id": "", "start_ns": now - 900, "end_ns": now - 800, "status": "ok", "attributes": {"agent_os.stage": "compile.check"}},
+            {"trace_id": "t1", "span_id": "s1", "parent_span_id": "", "start_ns": now - 500, "end_ns": now, "status": "ok", "attributes": {"agent_os.stage": "invoke_agent", "agent_os.card_id": "CARD-1", "agent_os.attempt": 2, "gen_ai.usage.input_tokens": 99999}},
+            {"trace_id": "t1", "span_id": "s2", "parent_span_id": "s1", "start_ns": now - 450, "end_ns": now - 50, "status": "ok", "attributes": {"agent_os.stage": "execute_step"}},
+            {"trace_id": "t1", "span_id": "s4", "parent_span_id": "s2", "start_ns": now - 200, "end_ns": now - 100, "status": "ok", "attributes": {"agent_os.stage": "chat", "gen_ai.operation.name": "chat", "gen_ai.usage.non_cached_input_tokens": 1000, "gen_ai.usage.cache_read_input_tokens": 4000, "gen_ai.usage.output_tokens": 200, "gen_ai.usage.reasoning_output_tokens": 300}},
+            {"trace_id": "t1", "span_id": "s3", "parent_span_id": "s2", "start_ns": now - 400, "end_ns": now - 300, "status": "ok", "attributes": {"agent_os.stage": "chat", "gen_ai.operation.name": "chat", "gen_ai.usage.non_cached_input_tokens": 500, "gen_ai.usage.cache_read_input_tokens": 1500, "gen_ai.usage.output_tokens": 100}},
+            {"trace_id": "t1", "span_id": "s5", "parent_span_id": "s1", "start_ns": now - 60, "end_ns": now - 50, "status": "ok", "attributes": {"agent_os.stage": "ledger.record", "gen_ai.usage.cache_read_input_tokens": 5500}},
+        ]
+        nested = self.runs / "repo-abc123"
+        nested.mkdir(parents=True)
+        (nested / "CARD-1.json").write_text(json.dumps({"card_id": "CARD-1", "status": "completed", "net_loc": 60, "files_touched": 1, "attempts": [{"number": 2, "outcome": "pass", "timestamp": "2026-12-29T20:00:00Z"}]}), encoding="utf-8")
+        (nested / "OLD-1.json").write_text(json.dumps({"card_id": "OLD-1", "status": "completed", "started_at": "2020-01-01T00:00:00Z", "attempts": [{"number": 1, "outcome": "pass", "timestamp": "2020-01-01T00:30:00Z", "initial_context_tokens": 12000, "peak_context_tokens": 15000}]}), encoding="utf-8")
+        rep = telemetry_analytics.build_calibration_report(spans, None, since="7d", runs_dir=self.runs, use_duckdb=False, now_ns=now)
+        self.assertEqual((rep["attempts_count"], rep["finished_cards"]), (1, 1))
+        self.assertEqual((rep["overall"]["cache_hit_rate"], rep["overall"]["tokens_per_finished_card"]), (round(5500 / 7000, 4), 7600.0))
+        self.assertEqual((rep["buckets"][0]["median_initial_tokens"], rep["buckets"][0]["median_peak_tokens"]), (2000.0, 5000.0))
+
+    def test_render_none_zero_custom_floors_and_duckdb_decimal_nan_safety(self) -> None:
+        from decimal import Decimal
+        pol = self.root / "pol" / ".ai" / "policies" / "context-budget.yaml"
+        pol.parent.mkdir(parents=True)
+        pol.write_text("calibration:\n  min_samples_warn: 12\n  min_samples_recalibrate: 40\n", encoding="utf-8")
+        rep_empty = telemetry_analytics.build_calibration_report([], [], since="all", policy_root=self.root / "pol", use_duckdb=False)
+        rendered = telemetry_analytics.render_calibration_report(rep_empty)
+        self.assertNotIn("n/ax", rendered)
+        self.assertIn("n>=12", rendered)
+        self.assertIn("n>=40", rendered)
+        class DecimalNanConn:
+            def execute(self, sql: str, params: list[object] | None = None) -> DecimalNanConn:
+                self._r = [("unknown", "unknown", Decimal(2), Decimal(1), float("nan"), None, None, Decimal(0), Decimal(0))] if "GROUP BY" in sql else []
+                return self
+            fetchall = lambda self: self._r
+            close = lambda self: None
+        fake_ledger = [{"card_id": "Z-1", "status": "completed", "attempts": [{"number": 1, "outcome": "pass"}]}]
+        with mock.patch.dict(sys.modules, {"duckdb": mock.MagicMock(connect=mock.MagicMock(return_value=DecimalNanConn()))}):
+            rep_dec = telemetry_analytics.build_calibration_report([], fake_ledger, since="all", use_duckdb=True)
+        self.assertIsNone(rep_dec["buckets"][0]["median_initial_tokens"])
+        json.dumps(rep_dec, allow_nan=False)
+        txt = telemetry_analytics.render_calibration_report(rep_dec)
+        self.assertNotIn("n/ax", txt)
+        self.assertIn("tokens/card=0.0", txt)
+
 
 if __name__ == "__main__":
     unittest.main()
