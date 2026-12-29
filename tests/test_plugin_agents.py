@@ -166,6 +166,36 @@ class PluginAgentsTests(unittest.TestCase):
         self.assertIn("deprecated tool 'grep_search'", joined)
         self.assertIn("excludeDefaultComponents: true", joined)
 
+    def test_command_execution_policy_off_roundtrips_yaml11_and_yaml12_while_rejecting_false(self) -> None:
+        raw_unquoted_off = (
+            "---\nname: service-coder\ndescription: Coder with off policy.\n"
+            "tools:\n  - read_file\n  - write_file\n  - finish\n"
+            "mainAgent: true\nsubagent: true\ninheritMcp: false\n"
+            "commandExecutionPolicy: off\n---\n\n# Coder\n"
+        )
+        self.assertEqual(plugin_agents.validate_agent_text(raw_unquoted_off, "service-coder"), [])
+        self._assert_err(
+            raw_unquoted_off.replace("commandExecutionPolicy: off", "commandExecutionPolicy: false"),
+            "service-coder",
+            "commandExecutionPolicy",
+        )
+        spec = plugin_agents.PluginAgentSpec(
+            "service-coder",
+            "Coder with off policy.",
+            ("finish", "read_file", "write_file"),
+            ".ai/subagents/service-coder.md",
+            "# Coder",
+            command_execution_policy="off",
+            structured_output=True,
+        )
+        rendered = plugin_agents.render_plugin_agent_md(spec)
+        self.assertEqual(plugin_agents.validate_agent_text(rendered, "service-coder"), [])
+        # Must ALSO parse as string "off" under standard PyYAML (YAML 1.1) safe_load!
+        self.assertEqual(yaml.safe_load(rendered.split("---\n", 2)[1])["commandExecutionPolicy"], "off")
+        # Ensure global yaml.SafeLoader was never mutated
+        self.assertIs(yaml.safe_load("flag: false")["flag"], False)
+        self.assertIs(yaml.safe_load("flag: off")["flag"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

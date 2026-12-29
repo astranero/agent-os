@@ -47,13 +47,37 @@ class PluginAgentSpec:
     structured_output: bool | None = None
 
 
+class _Yaml12SafeLoader(yaml.SafeLoader):
+    """SafeLoader following YAML 1.2 booleans (only `true`/`false`; `off`/`on` stay strings)."""
+
+    yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:bool"]
+        for ch, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+_Yaml12SafeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
+
+
+def _safe_load_yaml12(raw: str) -> Any:
+    loader = _Yaml12SafeLoader(raw)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
 def _parse_front_matter(text: str) -> tuple[dict[str, Any] | None, str, list[str]]:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     match = FRONT_MATTER_RE.match(normalized)
     if not match:
         return None, "", ["missing YAML frontmatter block (`--- ... ---`)"]
     try:
-        parsed = yaml.safe_load(match.group(1))
+        parsed = _safe_load_yaml12(match.group(1))
     except yaml.YAMLError as error:
         return None, "", [f"invalid YAML frontmatter: {error}"]
     return (parsed, normalized[match.end() :].strip(), []) if isinstance(parsed, dict) else (None, "", ["YAML frontmatter must be a mapping"])
@@ -206,7 +230,8 @@ def render_plugin_agent_md(agent: PluginAgentSpec) -> str:
     """Render one validated subagent spec to Antigravity `plugins/agent-os/agents/<name>.md`."""
     lines = [*_yaml_header(agent.name, agent.description), "tools:", *(f"  - {t}" for t in sorted(agent.tools)), "mainAgent: true", "subagent: true", "inheritMcp: false"]
     if agent.command_execution_policy is not None:
-        lines.append(f"commandExecutionPolicy: {agent.command_execution_policy}")
+        policy_val = '"off"' if agent.command_execution_policy == "off" else agent.command_execution_policy
+        lines.append(f"commandExecutionPolicy: {policy_val}")
     if agent.structured_output is not None:
         lines.append(f"structuredOutput: {'true' if agent.structured_output else 'false'}")
     return "\n".join([*lines, "---", "", compile_renderers.generated_comment(agent.source), "", agent.body.strip(), ""])
