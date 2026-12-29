@@ -174,10 +174,43 @@ class BenchTests(unittest.TestCase):
                 ])
                 self.assertEqual(rc, 0)
 
-        # Also prove generated hidden tests execute cleanly via public run_hidden_test helper
+        # Prove ALL 20 generated hidden tests are valid Python & fail on untouched skeleton,
+        # and pass once the card's behavioral contract is implemented in ws
+        import ast
+        import shutil
+
         fx = bench.load_benchmark_fixture(fx_dir)
-        real_outcome = bench.run_hidden_test(fx.cards[0], fx.workspace_dir, fx.cards[0].hidden_test_path)
-        self.assertTrue(real_outcome.passed)
+        for card in fx.cards:
+            ast.parse(card.hidden_test_path.read_text(encoding="utf-8"))
+        unimpl = bench.run_hidden_test(fx.cards[0], fx.workspace_dir, fx.cards[0].hidden_test_path)
+        self.assertEqual((unimpl.passed, unimpl.failure_category), (False, "holdout_fail"))
+
+        impl_ws = self.root / "impl_ws"
+        shutil.copytree(fx.workspace_dir, impl_ws)
+        (impl_ws / "services" / "accounts" / "src" / "app.py").write_text(
+            "def create_account(email: str) -> dict[str, str]:\n"
+            "    if not email or '@' not in email:\n"
+            "        raise ValueError('invalid email')\n"
+            "    return {'account_id': 'acc-1', 'email': email}\n",
+            encoding="utf-8",
+        )
+        passed_outcome = bench.run_hidden_test(fx.cards[0], impl_ws, fx.cards[0].hidden_test_path)
+        self.assertTrue(passed_outcome.passed, passed_outcome.error)
+        bill03 = next(c for c in fx.cards if c.card_id == "BILL-03")
+        self.assertFalse(bench.run_hidden_test(bill03, impl_ws, bill03.hidden_test_path).passed)
+        (impl_ws / "services" / "billing" / "src" / "tax.py").write_text(
+            "from decimal import Decimal, ROUND_HALF_EVEN\n"
+            "def compute_tax_cents(amount_cents: int, rate: str) -> int:\n"
+            "    r = Decimal(rate)\n"
+            "    if r < 0:\n"
+            "        raise ValueError('negative rate')\n"
+            "    return int((Decimal(amount_cents) * r).quantize(Decimal('1'), rounding=ROUND_HALF_EVEN))\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(bench.run_hidden_test(bill03, impl_ws, bill03.hidden_test_path).passed)
+        empty_ws = self.root / "empty_ws"
+        empty_ws.mkdir()
+        self.assertFalse(bench.run_hidden_test(fx.cards[0], empty_ws, fx.cards[0].hidden_test_path).passed)
 
         with self.assertRaises(bench.BenchError):
             bench.label_verifier_verdict(lbl_path, "ACC-03", "reject", "false_pass")
@@ -196,6 +229,74 @@ class BenchTests(unittest.TestCase):
         rep_spans = [s for s in telemetry.read_spans() if s["attributes"]["agent_os.stage"] == "bench.report"]
         self.assertEqual(len(rep_spans), 1)
         self.assertEqual(telemetry.validate_span(rep_spans[0]), [])
+
+    def test_arm_workspace_isolation_dependency_order_concurrent_labels_and_cli_errors(self) -> None:
+        from agent_os import bench
+
+        fx = bench.generate_benchmark_fixture(self.root / "iso_fx")
+        seen_ws: dict[str, set[str]] = {"A": set(), "B": set()}
+        order: dict[str, list[str]] = {"A": [], "B": []}
+        lock = threading.Lock()
+
+        def make_runner(arm: str):
+            def _run(card: bench.BenchmarkCard, ws: Path, hidden: Path) -> dict[str, object]:
+                marker = ws / f".arm_{arm}.txt"
+                marker.write_text(arm, encoding="utf-8")
+                other = ws / f".arm_{'B' if arm == 'A' else 'A'}.txt"
+                self.assertFalse(other.exists(), "arms must not share workspace")
+                with lock:
+                    seen_ws[arm].add(str(ws))
+                    order[arm].append(card.card_id)
+                return {"passed": True, "strikes": 0, "tokens": 1000, "quota_pct": 0.1, "wall_s": 0.01}
+            return _run
+
+        res = bench.run_benchmark(fx.root, make_runner("A"), make_runner("B"), max_workers=4)
+        self.assertEqual(len(res.outcomes), 40)
+        self.assertNotEqual(seen_ws["A"], seen_ws["B"])
+        self.assertNotIn(str(fx.workspace_dir), seen_ws["A"] | seen_ws["B"])
+        # Dependency ordering respected within each arm (ACC-01 before ACC-02, BILL-01 before BILL-04)
+        for arm in ("A", "B"):
+            self.assertLess(order[arm].index("ACC-01"), order[arm].index("ACC-02"))
+            self.assertLess(order[arm].index("BILL-01"), order[arm].index("BILL-04"))
+
+        # Concurrent label_verifier_verdict writes lose ZERO entries
+        lbl_path = self.root / "concurrent_labels.json"
+        threads = [
+            threading.Thread(target=bench.label_verifier_verdict, args=(lbl_path, f"ACC-{i:02d}", "pass", "agree"))
+            for i in range(20)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(bench.load_verifier_labels(lbl_path)), 20)
+
+        # Validation & CLI error handling return non-zero without raw tracebacks
+        with self.assertRaises(bench.BenchError):
+            bench.wilson_ci(5, 10, z=-1.96)
+        with self.assertRaises(bench.BenchError):
+            bench.label_verifier_verdict(lbl_path, "", "pass", "agree")
+        with self.assertRaises(bench.BenchError):
+            bench.label_verifier_verdict(lbl_path, "ACC-01", "pass", "agree", arm="Z")
+
+        corrupt = self.root / "corrupt.json"
+        corrupt.write_text("{not valid json", encoding="utf-8")
+        err_buf = io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stderr(err_buf):
+            rc_missing = bench.main(["report", "--results", str(self.root / "missing.json")])
+            rc_corrupt = bench.main(["report", "--results", str(corrupt)])
+        self.assertNotEqual(rc_missing, 0)
+        self.assertNotEqual(rc_corrupt, 0)
+        self.assertIn("ERROR:", err_buf.getvalue())
+
+        # Dependency cycle in manifest is rejected instead of deadlocking
+        cyc_fx = bench.generate_benchmark_fixture(self.root / "cyc_fx")
+        manifest = json.loads(cyc_fx.manifest_path.read_text(encoding="utf-8"))
+        manifest["cards"][0]["depends_on"] = ["ACC-02"]
+        cyc_fx.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(bench.BenchError):
+            bench.run_benchmark(cyc_fx.root, make_runner("A"), make_runner("B"), max_workers=2)
 
 
 if __name__ == "__main__":
