@@ -50,6 +50,9 @@ class AttemptTelemetry:
     response_model: str | None = None
     levers: tuple[str, ...] | None = None
     failure_category: str | None = None
+    net_loc: int | None = None
+    files_touched: int | None = None
+    quota_pct_used: float | None = None
 
 
 def utc_now() -> str:
@@ -279,19 +282,27 @@ def _norm_token_count(name: str, value: Any) -> int | None:
     return value
 
 
+def _norm_nonneg_float(name: str, value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise LedgerError(f"invalid {name}: expected non-negative number, got {value!r}")
+    return float(value)
+
+
 def coerce_attempt_telemetry(metrics: AttemptTelemetry | Mapping[str, Any] | None) -> AttemptTelemetry:
     """Normalize optional attempt telemetry dataclass or mapping into `AttemptTelemetry`."""
     if metrics is None:
         return AttemptTelemetry()
-    if isinstance(metrics, AttemptTelemetry):
-        data = asdict(metrics)
-    else:
-        data = dict(metrics)
-    token_keys = ("initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens")
-    tokens = {k: _norm_token_count(k, data.get(k)) for k in token_keys}
+    data = asdict(metrics) if isinstance(metrics, AttemptTelemetry) else dict(metrics)
+    int_keys = ("initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens", "net_loc", "files_touched")
+    ints = {k: _norm_token_count(k, data.get(k)) for k in int_keys}
     str_keys = ("request_model", "response_model", "failure_category")
     strs = {k: (str(data[k]).strip() or None) if data.get(k) is not None else None for k in str_keys}
-    return AttemptTelemetry(**tokens, **strs, levers=_norm_levers(data.get("levers")))
+    return AttemptTelemetry(
+        **ints, **strs, levers=_norm_levers(data.get("levers")),
+        quota_pct_used=_norm_nonneg_float("quota_pct_used", data.get("quota_pct_used")),
+    )
 
 
 def build_attempt_entry(

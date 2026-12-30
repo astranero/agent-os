@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -72,6 +73,11 @@ def _add_ops_subparsers(cmds: Any) -> None:
     p_int.add_argument("--otel-lgtm", action="store_true")
     p_int.add_argument("--compose-file", default=None)
     p_int.add_argument("--health-url", default=None)
+    p_int.add_argument("--inprocess-cmd", default=None, help="Shell-split command to start a monolith/service in-process")
+    p_int.add_argument("--service-url", action="append", default=None, dest="service_urls", help="Per-service URL mapping `service=url` (repeatable)")
+    p_int.add_argument("--auth-header-env", default=None, help="Env var holding `Header: Value` for Schemathesis auth")
+    p_int.add_argument("--state-reset-cmd", default=None, help="Shell-split command to reset DB/state between Arazzo and Schemathesis")
+    p_int.add_argument("--allow-unverified", action="store_true", help="Exit 0 when integration status is UNVERIFIED")
     p_int.add_argument("--timeout", type=int, default=300)
     p_int.add_argument("--json", action="store_true", dest="as_json")
 
@@ -177,13 +183,32 @@ def _cmd_status(opts: argparse.Namespace, root: Path, _runner: Any) -> int:
     return 0
 
 
+def _parse_service_urls(raw: Sequence[str] | None) -> dict[str, str] | None:
+    if not raw:
+        return None
+    mapping: dict[str, str] = {}
+    for entry in raw:
+        name, sep, url = str(entry).partition("=")
+        if not sep or not name.strip() or not url.strip():
+            raise ValueError(f"--service-url expects `service=url`, got {entry!r}")
+        mapping[name.strip()] = url.strip()
+    return mapping
+
+
 def _cmd_integrate(opts: argparse.Namespace, root: Path, _runner: Any) -> int:
-    rec = service_integrate.run_integration(
-        root, otel_lgtm=opts.otel_lgtm, timeout_s=opts.timeout,
-        compose_file=opts.compose_file, health_url=opts.health_url,
+    inproc = shlex.split(opts.inprocess_cmd) if getattr(opts, "inprocess_cmd", None) else None
+    reset_cmd = shlex.split(opts.state_reset_cmd) if getattr(opts, "state_reset_cmd", None) else None
+    svc_urls = _parse_service_urls(getattr(opts, "service_urls", None))
+    i_opts = service_integrate.IntegrationOptions(
+        inprocess_cmd=inproc, health_url=opts.health_url, service_urls=svc_urls,
+        compose_file=opts.compose_file, auth_header_env=getattr(opts, "auth_header_env", None),
+        state_reset_cmd=reset_cmd,
     )
+    rec = service_integrate.run_integration(root, otel_lgtm=opts.otel_lgtm, timeout_s=opts.timeout, options=i_opts)
     print(json.dumps(rec.to_dict(), indent=2) if opts.as_json else f"Integrate: {rec.status} ({rec.topology})")
-    return 0 if rec.status != "FAIL" else 1
+    if rec.status == "PASS" or (rec.status == "UNVERIFIED" and getattr(opts, "allow_unverified", False)):
+        return 0
+    return 1
 
 
 def _cmd_report(opts: argparse.Namespace, root: Path, _runner: Any) -> int:

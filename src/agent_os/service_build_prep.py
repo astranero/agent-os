@@ -530,15 +530,36 @@ def escalate_run_in_ledger(repo_root: Path, ledger_id: str, reason: str) -> dict
     return run
 
 
+def _diff_size_stats(worktree: Path | None, base_ref: str | None) -> tuple[int | None, int | None]:
+    if worktree is None or not worktree.is_dir():
+        return None, None
+    safe_ref = repo_guard_gates.validate_diff_base(base_ref or "HEAD") or "HEAD"
+    proc = git(worktree, "diff", "--numstat", safe_ref, "--")
+    if proc.returncode != 0:
+        return None, None
+    loc, files = 0, 0
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            files += 1
+            loc += (int(parts[0]) if parts[0].isdigit() else 0) + (int(parts[1]) if parts[1].isdigit() else 0)
+    return loc, files
+
+
 def attempt_metrics(
     usage: Mapping[str, Any], levers: tuple[str, ...], failure_cat: str | None = None,
+    *, worktree: Path | None = None, base_ref: str | None = None,
 ) -> run_ledger.AttemptTelemetry:
-    """Build `AttemptTelemetry` from runner usage dict without inventing absent fields."""
+    """Build `AttemptTelemetry` from runner usage dict + optional worktree diff stats without inventing absent fields."""
+    loc, files = _diff_size_stats(worktree, base_ref)
     return run_ledger.AttemptTelemetry(
         initial_context_tokens=usage.get("initial_context_tokens"), peak_context_tokens=usage.get("peak_context_tokens"),
         cache_read_tokens=usage.get("cache_read_tokens"), cache_write_tokens=usage.get("cache_write_tokens"),
         request_model=usage.get("request_model"), response_model=usage.get("response_model"),
         levers=levers, failure_category=failure_cat,
+        net_loc=usage.get("net_loc") if usage.get("net_loc") is not None else loc,
+        files_touched=usage.get("files_touched") if usage.get("files_touched") is not None else files,
+        quota_pct_used=usage.get("quota_pct_used"),
     )
 
 

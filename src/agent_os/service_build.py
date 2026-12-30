@@ -184,7 +184,7 @@ def _record_strike(st: _CardLoopState, attempt: int, fail_cat: str, detail: str,
     try:
         coordinator.record_attempt(
             st.repo_root, st.ledger_id, f"attempt-{attempt}", "fail", detail,
-            metrics=service_build_prep.attempt_metrics(usage, st.active_levers, fail_cat),
+            metrics=service_build_prep.attempt_metrics(usage, st.active_levers, fail_cat, worktree=st.worktree, base_ref=st.base_branch),
         )
         return None
     except coordinator.RetryCapError as exc:
@@ -295,7 +295,10 @@ def _finalize_passing_attempt(
         gate_result=passed.gate_res, review_result=passed.review_res,
         meta={"attempts": attempt, "coder_model": passed.coder_model, "verifier_model": passed.verifier_model, "levers": st.active_levers, "merged_sha": merged_sha},
     )
-    coordinator.record_attempt(st.repo_root, st.ledger_id, f"attempt-{attempt}", "pass", "", metrics=service_build_prep.attempt_metrics(passed.coder_resp.usage, st.active_levers))
+    coordinator.record_attempt(
+        st.repo_root, st.ledger_id, f"attempt-{attempt}", "pass", "",
+        metrics=service_build_prep.attempt_metrics(passed.coder_resp.usage, st.active_levers, worktree=st.worktree, base_ref=st.base_branch),
+    )
     coordinator.complete_run(st.repo_root, st.ledger_id, receipt_path, clean_wt=not cfg.skip_merge)
     return CardBuildOutcome(
         st.card.card_id, st.card.service, "completed", attempts=attempt, worktree_path=str(st.worktree),
