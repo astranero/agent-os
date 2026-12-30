@@ -360,8 +360,8 @@ def query_broker_ifc(
 ) -> tuple[bool, str]:
     """Query the host-side Airlock broker `/ifc/evaluate` endpoint from inside a sandboxed hook."""
     parsed = urllib.parse.urlparse(ifc_url)
-    host = parsed.hostname or "127.0.0.1"
-    if host not in ("127.0.0.1", "localhost"):
+    host = parsed.hostname or ""
+    if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost"):
         raise BrokerPolicyError("Blocked: Airlock IFC broker URL must target localhost.")
     port = parsed.port or 80
     body = json.dumps(dict(request_payload)).encode("utf-8")
@@ -374,9 +374,14 @@ def query_broker_ifc(
             headers={"Content-Type": "application/json", "X-Airlock-Token": token},
         )
         resp = conn.getresponse()
-        data = json.loads(resp.read(MAX_BROKER_BODY).decode("utf-8"))
-        if resp.status != 200 or not isinstance(data, dict):
+        raw = resp.read(MAX_BROKER_BODY)
+        if resp.status != 200:
             raise BrokerPolicyError(f"Blocked: Airlock IFC broker returned HTTP {resp.status}.")
+        data: Any = None
+        with contextlib.suppress(ValueError, UnicodeDecodeError):
+            data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise BrokerPolicyError("Blocked: Airlock IFC broker returned invalid JSON payload.")
         return bool(data.get("allowed", False)), str(data.get("reason") or "")
     finally:
         conn.close()

@@ -25,6 +25,8 @@ def _setup_git_repo(target: Path) -> None:
     """Create a temp git repo populated with canonical `.ai/` governance."""
     shutil.copytree(PROJECT_ROOT / ".ai", target / ".ai")
     subprocess.run(["git", "init", "-b", "main"], cwd=str(target), capture_output=True, check=True)
+    subprocess.run(["git", "config", "maintenance.auto", "false"], cwd=str(target), check=True)
+    subprocess.run(["git", "config", "gc.auto", "0"], cwd=str(target), check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=str(target), check=True)
     subprocess.run(["git", "config", "user.name", "Test Dev"], cwd=str(target), check=True)
     subprocess.run(["git", "add", "."], cwd=str(target), check=True)

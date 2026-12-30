@@ -155,6 +155,58 @@ class TestAirlockCliAndHostEscapeRedTeam(unittest.TestCase):
             self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
             self.assertIn("AIRLOCK_OK", run_proc.stdout)
 
+    def test_broker_ifc_policy_errors_return_fail_closed_denial_in_evaluate_pre_tool(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from agent_os import credential_broker as cb, hook_runtime
+
+        with self.assertRaisesRegex(cb.BrokerPolicyError, "localhost"):
+            cb.query_broker_ifc("http://evil.example:9999/ifc/evaluate", "tok", {})
+        with self.assertRaisesRegex(cb.BrokerPolicyError, "localhost"):
+            cb.query_broker_ifc("ftp://127.0.0.1:9999/ifc/evaluate", "tok", {})
+        with self.assertRaisesRegex(cb.BrokerPolicyError, "localhost"):
+            cb.query_broker_ifc("not-a-url", "tok", {})
+
+        class _ErrorHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(502)
+                self.end_headers()
+                self.wfile.write(b"Bad Gateway")
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _ErrorHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            err_url = f"http://127.0.0.1:{server.server_address[1]}/ifc/evaluate"
+            with self.assertRaisesRegex(cb.BrokerPolicyError, "HTTP 502"):
+                cb.query_broker_ifc(err_url, "tok", {})
+
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                for bad_url, expected_fragment in (
+                    ("http://evil.example:9999/ifc/evaluate", "localhost"),
+                    (err_url, "HTTP 502"),
+                ):
+                    env = {
+                        "AGENT_OS_AIRLOCK_SESSION": "s-err",
+                        "AGENT_OS_AIRLOCK_IFC_URL": bad_url,
+                        "AGENT_OS_AIRLOCK_BROKER_TOKEN": "tok",
+                    }
+                    with mock.patch.dict(os.environ, env, clear=False):
+                        denial = hook_runtime.evaluate_pre_tool(
+                            {"tool_name": "run_command", "tool_input": {"command": "git status"}}, ws,
+                        )
+                    self.assertIsInstance(denial, str)
+                    self.assertIn(expected_fragment, denial or "")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

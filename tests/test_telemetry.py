@@ -351,6 +351,15 @@ class OtlpHttpExportTests(TelemetryTestCase):
         self.assertEqual(len(telemetry.read_spans()), 1)
         self.assertIn("agent-os telemetry", stderr.getvalue())
 
+    def test_parse_iso_ns_handles_valid_and_invalid_inputs(self) -> None:
+        expected_ns = 1_798_606_800_000_000_000  # 2026-12-30T05:00:00Z
+        self.assertEqual(telemetry.parse_iso_ns("2026-12-30T05:00:00Z"), expected_ns)
+        self.assertEqual(telemetry.parse_iso_ns("2026-12-30T05:00:00+00:00"), expected_ns)
+        self.assertEqual(telemetry.parse_iso_ns("2026-12-30T07:00:00+02:00"), expected_ns)
+        self.assertEqual(telemetry.parse_iso_ns("  2026-12-30T05:00:00  "), expected_ns)
+        for bad in (None, "", "   ", 12345, "not-a-timestamp", "2026-13-45T99:00:00Z"):
+            self.assertIsNone(telemetry.parse_iso_ns(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

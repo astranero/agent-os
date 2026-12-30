@@ -236,9 +236,12 @@ def _evaluate_ifc_if_active(
     broker_tok = os.environ.get("AGENT_OS_AIRLOCK_BROKER_TOKEN", "").strip()
     if ifc_url and broker_tok:
         from agent_os import credential_broker
-        allowed, reason = credential_broker.query_broker_ifc(
-            ifc_url, broker_tok, {"session_id": sid, "workspace": str(repo_root), "tool_name": tool_name, "args": args},
-        )
+        try:
+            allowed, reason = credential_broker.query_broker_ifc(
+                ifc_url, broker_tok, {"session_id": sid, "workspace": str(repo_root), "tool_name": tool_name, "args": args},
+            )
+        except credential_broker.BrokerPolicyError as exc:
+            return str(exc)
         return None if allowed else reason
     from agent_os import ifc_store
     decision = ifc_store.evaluate_prospective(sid, repo_root, tool_name, args)
