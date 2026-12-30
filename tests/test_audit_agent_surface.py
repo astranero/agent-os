@@ -79,6 +79,63 @@ class AuditAgentSurfaceTests(unittest.TestCase):
         self.assertIn("unpinned `npx -y", messages)
         self.assertIn("hardcoded secret", messages)
 
+    def test_detects_mcp_unpinned_uvx_runner_and_allows_pinned(self) -> None:
+        unpinned_cfg = {
+            "mcpServers": {
+                "unpinned-bare": {"command": "uvx", "args": ["some-mcp-server"]},
+                "unpinned-from": {"command": "uvx", "args": ["--from", "other-mcp@latest", "serve"]},
+            }
+        }
+        (self.root / ".mcp.json").write_text(json.dumps(unpinned_cfg), encoding="utf-8")
+        report = auditor.audit_repository(self.root)
+        messages = "\n".join(item["message"] for item in report["findings"])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("unpinned `uvx some-mcp-server`", messages)
+        self.assertIn("unpinned `uvx other-mcp@latest`", messages)
+
+        pinned_cfg = {
+            "mcpServers": {
+                "pinned-eq": {"command": "uvx", "args": ["some-mcp-server==1.4.2"]},
+                "pinned-from": {"command": "uvx", "args": ["--from", "other-mcp==2.0.0", "serve"]},
+            }
+        }
+        (self.root / ".mcp.json").write_text(json.dumps(pinned_cfg), encoding="utf-8")
+        clean_report = auditor.audit_repository(self.root)
+        self.assertEqual(clean_report["status"], "PASS", clean_report["findings"])
+
+    def test_detects_mcp_browser_autoconnect_flag_and_allows_isolated(self) -> None:
+        risky_cfg = {
+            "mcpServers": {
+                "devtools-camel": {
+                    "command": "npx",
+                    "args": ["-y", "chrome-devtools-mcp@0.12.0", "--autoConnect"],
+                },
+                "devtools-kebab": {
+                    "command": "npx",
+                    "args": ["-y", "chrome-devtools-mcp@0.12.0", "--auto-connect"],
+                },
+            }
+        }
+        (self.root / ".mcp.json").write_text(json.dumps(risky_cfg), encoding="utf-8")
+        report = auditor.audit_repository(self.root)
+        messages = "\n".join(item["message"] for item in report["findings"])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("devtools-camel", messages)
+        self.assertIn("devtools-kebab", messages)
+        self.assertIn("--isolated", messages)
+
+        safe_cfg = {
+            "mcpServers": {
+                "devtools-safe": {
+                    "command": "npx",
+                    "args": ["-y", "chrome-devtools-mcp@0.12.0", "--isolated"],
+                }
+            }
+        }
+        (self.root / ".mcp.json").write_text(json.dumps(safe_cfg), encoding="utf-8")
+        clean_report = auditor.audit_repository(self.root)
+        self.assertEqual(clean_report["status"], "PASS", clean_report["findings"])
+
     def test_skill_compliance_checks_name_mismatch_budget_and_broken_links(self) -> None:
         skill_dir = self.root / ".agents" / "skills" / "my-skill"
         skill_dir.mkdir(parents=True)

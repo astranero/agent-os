@@ -33,7 +33,11 @@ owner: architect
   linear control flow over clever compression.
 - Comments explain why: a constraint, trade-off, invariant, or surprising
   edge case. They do not restate the next line. Stale comments are removed
-  in the same change that makes them stale.
+  in the same change that makes them stale. Tag intentional MVP bounds with
+  `shortcut: <limit>, <when to upgrade>`.
+- **Chesterton's Fence:** Before simplifying or deleting unusual code, check
+  `git blame` or `git log -S` to understand why it exists; prefer codemods or
+  AST transforms over hand-editing mechanical cleanups exceeding 500 lines.
 
 ## Errors and input
 
@@ -73,9 +77,15 @@ enforces this, and no agent role may commit to a paid service.
 
 ## Dependencies
 
+- Keep trivial glue (`<= 50` LOC) in-house rather than adding obscure
+  micro-packages that expand slopsquatting and supply-chain surface.
 - A new runtime dependency requires the architect's approval on the card, a
-  supply-chain check (slopsquatting, maintenance, vulnerabilities), and a
-  licence check.
+  supply-chain check (slopsquatting, maintenance, bus factor, transitive
+  footprint, OSV/OpenSSF Scorecard vulnerabilities), and a licence check.
+- **Version-grounded APIs:** Before writing code against fast-moving libraries
+  or SDKs, check the exact installed version in lockfiles/manifests and verify
+  unfamiliar APIs against local type definitions or official docs/MCP; flag
+  unverified signatures explicitly instead of guessing from memory.
 - Lockfiles are committed (`uv.lock`, etc.) and direct dependencies are pinned
   to exact versions for applications.
 

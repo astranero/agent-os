@@ -43,6 +43,8 @@ SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FRONT_MATTER_RE = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
 REL_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)\)")
 UNPINNED_NPX_RE = re.compile(r"^(?:[^@\s]+|@[^/\s]+/[^@\s]+)(?:@(?:latest|next|canary|beta|alpha))?$", re.IGNORECASE)
+UNPINNED_UVX_RE = re.compile(r"^[A-Za-z0-9_.\-\[\],]+(?:@(?:latest|next|canary|beta|alpha))?$", re.IGNORECASE)
+BROWSER_AUTOCONNECT_FLAGS = frozenset({"--autoconnect", "--auto-connect"})
 TROJAN_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\u061c\U000e0000-\U000e007f]")
 
 LINE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
@@ -274,19 +276,70 @@ def _has_npx_yes_flag(args: list[str]) -> bool:
     return False
 
 
+def _extract_uvx_packages(args: list[str]) -> list[str]:
+    """Extract target package specifiers from `uvx` arguments."""
+    pkgs: list[str] = []
+    has_from = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("--from", "--with") and idx + 1 < len(args):
+            has_from = has_from or tok == "--from"
+            pkgs.append(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith(("--from=", "--with=")):
+            has_from = has_from or tok.startswith("--from=")
+            pkgs.append(tok.split("=", 1)[1])
+        elif tok in ("-p", "--python", "--index", "--index-url") and idx + 1 < len(args):
+            idx += 2
+            continue
+        elif not tok.startswith("-"):
+            if not has_from:
+                pkgs.append(tok)
+            break
+        idx += 1
+    return pkgs
+
+
+def _audit_mcp_browser_flags(rel_path: str, name: str, args: list[str]) -> list[AuditFinding]:
+    """Flag browser MCP flags that attach to a user's running authenticated profile."""
+    for arg in args:
+        flag = arg.split("=", 1)[0].strip().lower()
+        if flag in BROWSER_AUTOCONNECT_FLAGS:
+            return [
+                AuditFinding(
+                    "HIGH",
+                    "mcp-security",
+                    rel_path,
+                    1,
+                    f"MCP server '{name}' uses `{arg}` (attaches to personal browser profile; use `--isolated` instead)",
+                )
+            ]
+    return []
+
+
 def _audit_mcp_runner(rel_path: str, name: str, entry: dict[str, Any]) -> list[AuditFinding]:
-    """Flag unpinned `npx -y` package execution in an MCP server definition."""
+    """Flag unpinned `npx -y`/`uvx` execution and unsafe browser profile flags in MCP entries."""
     cmd = Path(str(entry.get("command") or "").strip()).name.lower()
     raw_args = entry.get("args") or []
     args = [str(item) for item in raw_args if isinstance(item, (str, int))]
-    if cmd not in ("npx", "npx.cmd") or not _has_npx_yes_flag(args):
-        return []
-    for pkg in _extract_npx_packages(args):
-        if UNPINNED_NPX_RE.match(pkg):
-            return [
-                AuditFinding("HIGH", "mcp-security", rel_path, 1, f"MCP server '{name}' uses unpinned `npx -y {pkg}` (pin exact @version)")
-            ]
-    return []
+    findings = _audit_mcp_browser_flags(rel_path, name, args)
+    if cmd in ("npx", "npx.cmd") and _has_npx_yes_flag(args):
+        for pkg in _extract_npx_packages(args):
+            if UNPINNED_NPX_RE.match(pkg):
+                findings.append(
+                    AuditFinding("HIGH", "mcp-security", rel_path, 1, f"MCP server '{name}' uses unpinned `npx -y {pkg}` (pin exact @version)")
+                )
+                break
+    elif cmd in ("uvx", "uvx.exe"):
+        for pkg in _extract_uvx_packages(args):
+            if UNPINNED_UVX_RE.match(pkg):
+                findings.append(
+                    AuditFinding("HIGH", "mcp-security", rel_path, 1, f"MCP server '{name}' uses unpinned `uvx {pkg}` (pin exact ==version)")
+                )
+                break
+    return findings
 
 
 def audit_mcp_config(rel_path: str, text: str) -> list[AuditFinding]:

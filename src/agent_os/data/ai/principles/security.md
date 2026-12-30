@@ -61,7 +61,9 @@ must be governed as executable code:
 - **Skill, plugin, and MCP supply chain (ASI04, ASI08):** Audit every third-party
   skill, hook, or MCP server statically before enabling it (`skill-security-audit`),
   rejecting exfiltration combos (sensitive local files paired with outbound
-  network sinks) and unpinned rug-pull tool definitions.
+  network sinks), unpinned package runners (`npx -y`, `uvx`), and browser
+  profile-attachment flags (`--autoConnect`) that expose authenticated personal
+  sessions instead of isolated test profiles.
 - **Privilege and blast-radius bounds (ASI03, ASI06, ASI10):** Enforce role
   boundaries from `.ai/policies/role-permissions.yaml`, isolate parallel work
   in dedicated branches or worktrees, and cap automated retries at 3 attempts.

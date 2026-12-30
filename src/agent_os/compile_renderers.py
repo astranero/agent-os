@@ -125,6 +125,7 @@ def agents_md_invariants(rule_count: int) -> list[str]:
         "- **3-Strike Self-Healing Cap:** Test at most 3 distinct hypotheses per failure, then stop and escalate with reproducer, raw output, and `git diff --stat`.",
         "- **Small Batches:** Target <= 300 net LOC and <= 5 files; hard PR ceiling is 400 changed lines (excluding lockfiles & generated files) unless `size/waived` has rationale.",
         "- **Code Bounds:** Functions <= 60 lines (CC <= 12, CogC <= 15), modules <= 600 lines, cohesive classes (`LCOM4 == 1`), list-form `subprocess`, zero secrets.",
+        "- **Version-Grounded APIs:** Check installed lockfile/manifest versions and verify unfamiliar library/SDK APIs against local types or official docs/MCP before coding; flag unverified signatures.",
         f"- **Hard-Forbidden Capabilities (human-only):** {forbidden}.",
         f"- **Constitution Rules Loaded:** {rule_count} active rules in `.ai/principles/constitution.md`.",
     ]

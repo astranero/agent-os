@@ -25,6 +25,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/audit_agent_surface.py
 - **3-Strike Self-Healing Cap:** Test at most 3 distinct hypotheses per failure, then stop and escalate with reproducer, raw output, and `git diff --stat`.
 - **Small Batches:** Target <= 300 net LOC and <= 5 files; hard PR ceiling is 400 changed lines (excluding lockfiles & generated files) unless `size/waived` has rationale.
 - **Code Bounds:** Functions <= 60 lines (CC <= 12, CogC <= 15), modules <= 600 lines, cohesive classes (`LCOM4 == 1`), list-form `subprocess`, zero secrets.
+- **Version-Grounded APIs:** Check installed lockfile/manifest versions and verify unfamiliar library/SDK APIs against local types or official docs/MCP before coding; flag unverified signatures.
 - **Hard-Forbidden Capabilities (human-only):** `approve_own_pull_request`, `commit_to_paid_service`, `disable_security_workflows`, `downgrade_critical_finding`, `merge_pull_request`, `modify_branch_protection`, `suppress_security_finding`.
 - **Constitution Rules Loaded:** 18 active rules in `.ai/principles/constitution.md`.
 

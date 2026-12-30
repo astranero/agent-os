@@ -69,6 +69,9 @@ Match verification rigor to the change surface (Generator ≠ Verifier):
 - Every bug fix starts with a regression test that reproduces the bug.
 - Tests are deterministic: no reliance on wall-clock time, test order,
   shared mutable state, or the public network.
+- Avoid arbitrary `sleep`/`setTimeout` timing guesses in async tests; poll the
+  observable condition with a bounded timeout (document why only when testing
+  real timing intervals such as debounce or throttle behavior).
 
 ## Levels
 

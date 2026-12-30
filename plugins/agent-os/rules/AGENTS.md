@@ -12,6 +12,7 @@ Universal engineering invariants applied across any workspace or coding harness.
 - **3-Strike Debugging Cap:** Test at most 3 distinct hypotheses per failure, then stop and escalate with a minimal reproducer, raw output, ruled-out hypotheses, and `git diff --stat`.
 - **Code Quality & Security (OWASP ASI01-ASI10):** Keep functions `<= 60` lines (CC `<= 12`, CogC `<= 15`), modules `<= 600` lines, cohesive classes (`LCOM4 == 1`), parameterized SQL, list-form `subprocess` (no `shell=True`), zero hardcoded secrets, zero Trojan Source Unicode, and zero remote pipe-to-shell commands.
 - **Reuse-First Order:** Prefer existing code -> proven open-source -> build -> paid (paid requires explicit human approval).
+- **Version-Grounded APIs:** Check installed lockfile/manifest versions and verify unfamiliar library/SDK APIs against local types or official docs/MCP (e.g. Context7) before coding; flag unverified signatures.
 - **Contract-First Services (when building a network backend or repo has `catalog-info.yaml`):** Keep bounded services under `services/<svc>/` with machine-readable contracts (`service-decomposition` / `service-contracts`), retrieve consumed contracts via `contract-retriever` (`contract-retrieval`) instead of reading sibling internals, and enforce `agent-os catalog validate --fit`.
 - **Human-Only Boundaries (`NEVER_GRANTABLE`):** `approve_own_pull_request`, `commit_to_paid_service`, `disable_security_workflows`, `downgrade_critical_finding`, `merge_pull_request`, `modify_branch_protection`, `suppress_security_finding`.
 

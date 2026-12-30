@@ -33,7 +33,10 @@ code with prose confidence.
 | Config / CI / `.ai/` | Schema/constitution validator + `--check` drift check |
 
 Always run the repository's canonical verify commands verbatim so local runs
-match CI. Re-run after even a one-line cleanup edit.
+match CI. Re-run after even a one-line cleanup edit. For live browser
+verification, default to an isolated or ephemeral browser profile (`--isolated`
+or a dedicated test profile — never a personal authenticated browser) and keep
+page JS inspection read-only without reading cookies or storage tokens.
 
 - **Tier B — Independent Fresh-Context Verifier (Required for high-risk or
   multi-file changes):** Whenever a change touches `> 3` source files or
