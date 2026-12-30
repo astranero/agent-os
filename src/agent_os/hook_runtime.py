@@ -254,30 +254,40 @@ def _evaluate_ifc_if_active(
     return None if decision.allowed else decision.reason
 
 
+def _check_shell_pre_tool(args: dict[str, Any], repo_root: Path) -> str | None:
+    from agent_os import shell_safety, shell_safety_rules
+
+    cmd = _first_string_arg(args, COMMAND_ARG_KEYS)
+    if reason := shell_safety.evaluate_command(cmd):
+        return reason
+    role = detect_active_role(repo_root)
+    if role in hook_policy.READ_ONLY_ROLES:
+        return shell_safety_rules.check_read_only_shell_command(role, cmd)
+    return None
+
+
+def _check_write_pre_tool(tool_name: str, args: dict[str, Any], repo_root: Path) -> str | None:
+    role = detect_active_role(repo_root)
+    if not role:
+        return None
+    targets = _extract_target_paths(tool_name, args)
+    if not targets and role in hook_policy.READ_ONLY_ROLES:
+        return f"Blocked write tool '{tool_name}' for read-only role '{role}'."
+    for target_path in targets:
+        if reason := evaluate_role_write(role, target_path, repo_root):
+            return reason
+    return None
+
+
 def evaluate_pre_tool(payload: dict[str, Any], repo_root: Path) -> str | None:
     """Evaluate PreToolUse payload and return a denial reason, or None to allow."""
     tool_name, args = extract_tool_info(payload)
     if tool_name in SHELL_TOOLS:
-        from agent_os import shell_safety, shell_safety_rules
-        cmd = _first_string_arg(args, COMMAND_ARG_KEYS)
-        reason = shell_safety.evaluate_command(cmd)
-        if reason:
+        if reason := _check_shell_pre_tool(args, repo_root):
             return reason
-        role = detect_active_role(repo_root)
-        if role in hook_policy.READ_ONLY_ROLES:
-            ro_reason = shell_safety_rules.check_read_only_shell_command(role, cmd)
-            if ro_reason:
-                return ro_reason
     if _is_write_tool(tool_name):
-        role = detect_active_role(repo_root)
-        if role:
-            targets = _extract_target_paths(tool_name, args)
-            if not targets and role in hook_policy.READ_ONLY_ROLES:
-                return f"Blocked write tool '{tool_name}' for read-only role '{role}'."
-            for target_path in targets:
-                reason = evaluate_role_write(role, target_path, repo_root)
-                if reason:
-                    return reason
+        if reason := _check_write_pre_tool(tool_name, args, repo_root):
+            return reason
     return _evaluate_ifc_if_active(payload, tool_name, args, repo_root) if tool_name else None
 
 

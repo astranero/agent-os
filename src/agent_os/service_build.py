@@ -19,14 +19,15 @@ from agent_os import (
     service_build_gates,
     service_build_prep,
     service_build_runner,
-    service_build_sandbox,
+    service_build_state,
     telemetry,
 )
 
 load_cards = service_build_prep.load_cards
-BuildPlan = service_build_sandbox.BuildPlan
-CardBuildOutcome = service_build_sandbox.CardBuildOutcome
-BuildRunResult = service_build_sandbox.BuildRunResult
+BuildPlan = service_build_state.BuildPlan
+CardBuildOutcome = service_build_state.CardBuildOutcome
+BuildRunResult = service_build_state.BuildRunResult
+_make_build_run_result = service_build_state.make_build_run_result
 
 CONTRARIAN_DIRECTIVE = (
     "Retry Attempt 2 (contrarian): your previous approach failed deterministic/review gates. "
@@ -114,7 +115,7 @@ class _CardLoopState:
     prefix_hashes: list[str] = field(default_factory=list)
     last_digest: cost_policy.GateDigest | None = None
     unverified: list[str] = field(default_factory=list)
-    budget: service_build_sandbox.RunBudgetTracker | None = None
+    budget: service_build_state.RunBudgetTracker | None = None
 
 
 def build_plan(
@@ -168,7 +169,7 @@ def _claim_or_resume(
     repo_root: Path, card: parallel_scheduler.CardSpec, base_branch: str, cfg: BuildConfig,
 ) -> tuple[dict[str, Any], Path]:
     lid = service_build_prep.ledger_card_id(card)
-    return service_build_sandbox.claim_or_resume_card(repo_root, card, lid, base_branch, cfg)
+    return service_build_state.claim_or_resume_card(repo_root, card, lid, base_branch, cfg)
 
 
 def _build_escalation_packet(st: _CardLoopState, reason: str) -> dict[str, Any]:
@@ -244,40 +245,51 @@ def _invoke_coder_turn(
         return resp
 
 
-def _finalize_passing_attempt(
+def _record_merge_strike(
+    st: _CardLoopState, attempt: int, mres: parallel_scheduler.MergeResult, usage: dict[str, Any],
+) -> CardBuildOutcome | None:
+    log_p = st.log_dir / f"attempt{attempt}_merge.log"
+    log_p.parent.mkdir(parents=True, exist_ok=True)
+    log_p.write_text(f"{mres.reason}: {mres.detail}\n", encoding="utf-8")
+    st.last_digest = cost_policy.build_gate_digest("merge_queue", log_p, f"{mres.reason}\n{mres.detail}")
+    fail_cat = mres.failure_category or ("test_fail" if mres.reason == "gate_failed" else "infra")
+    return _record_strike(st, attempt, fail_cat, st.last_digest.summary_text, usage)
+
+
+def _merge_or_commit_passing(
     st: _CardLoopState, attempt: int, passed: _PassedAttempt,
     merge_queue: parallel_scheduler.MergeQueue | None, cfg: BuildConfig,
-) -> CardBuildOutcome | None:
+) -> tuple[str | None, CardBuildOutcome | None]:
     dest_rel = f"services/{st.card.service}/tests/acceptance/{st.card.card_id}" if st.card.service else f"tests/acceptance/{st.card.card_id}"
     ho_promote = (st.holdout_path, dest_rel) if (st.holdout_path is not None and st.holdout_path.is_dir()) else None
     out = passed.coder_resp.structured_output or {}
     summary = str(out.get("progress_note") or out.get("summary") or "Completed.")
-    merged_sha: str | None = None
-    if merge_queue is not None and not cfg.skip_merge:
-        base_gctx = service_build_gates.GateContext(
-            st.worktree, st.card.card_id, st.card.service, attempt, st.base_branch,
-            st.log_dir, st.active_levers, timeout_s=cfg.timeout_gates_s, card_text=st.card_text,
-            touches=tuple(st.card.touches), enforce_file_leases=True, unsafe_no_sandbox=cfg.unsafe_no_sandbox,
-        )
-        reverify = service_build_gates.make_post_rebase_reverify(base_gctx, cfg.gate_hooks)
-        mres = service_build_prep.merge_with_progress(
-            merge_queue, st.worktree, (st.card.card_id, st.card.service, st.run.get("branch"), summary),
-            service_build_gates.append_progress_note, touches=tuple(st.card.touches),
-            holdout_promote=ho_promote, reverify_fn=reverify,
-        )
-        if not mres.merged:
-            log_p = st.log_dir / f"attempt{attempt}_merge.log"
-            log_p.parent.mkdir(parents=True, exist_ok=True)
-            log_p.write_text(f"{mres.reason}: {mres.detail}\n", encoding="utf-8")
-            st.last_digest = cost_policy.build_gate_digest("merge_queue", log_p, f"{mres.reason}\n{mres.detail}")
-            fail_cat = mres.failure_category or ("test_fail" if mres.reason == "gate_failed" else "infra")
-            return _record_strike(st, attempt, fail_cat, st.last_digest.summary_text, passed.coder_resp.usage)
-        merged_sha = mres.merged_sha
-    else:
+    if merge_queue is None or cfg.skip_merge:
         if ho_promote is not None:
             holdout.promote_holdout_tests(ho_promote[0], st.worktree, ho_promote[1])
         service_build_gates.append_progress_note(st.worktree, st.card.service, st.card.card_id, summary)
         service_build_prep.commit_worktree_changes(st.worktree, st.card.card_id, st.card.service)
+        return None, None
+    base_gctx = service_build_gates.GateContext(
+        st.worktree, st.card.card_id, st.card.service, attempt, st.base_branch,
+        st.log_dir, st.active_levers, timeout_s=cfg.timeout_gates_s, card_text=st.card_text,
+        touches=tuple(st.card.touches), enforce_file_leases=True, unsafe_no_sandbox=cfg.unsafe_no_sandbox,
+    )
+    mres = service_build_prep.merge_with_progress(
+        merge_queue, st.worktree, (st.card.card_id, st.card.service, st.run.get("branch"), summary),
+        service_build_gates.append_progress_note, touches=tuple(st.card.touches),
+        holdout_promote=ho_promote, reverify_fn=service_build_gates.make_post_rebase_reverify(base_gctx, cfg.gate_hooks),
+    )
+    return (mres.merged_sha, None) if mres.merged else (None, _record_merge_strike(st, attempt, mres, passed.coder_resp.usage))
+
+
+def _finalize_passing_attempt(
+    st: _CardLoopState, attempt: int, passed: _PassedAttempt,
+    merge_queue: parallel_scheduler.MergeQueue | None, cfg: BuildConfig,
+) -> CardBuildOutcome | None:
+    merged_sha, strike_out = _merge_or_commit_passing(st, attempt, passed, merge_queue, cfg)
+    if strike_out is not None:
+        return strike_out
     receipt_path = service_build_gates.write_verification_receipt(
         st.log_dir / "verification-receipt.md", card_id=st.card.card_id, service=st.card.service,
         gate_result=passed.gate_res, review_result=passed.review_res,
@@ -371,23 +383,39 @@ def _run_gates_and_review(
     return _PassedAttempt(coder_route.model, v_route.model, gate_res, rev_res, c_resp), None
 
 
+def _pause_blocked_coder(
+    st: _CardLoopState, c_route: quota_scheduler.ModelRoute, cfg: BuildConfig,
+) -> CardBuildOutcome:
+    fb = st.routing_policy["roles"]["service-coder"].get("attempt_3_fallback") or {}
+    alt_fam = str(fb.get("family") or c_route.family)
+    reset_at = service_build_prep.family_reset_at(st.quota_snap, alt_fam) or service_build_prep.family_reset_at(st.quota_snap, c_route.family)
+    return _pause_for_quota(st.repo_root, st.card, reset_at, cfg, c_route.reason or "quota_exhausted")
+
+
+def _prepare_attempt_route(
+    st: _CardLoopState, attempt: int, cfg: BuildConfig,
+) -> tuple[quota_scheduler.ModelRoute | None, CardBuildOutcome | None]:
+    if st.budget is not None and (b_err := st.budget.exceeded_reason()):
+        return None, _budget_escalate(st, attempt - 1, b_err)
+    if attempt > 1:
+        q_dec = _refresh_quota_snap(st, cfg)
+        if q_dec.action == "pause":
+            return None, _pause_for_quota(st.repo_root, st.card, q_dec.reset_at, cfg, q_dec.reason)
+    c_route = quota_scheduler.route_model("service-coder", attempt=attempt, snapshot=st.quota_snap, policy=st.routing_policy)
+    if c_route.blocked or (attempt >= 3 and c_route.cross_family_unavailable):
+        return None, _pause_blocked_coder(st, c_route, cfg)
+    if attempt > 1:
+        service_build_prep.reset_worktree_for_retry(st.repo_root, st.worktree, st.base_branch, st.run)
+    return c_route, None
+
+
 def _run_one_attempt(
     st: _CardLoopState, attempt: int, runner: service_build_runner.BuildRunner,
     merge_queue: parallel_scheduler.MergeQueue | None, cfg: BuildConfig,
 ) -> CardBuildOutcome | None:
-    if st.budget is not None and (b_err := st.budget.exceeded_reason()):
-        return _budget_escalate(st, attempt - 1, b_err)
-    if attempt > 1:
-        q_dec = _refresh_quota_snap(st, cfg)
-        if q_dec.action == "pause":
-            return _pause_for_quota(st.repo_root, st.card, q_dec.reset_at, cfg, q_dec.reason)
-    c_route = quota_scheduler.route_model("service-coder", attempt=attempt, snapshot=st.quota_snap, policy=st.routing_policy)
-    if c_route.blocked or (attempt >= 3 and c_route.cross_family_unavailable):
-        alt_fam = str((st.routing_policy["roles"]["service-coder"].get("attempt_3_fallback") or {}).get("family") or c_route.family)
-        reset_at = service_build_prep.family_reset_at(st.quota_snap, alt_fam) or service_build_prep.family_reset_at(st.quota_snap, c_route.family)
-        return _pause_for_quota(st.repo_root, st.card, reset_at, cfg, c_route.reason or "quota_exhausted")
-    if attempt > 1:
-        service_build_prep.reset_worktree_for_retry(st.repo_root, st.worktree, st.base_branch, st.run)
+    c_route, stop = _prepare_attempt_route(st, attempt, cfg)
+    if c_route is None:
+        return stop
     with telemetry.span("build.attempt", card_id=st.card.card_id, service=st.card.service, attempt=attempt, role=cfg.role, model_family=c_route.family, levers=list(st.active_levers)):
         c_resp = _invoke_coder_turn(st, attempt, c_route, runner, cfg)
         if st.budget is not None and (b_err := st.budget.exceeded_reason()):
@@ -395,14 +423,12 @@ def _run_one_attempt(
         if _coder_needs_human(c_resp) or not c_resp.ok:
             return _handle_coder_failure(st, attempt, c_resp)
         passed, stop_out = _run_gates_and_review(st, attempt, c_route, c_resp, runner, cfg)
-        if passed is None:
-            return stop_out
-        return _finalize_passing_attempt(st, attempt, passed, merge_queue, cfg)
+        return stop_out if passed is None else _finalize_passing_attempt(st, attempt, passed, merge_queue, cfg)
 
 
 def _init_loop_state(
     repo_root: Path, card: parallel_scheduler.CardSpec, base_branch: str, levers: tuple[str, ...],
-    cfg: BuildConfig, budget: service_build_sandbox.RunBudgetTracker | None = None,
+    cfg: BuildConfig, budget: service_build_state.RunBudgetTracker | None = None,
 ) -> tuple[_CardLoopState | None, CardBuildOutcome | None]:
     r_policy = quota_scheduler.load_routing_policy(repo_root=repo_root)
     prim_fam = str(r_policy["roles"]["service-coder"]["primary"]["family"])
@@ -450,7 +476,7 @@ def _enforce_fit_report(plan: BuildPlan, cfg: BuildConfig) -> None:
 def run_card_lifecycle(
     root: Path | str, card: parallel_scheduler.CardSpec, runner: service_build_runner.BuildRunner,
     *, config: BuildConfig | None = None, merge_queue: parallel_scheduler.MergeQueue | None = None,
-    budget_tracker: service_build_sandbox.RunBudgetTracker | None = None,
+    budget_tracker: service_build_state.RunBudgetTracker | None = None,
 ) -> CardBuildOutcome:
     """Execute the full deterministic per-card build loop with 3-strike diversified ladder."""
     cfg, repo_root = config or BuildConfig(), Path(root).resolve()
@@ -459,10 +485,7 @@ def run_card_lifecycle(
     existing = run_ledger.load_run(repo_root, service_build_prep.ledger_card_id(card))
     if (terminal := _existing_terminal_outcome(existing, card)) is not None:
         return terminal
-    eff_budget = budget_tracker or (
-        service_build_sandbox.RunBudgetTracker(cfg.max_wall_seconds, cfg.max_tokens)
-        if (cfg.max_wall_seconds is not None or cfg.max_tokens is not None) else None
-    )
+    eff_budget = service_build_state.resolve_budget(cfg, budget_tracker)
     if eff_budget is not None and (b_err := eff_budget.exceeded_reason()):
         return CardBuildOutcome(card.card_id, card.service, "escalated", needs_human=True, failure_category="budget_exceeded", error=b_err)
     with telemetry.span("build.card", card_id=card.card_id, service=card.service, levers=list(levers)):
@@ -481,21 +504,6 @@ def run_card_lifecycle(
         )
 
 
-def _derive_run_status(paused: tuple[str, ...], escalated: tuple[str, ...], failed: tuple[str, ...]) -> str:
-    return "quota_pause" if paused else ("escalated" if escalated else ("failed" if failed else "completed"))
-
-
-def _make_build_run_result(
-    outcomes: dict[str, CardBuildOutcome], sched_res: parallel_scheduler.ScheduleRunResult, warnings: tuple[str, ...],
-) -> BuildRunResult:
-    by_status = lambda s: tuple(sorted(cid for cid, o in outcomes.items() if o.status == s))
-    completed, escalated, paused = by_status("completed"), by_status("escalated"), tuple(sorted({*by_status("quota_pause"), *sched_res.paused}))
-    failed = tuple(sorted({*by_status("failed"), *(c for c in sched_res.failed if c not in escalated and c not in paused)}))
-    blocked = tuple(sorted(sched_res.blocked))
-    needs_human = bool(escalated) or any(o.needs_human for o in outcomes.values())
-    return BuildRunResult(_derive_run_status(paused, escalated, failed), completed, escalated, paused, failed, blocked, needs_human, outcomes, sched_res, warnings)
-
-
 def run_build(
     root: Path | str,
     cards_dir: Path | str | None = None,
@@ -509,7 +517,7 @@ def run_build(
     service_build_prep.resolve_active_levers(repo_root, None, cfg.requested_levers, cfg.cost_mode)
     eff_runner = runner or service_build_runner.resolve_runner(cfg.runner, unsafe_no_sandbox=cfg.unsafe_no_sandbox, max_budget_usd=cfg.max_budget_usd)
     q_provider = cfg.quota_provider or quota_scheduler.resolve_quota_provider(cfg.runner, max_budget_usd=cfg.max_budget_usd)
-    budget = service_build_sandbox.RunBudgetTracker(cfg.max_wall_seconds, cfg.max_tokens) if (cfg.max_wall_seconds is not None or cfg.max_tokens is not None) else None
+    budget = service_build_state.resolve_budget(cfg)
     with telemetry.span("build.run") as sp:
         plan = build_plan(repo_root, cards_dir or cfg.cards_dir, config=cfg)
         _enforce_fit_report(plan, cfg)
@@ -537,7 +545,7 @@ def run_build(
             list(plan.schedule.cards.values()), _worker, max_parallel=eff_par,
             quota_fn=sched_quota, completed_ids=plan.completed_ids,
         )
-        res = _make_build_run_result(outcomes, sched_res, plan.warnings)
+        res = service_build_state.make_build_run_result(outcomes, sched_res, plan.warnings)
         sp.update({"agent_os.completed_cards": len(res.completed), "agent_os.paused_cards": len(res.paused), "agent_os.escalated_cards": len(res.escalated)})
         return res
 

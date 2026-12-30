@@ -442,6 +442,30 @@ def _error_result(
     return MutationResult(status, label, None, min_score, 0, 0, (), surf, surf, elapsed, files)
 
 
+def _run_one_target(
+    sp: telemetry.Span, repo: Path, target: tuple[str, dict[str, set[int]], str | None],
+    deadline: float, meta: tuple[str, float, int, tuple[str, ...]],
+    opts: tuple[Any | None, bool, bool], start: float,
+) -> tuple[tuple[int, list[SurvivingMutant]] | None, str | None, MutationResult | None]:
+    chosen, scoped, binary = target
+    label, min_score, timeout_s, all_files = meta
+    cancel_token, required, unsafe_no_sandbox = opts
+    ms = lambda: int((time.monotonic() - start) * 1000)
+    try:
+        parsed, tool_surf = _exec_mutation_tool(repo, chosen, str(binary), scoped, deadline, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
+    except _MutationCancelled:
+        return None, None, MutationResult("cancelled", label, None, min_score, 0, 0, (), None, "", ms(), all_files)
+    except subprocess.TimeoutExpired:
+        surf = f"Mutation testing ({chosen} timed out after {timeout_s}s)"
+        sp.fail("timeout", error_type="TimeoutExpired", message=surf)
+        return None, None, _error_result(sp, label, min_score, surf, ms(), all_files, required=required)
+    if parsed is None:
+        surf = f"Mutation testing ({chosen} produced no parseable results)"
+        sp.fail("infra", error_type="MutationParseError", message=surf)
+        return None, None, _error_result(sp, label, min_score, surf, ms(), all_files, required=required)
+    return parsed, tool_surf, None
+
+
 def _run_targets(
     sp: telemetry.Span, repo: Path, targets: list[tuple[str, dict[str, set[int]], str | None]],
     min_score: float, timeout_s: int, start: float,
@@ -455,20 +479,13 @@ def _run_targets(
         surf = f"Mutation testing ({', '.join(missing)} not installed)"
         return _error_result(sp, label, min_score, surf, ms(), all_files, required=required) if required else _unverified(sp, label, min_score, surf, ms(), all_files)
     deadline, killed, survivors, sb_surf = start + max(1, int(timeout_s)), 0, [], None
-    for chosen, scoped, binary in targets:
-        try:
-            parsed, tool_surf = _exec_mutation_tool(repo, chosen, str(binary), scoped, deadline, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
-            sb_surf = sb_surf or tool_surf
-        except _MutationCancelled:
-            return MutationResult("cancelled", label, None, min_score, 0, 0, (), None, "", ms(), all_files)
-        except subprocess.TimeoutExpired:
-            surf = f"Mutation testing ({chosen} timed out after {timeout_s}s)"
-            sp.fail("timeout", error_type="TimeoutExpired", message=surf)
-            return _error_result(sp, label, min_score, surf, ms(), all_files, required=required)
-        if parsed is None:
-            surf = f"Mutation testing ({chosen} produced no parseable results)"
-            sp.fail("infra", error_type="MutationParseError", message=surf)
-            return _error_result(sp, label, min_score, surf, ms(), all_files, required=required)
+    meta, opts = (label, min_score, timeout_s, all_files), (cancel_token, required, unsafe_no_sandbox)
+    for target in targets:
+        parsed, tool_surf, early = _run_one_target(sp, repo, target, deadline, meta, opts, start)
+        if early is not None:
+            return early
+        assert parsed is not None
+        sb_surf = sb_surf or tool_surf
         killed += parsed[0]
         survivors.extend(parsed[1])
     res = _score_result(sp, label, min_score, (killed, survivors), ms(), all_files)

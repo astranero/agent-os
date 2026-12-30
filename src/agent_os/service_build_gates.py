@@ -15,17 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_os import (
-    context_fit,
-    cost_policy,
-    holdout,
-    mutation_gate,
-    paths,
-    run_ledger,
-    service_build_prep,
-    service_build_runner,
-    service_build_sandbox,
-    telemetry,
-    trajectory_audit,
+    context_fit, cost_policy, holdout, mutation_gate, paths,
+    service_build_prep, service_build_runner, service_build_sandbox, telemetry, trajectory_audit,
 )
 
 parse_verification_commands = service_build_prep.parse_verification_commands
@@ -254,18 +245,29 @@ def _run_context_fit_gate(ctx: GateContext) -> GateOutcome:
 
 def _eval_jittest_fallback(ctx: GateContext, mut_res: mutation_gate.MutationResult) -> GateOutcome:
     jit = service_build_sandbox.run_jittest_fallback(ctx.worktree, ctx.base_ref, ctx.service, ctx.timeout_s)
-    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", json.dumps(jit, indent=2) + "\n")
+    rendered = json.dumps(jit, indent=2)
+    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", rendered + "\n")
+    elapsed = int(jit.get("duration_ms") or 0)
     shortcuts = tuple(jit.get("shortcut_findings") or ())
-    if shortcuts:
-        digest = cost_policy.build_gate_digest("gate.mutation", log_path, json.dumps(jit, indent=2))
-        return GateOutcome("gate.mutation", "failed", False, "tampering", str(log_path), digest, findings=shortcuts, duration_ms=int(jit.get("duration_ms") or 0))
-    if not jit.get("passed"):
-        digest = cost_policy.build_gate_digest("gate.mutation", log_path, json.dumps(jit, indent=2))
-        return GateOutcome("gate.mutation", "failed", False, "mutation_survived", str(log_path), digest, findings=tuple(jit.get("mutants") or ()), duration_ms=int(jit.get("duration_ms") or 0))
+    if shortcuts or not jit.get("passed"):
+        cat = "tampering" if shortcuts else "mutation_survived"
+        findings = shortcuts if shortcuts else tuple(jit.get("mutants") or ())
+        digest = cost_policy.build_gate_digest("gate.mutation", log_path, rendered)
+        return GateOutcome("gate.mutation", "failed", False, cat, str(log_path), digest, findings=findings, duration_ms=elapsed)
     if int(jit.get("mutants_tested") or 0) > 0:
-        surf = f"stryker not installed ({mut_res.unverified_surface})" if "stryker" in (mut_res.unverified_surface or "") else None
-        return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), unverified_surface=surf, duration_ms=int(jit.get("duration_ms") or 0))
-    return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=mut_res.unverified_surface, duration_ms=int(jit.get("duration_ms") or 0))
+        unv = mut_res.unverified_surface or ""
+        surf = f"stryker not installed ({unv})" if "stryker" in unv else None
+        return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), unverified_surface=surf, duration_ms=elapsed)
+    return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=mut_res.unverified_surface, duration_ms=elapsed)
+
+
+def _should_try_jittest(res: mutation_gate.MutationResult) -> bool:
+    return res.status == "unverified" and "mutmut" in res.tool and "not installed" in (res.unverified_surface or "")
+
+
+def _mutation_fail_category(raw_txt: str) -> str:
+    low = raw_txt.lower()
+    return "timeout" if "timed out" in low else ("infra" if "parseable" in low else "mutation_survived")
 
 
 def _run_mutation_gate(ctx: GateContext) -> GateOutcome:
@@ -276,19 +278,16 @@ def _run_mutation_gate(ctx: GateContext) -> GateOutcome:
     )
     if res.status == "cancelled":
         return GateOutcome("gate.mutation", "skipped", True, duration_ms=res.duration_ms)
-    if res.status == "unverified" and "mutmut" in res.tool and "not installed" in (res.unverified_surface or ""):
+    if _should_try_jittest(res):
         if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled():
             return GateOutcome("gate.mutation", "skipped", True, duration_ms=res.duration_ms)
         return _eval_jittest_fallback(ctx, res)
     raw_txt = res.failure_digest or res.unverified_surface or f"mutation status={res.status} score={res.score}"
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", raw_txt + "\n")
-    if res.status == "unverified":
-        return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
-    if res.status == "passed":
-        return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
-    cat = "timeout" if "timed out" in raw_txt.lower() else ("infra" if "parseable" in raw_txt.lower() else "mutation_survived")
+    if res.status in ("unverified", "passed"):
+        return GateOutcome("gate.mutation", res.status, True, log_path=str(log_path), unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
     digest = cost_policy.build_gate_digest("gate.mutation", log_path, raw_txt)
-    return GateOutcome("gate.mutation", "failed", False, cat, str(log_path), digest, unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
+    return GateOutcome("gate.mutation", "failed", False, _mutation_fail_category(raw_txt), str(log_path), digest, unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
 
 
 def _run_file_leases_gate(ctx: GateContext) -> GateOutcome:
@@ -318,20 +317,24 @@ def _run_trajectory_audit_gate(ctx: GateContext) -> GateOutcome:
     return GateOutcome("gate.trajectory_audit", "passed", True, log_path=str(log_path), findings=signals, duration_ms=elapsed)
 
 
+def _gate_entry(name: str, override: GateFn | None, default_fn: GateFn) -> tuple[str, GateFn, bool]:
+    return (name, override or default_fn, override is not None)
+
+
 def _build_gate_tasks(ctx: GateContext, hooks: GateHooks | None) -> list[tuple[str, GateFn, bool]]:
     h = hooks or GateHooks()
     tasks: list[tuple[str, GateFn, bool]] = [
-        ("gate.tests", h.tests_fn or _run_tests_gate, h.tests_fn is not None),
-        ("gate.test_tampering", h.tampering_fn or _make_rg_subgate("gate.test_tampering", "test_tampering", "tampering"), h.tampering_fn is not None),
-        ("gate.contract_drift", h.contract_drift_fn or _make_rg_subgate("gate.contract_drift", "contracts_catalog", "contract_break"), h.contract_drift_fn is not None),
-        ("gate.repo_guard_diff", h.repo_guard_diff_fn or _run_rg_diff_gate, h.repo_guard_diff_fn is not None),
-        ("gate.context_fit", h.context_fit_fn or _run_context_fit_gate, h.context_fit_fn is not None),
-        ("gate.mutation", h.mutation_fn or _run_mutation_gate, h.mutation_fn is not None),
+        _gate_entry("gate.tests", h.tests_fn, _run_tests_gate),
+        _gate_entry("gate.test_tampering", h.tampering_fn, _make_rg_subgate("gate.test_tampering", "test_tampering", "tampering")),
+        _gate_entry("gate.contract_drift", h.contract_drift_fn, _make_rg_subgate("gate.contract_drift", "contracts_catalog", "contract_break")),
+        _gate_entry("gate.repo_guard_diff", h.repo_guard_diff_fn, _run_rg_diff_gate),
+        _gate_entry("gate.context_fit", h.context_fit_fn, _run_context_fit_gate),
+        _gate_entry("gate.mutation", h.mutation_fn, _run_mutation_gate),
     ]
     if ctx.enforce_file_leases or ctx.touches or h.file_leases_fn is not None:
-        tasks.append(("gate.file_leases", h.file_leases_fn or _run_file_leases_gate, h.file_leases_fn is not None))
+        tasks.append(_gate_entry("gate.file_leases", h.file_leases_fn, _run_file_leases_gate))
     if ctx.coder_transcript_path or h.trajectory_fn is not None:
-        tasks.append(("gate.trajectory_audit", h.trajectory_fn or _run_trajectory_audit_gate, h.trajectory_fn is not None))
+        tasks.append(_gate_entry("gate.trajectory_audit", h.trajectory_fn, _run_trajectory_audit_gate))
     return tasks
 
 
@@ -368,6 +371,10 @@ def _await_fail_fast(
     return outcomes, first_fail
 
 
+def _findings_for(ordered: tuple[GateOutcome, ...], gate_name: str) -> tuple[dict[str, Any], ...]:
+    return tuple(f for o in ordered if o.gate_name == gate_name for f in o.findings)
+
+
 def _collect_gate_suite(outcomes: list[GateOutcome], first_fail: GateOutcome | None, elapsed_ms: int) -> GateSuiteResult:
     ordered = tuple(sorted(outcomes, key=lambda o: o.gate_name))
     return GateSuiteResult(
@@ -378,10 +385,10 @@ def _collect_gate_suite(outcomes: list[GateOutcome], first_fail: GateOutcome | N
         digests=tuple(o.digest for o in ordered if o.digest is not None),
         raw_log_paths={o.gate_name: o.log_path for o in ordered if o.log_path and o.gate_name != "gate.trajectory_audit"},
         unverified_surfaces=tuple(o.unverified_surface for o in ordered if o.unverified_surface),
-        tampering_findings=tuple(f for o in ordered if o.gate_name == "gate.test_tampering" for f in o.findings),
+        tampering_findings=_findings_for(ordered, "gate.test_tampering"),
         duration_ms=elapsed_ms,
-        trajectory_findings=tuple(f for o in ordered if o.gate_name == "gate.trajectory_audit" for f in o.findings),
-        shortcut_findings=tuple(f for o in ordered if o.gate_name == "gate.mutation" for f in o.findings),
+        trajectory_findings=_findings_for(ordered, "gate.trajectory_audit"),
+        shortcut_findings=_findings_for(ordered, "gate.mutation"),
     )
 
 
@@ -436,24 +443,9 @@ def _list_service_files(worktree: Path, service: str | None) -> list[str]:
 
 def build_verifier_prompt(ctx: ReviewContext) -> str:
     """Build transcript-isolated prompt with read-only files, diff, tampering/anti-cheat flags, and raw gate log paths."""
-    svc_files = _list_service_files(ctx.worktree, ctx.service)
-    diff_txt = _git_diff_text(ctx.worktree, ctx.base_ref)
-    log_lines = [f"- `{name}`: `{p}`" for name, p in sorted(ctx.gate_result.raw_log_paths.items())]
-    tamper_lines = [json.dumps(f, sort_keys=True) for f in ctx.gate_result.tampering_findings]
-    audit_items = [*ctx.gate_result.trajectory_findings, *ctx.gate_result.shortcut_findings]
-    audit_lines = [json.dumps({k: v for k, v in f.items() if k != "transcript_path"}, sort_keys=True) for f in audit_items if isinstance(f, dict)]
-    parts = [
-        f"# Independent Verification Request — {ctx.card_id}",
-        "Inspect target service files, contracts, git diff, and raw deterministic gate logs (read-only).",
-        "## Implementation Card\n" + ctx.card_text.strip(),
-        "## Contracts & Context Pack\n" + (ctx.context_pack_md.strip() or "(none)"),
-        "## Target Service Files (read-only)\n" + ("\n".join(f"- {f}" for f in svc_files) or "(none)"),
-        "## Git Diff\n```diff\n" + (diff_txt.strip() or "(empty diff)") + "\n```",
-        "## Diff-Aware Test-Tampering Flags\n" + ("\n".join(f"- {ln}" for ln in tamper_lines) or "None."),
-        "## Trajectory & Anti-Cheat Audit Flags\n" + ("\n".join(f"- {ln}" for ln in audit_lines) or "None."),
-        "## Raw Deterministic Gate Logs (use read_file on demand)\n" + ("\n".join(log_lines) or "None."),
-    ]
-    return "\n\n".join(parts) + "\n"
+    return service_build_sandbox.render_verifier_prompt_text(
+        ctx, _list_service_files(ctx.worktree, ctx.service), _git_diff_text(ctx.worktree, ctx.base_ref),
+    )
 
 
 def _extract_verifier_issues(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -548,20 +540,12 @@ def _run_holdout_task(ctx: ReviewContext) -> holdout.HoldoutResult | None:
         return holdout.HoldoutResult(False, "failed", 0, 0, 1, 0, f"Holdout execution error: {exc}", (), 1)
 
 
-def run_review_stage(ctx: ReviewContext, runner: service_build_runner.BuildRunner) -> ReviewResult:
-    """Run cross-family `service-verifier` and V1 `holdout.run_holdout_tests` concurrently."""
-    start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        v_fut = pool.submit(contextvars.copy_context().run, _run_verifier_task, ctx, runner)
-        h_fut = pool.submit(contextvars.copy_context().run, _run_holdout_task, ctx)
-        ve, ho_res = v_fut.result(), h_fut.result()
-    elapsed = int((time.monotonic() - start) * 1000)
-    unverified = tuple(dict.fromkeys([*ve.unverified_surfaces, *([ho_res.unverified_surface] if (ho_res and ho_res.unverified_surface) else [])]))
-    ho_ok = ho_res is None or ho_res.passed
-    if ve.ok and ho_ok:
-        return ReviewResult(True, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, None, None, unverified, elapsed)
+def _build_review_failure(
+    ctx: ReviewContext, ve: _VerifierEval, ho_res: holdout.HoldoutResult | None,
+    unverified: tuple[str, ...], elapsed: int,
+) -> ReviewResult:
     raw_v = "\n".join([ve.summary, *(f"- {i}" for i in ve.issues)]).strip()
-    if not ho_ok and ho_res is not None:
+    if ho_res is not None and not ho_res.passed:
         cat = "timeout" if ho_res.status == "timeout" else "holdout_fail"
         combined = f"{ho_res.failure_digest}\n\nVerifier issues:\n{raw_v}" if (not ve.ok and raw_v) else ho_res.failure_digest
         log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_holdout.log", combined + "\n")
@@ -570,6 +554,21 @@ def run_review_stage(ctx: ReviewContext, runner: service_build_runner.BuildRunne
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_verifier_issues.log", raw_v + "\n")
     digest = cost_policy.build_gate_digest("verifier", log_path, raw_v)
     return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, ve.failure_category or "verifier_reject", digest, unverified, elapsed)
+
+
+def run_review_stage(ctx: ReviewContext, runner: service_build_runner.BuildRunner) -> ReviewResult:
+    """Run cross-family `service-verifier` and V1 `holdout.run_holdout_tests` concurrently."""
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        v_fut = pool.submit(contextvars.copy_context().run, _run_verifier_task, ctx, runner)
+        h_fut = pool.submit(contextvars.copy_context().run, _run_holdout_task, ctx)
+        ve, ho_res = v_fut.result(), h_fut.result()
+    elapsed = int((time.monotonic() - start) * 1000)
+    ho_unv = [ho_res.unverified_surface] if (ho_res and ho_res.unverified_surface) else []
+    unverified = tuple(dict.fromkeys([*ve.unverified_surfaces, *ho_unv]))
+    if ve.ok and (ho_res is None or ho_res.passed):
+        return ReviewResult(True, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, None, None, unverified, elapsed)
+    return _build_review_failure(ctx, ve, ho_res, unverified, elapsed)
 
 
 def write_verification_receipt(

@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -382,26 +381,31 @@ def _allowed_transcript_roots(conversations_dir: Path | str | None) -> list[Path
     return roots
 
 
+def _is_safe_conv_id(cid: Any) -> bool:
+    return isinstance(cid, str) and "\n" not in cid and ".." not in cid and bool(_SAFE_CONV_ID_RE.fullmatch(cid))
+
+
+def _transcript_candidate_pairs(cid: str, conversations_dir: Path | str | None) -> list[tuple[Path, Path]]:
+    if conversations_dir is not None:
+        base = Path(conversations_dir).expanduser().resolve()
+        return [(base, base / cid / "transcript_full.jsonl"), (base, base / cid / ".system_generated" / "logs" / "transcript_full.jsonl")]
+    brain_base = DEFAULT_BRAIN_DIR.expanduser().resolve()
+    conv_base = DEFAULT_CONVERSATIONS_DIR.expanduser().resolve()
+    return [
+        (brain_base, brain_base / cid / ".system_generated" / "logs" / "transcript_full.jsonl"),
+        (conv_base, conv_base / cid / "transcript_full.jsonl"),
+    ]
+
+
 def _resolve_transcript_candidate(response: RunnerResponse, conversations_dir: Path | str | None) -> Path | None:
     allowed_roots = _allowed_transcript_roots(conversations_dir)
     if response.transcript_path:
         resolved = Path(response.transcript_path).expanduser().resolve()
         return resolved if any(paths.is_within_root(resolved, root) for root in allowed_roots) else None
-    cid = response.conversation_id
-    if not isinstance(cid, str) or "\n" in cid or ".." in cid or not _SAFE_CONV_ID_RE.fullmatch(cid):
+    if not _is_safe_conv_id(response.conversation_id):
         return None
-    pairs: list[tuple[Path, Path]] = []
-    if conversations_dir is not None:
-        base = Path(conversations_dir).expanduser().resolve()
-        pairs.extend([(base, base / cid / "transcript_full.jsonl"), (base, base / cid / ".system_generated" / "logs" / "transcript_full.jsonl")])
-    else:
-        brain_base, conv_base = DEFAULT_BRAIN_DIR.expanduser().resolve(), DEFAULT_CONVERSATIONS_DIR.expanduser().resolve()
-        pairs.extend([
-            (brain_base, brain_base / cid / ".system_generated" / "logs" / "transcript_full.jsonl"),
-            (conv_base, conv_base / cid / "transcript_full.jsonl"),
-        ])
-    safe_candidates = [cand.resolve() for base, cand in pairs if paths.is_within_root(cand, base)]
-    return next((c for c in safe_candidates if c.is_file()), None)
+    pairs = _transcript_candidate_pairs(str(response.conversation_id), conversations_dir)
+    return next((c.resolve() for base, c in pairs if paths.is_within_root(c, base) and c.is_file()), None)
 
 
 def ingest_attempt_transcript(
@@ -476,12 +480,25 @@ class AgyHeadlessRunner:
             gate_log_paths=req.gate_log_paths, unsafe_no_sandbox=self.unsafe_no_sandbox,
         )
 
+    def _enrich_from_transcript(self, req: RunnerRequest, resp: RunnerResponse) -> RunnerResponse:
+        resolved_tr = _resolve_transcript_candidate(resp, self.conversations_dir)
+        if resolved_tr is not None and not resp.transcript_path:
+            resp = replace(resp, transcript_path=str(resolved_tr))
+        run_attrs: dict[str, Any] = {"card_id": req.card_id, "service": req.service, "role": req.role, "attempt": req.attempt}
+        if req.levers:
+            run_attrs["levers"] = list(req.levers)
+        ingested = ingest_attempt_transcript(resp, run_attrs=run_attrs, conversations_dir=self.conversations_dir, telemetry_dir=self.telemetry_dir)
+        if isinstance(ingested, Mapping):
+            for key in ("initial_context_tokens", "peak_context_tokens"):
+                if ingested.get(key) is not None:
+                    resp.usage[key] = ingested[key]
+        return resp
+
     def _run(self, req: RunnerRequest, *, is_coder: bool) -> RunnerResponse:
         req.log_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = self._build_cmd(req, is_coder=is_coder)
         env = build_runner_env(req.role, extra_env=req.env_extra)
-        start = time.monotonic()
-        unverified: tuple[str, ...] = ()
+        start, unverified = time.monotonic(), ()
         try:
             proc, unverified = self._exec_cmd(cmd, req, env, is_coder=is_coder)
         except subprocess.TimeoutExpired as exc:
@@ -498,19 +515,7 @@ class AgyHeadlessRunner:
             raw_stderr=proc.stderr, conversation_id=conv_id, transcript_path=tpath, usage=usage,
             duration_ms=int((time.monotonic() - start) * 1000), error=err_msg, unverified_surfaces=unverified,
         )
-        resolved_tr = _resolve_transcript_candidate(resp, self.conversations_dir)
-        if resolved_tr is not None and not resp.transcript_path:
-            resp = replace(resp, transcript_path=str(resolved_tr))
-        run_attrs: dict[str, Any] = {"card_id": req.card_id, "service": req.service, "role": req.role, "attempt": req.attempt}
-        if req.levers:
-            run_attrs["levers"] = list(req.levers)
-        ingested = ingest_attempt_transcript(resp, run_attrs=run_attrs, conversations_dir=self.conversations_dir, telemetry_dir=self.telemetry_dir)
-        if isinstance(ingested, Mapping):
-            if ingested.get("initial_context_tokens") is not None:
-                usage["initial_context_tokens"] = ingested["initial_context_tokens"]
-            if ingested.get("peak_context_tokens") is not None:
-                usage["peak_context_tokens"] = ingested["peak_context_tokens"]
-        return resp
+        return self._enrich_from_transcript(req, resp)
 
     def run_coder(self, req: RunnerRequest) -> RunnerResponse:
         """Execute a fresh `service-coder` turn inside `req.cwd`."""
@@ -521,24 +526,7 @@ class AgyHeadlessRunner:
         return self._run(req, is_coder=False)
 
 
-def resolve_runner(
-    choice: str = "auto",
-    *,
-    unsafe_no_sandbox: bool = False,
-    max_turns: int = 25,
-    max_budget_usd: float | None = None,
-) -> BuildRunner:
-    """Resolve headless runner (`auto` -> `agy` if present else `claude`, or explicit `agy`/`claude`)."""
-    norm = (choice or "auto").strip().lower()
-    if norm not in ("auto", "agy", "claude"):
-        raise ValueError(f"unsupported runner '{choice}' (expected auto, agy, or claude)")
-    if norm == "claude" or (norm == "auto" and not shutil.which("agy") and shutil.which("claude")):
-        return ClaudeHeadlessRunner(
-            max_turns=max_turns,
-            max_budget_usd=float(max_budget_usd if max_budget_usd is not None else 2.0),
-            unsafe_no_sandbox=unsafe_no_sandbox,
-        )
-    return AgyHeadlessRunner(unsafe_no_sandbox=unsafe_no_sandbox)
+resolve_runner = service_build_claude.resolve_runner
 
 
 def emit_run_workflow_script(

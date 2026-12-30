@@ -116,20 +116,8 @@ def _list_service_paths(repo_root: Path, prefix: str, ref: str) -> list[str]:
     return [p.relative_to(repo_root).as_posix() for p in sorted(svc_dir.rglob("*")) if p.is_file()] if svc_dir.is_dir() else []
 
 
-def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str]:
-    """Read multiple `<ref>:<rel>` blobs in one `git cat-file --batch` subprocess."""
-    safe_ref = repo_guard_gates.validate_diff_base(ref)
-    if not rels:
-        return {}
-    if any("\n" in rel or "\r" in rel or "\x00" in rel for rel in rels):
-        raise ValueError("git cat-file path contains control character")
-    stdin_bytes = ("\n".join(f"{safe_ref}:{rel}" for rel in rels) + "\n").encode("utf-8", errors="surrogateescape")
-    proc = subprocess.run(
-        ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, timeout=60, check=False,
-    )
-    if proc.returncode != 0:
-        return {}
-    buf, pos, total = proc.stdout, 0, len(proc.stdout)
+def _parse_cat_file_batch(buf: bytes, rels: list[str]) -> dict[str, str]:
+    pos, total = 0, len(buf)
     out: dict[str, str] = {}
     for rel in rels:
         nl = buf.find(b"\n", pos)
@@ -147,6 +135,20 @@ def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str
         if parts[1] == "blob":
             out[rel] = raw[:65536].decode("utf-8", errors="replace")[:16_000]
     return out
+
+
+def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str]:
+    """Read multiple `<ref>:<rel>` blobs in one `git cat-file --batch` subprocess."""
+    safe_ref = repo_guard_gates.validate_diff_base(ref)
+    if not rels:
+        return {}
+    if any(ch in rel for rel in rels for ch in ("\n", "\r", "\x00")):
+        raise ValueError("git cat-file path contains control character")
+    stdin_bytes = ("\n".join(f"{safe_ref}:{rel}" for rel in rels) + "\n").encode("utf-8", errors="surrogateescape")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, timeout=60, check=False,
+    )
+    return _parse_cat_file_batch(proc.stdout, rels) if proc.returncode == 0 else {}
 
 
 def read_service_files_snapshot(repo_root: Path, service: str | None, ref: str) -> tuple[tuple[str, str], ...]:
@@ -479,20 +481,27 @@ def family_reset_at(snap: quota_scheduler.QuotaSnapshot | None, family: str) -> 
     return wk.reset_at if wk is not None else None
 
 
+def _extract_full_log_path(err_text: str) -> str:
+    for line in err_text.splitlines():
+        if line.strip().startswith("Full log:"):
+            return line.split("Full log:", 1)[1].strip()
+    return ""
+
+
+def _last_failed_attempt(run: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, int]:
+    failed = [a for a in (run.get("attempts") or ()) if isinstance(a, Mapping) and a.get("outcome") == "fail"]
+    return (failed[-1], len(failed)) if failed else (None, 0)
+
+
 def rehydrate_last_digest(run: Mapping[str, Any], log_dir: Path) -> cost_policy.GateDigest | None:
     """Reconstruct the last failed attempt's `GateDigest` without double-wrapping formatted digests."""
-    attempts = [a for a in (run.get("attempts") or ()) if isinstance(a, Mapping) and a.get("outcome") == "fail"]
-    if not attempts:
+    last, fail_count = _last_failed_attempt(run)
+    if last is None:
         return None
-    last = attempts[-1]
     err_text = str(last.get("error") or "").strip()
     if not err_text:
         return None
-    log_path_str = ""
-    for line in err_text.splitlines():
-        if line.strip().startswith("Full log:"):
-            log_path_str = line.split("Full log:", 1)[1].strip()
-            break
+    log_path_str = _extract_full_log_path(err_text)
     if err_text.startswith("### Gate Digest:") and log_path_str:
         gate_name = err_text.splitlines()[0].split(":", 1)[1].strip() or "previous_attempt"
         return cost_policy.GateDigest(
@@ -501,7 +510,7 @@ def rehydrate_last_digest(run: Mapping[str, Any], log_dir: Path) -> cost_policy.
             raw_line_count=len(err_text.splitlines()),
         )
     if not log_path_str:
-        fallback_log = log_dir / f"attempt{last.get('number', len(attempts))}_resume.log"
+        fallback_log = log_dir / f"attempt{last.get('number', fail_count)}_resume.log"
         fallback_log.parent.mkdir(parents=True, exist_ok=True)
         fallback_log.write_text(err_text + "\n", encoding="utf-8")
         log_path_str = str(fallback_log)

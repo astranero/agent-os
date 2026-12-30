@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -187,59 +188,46 @@ def _opt_nonneg_int(val: Any) -> int | None:
     return val if (isinstance(val, int) and not isinstance(val, bool) and val >= 0) else None
 
 
-def parse_claude_json_output(
-    stdout: str, *, request_model: str,
-) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
-    """Parse `claude -p --output-format json` payload into `(structured_output, session_id, usage)`."""
-    text = (stdout or "").strip()
-    obj: dict[str, Any] | None = None
-    for cand in (text, text[text.find("{"):] if "{" in text else ""):
-        if not cand:
-            continue
-        try:
-            parsed = json.loads(cand)
-            if isinstance(parsed, dict):
-                obj = parsed
-                break
-        except json.JSONDecodeError:
-            continue
-    if obj is None:
-        return None, None, {"request_model": request_model}
-    raw_out = obj.get("structured_output")
-    if isinstance(raw_out, str):
-        try:
-            raw_out = json.loads(raw_out)
-        except json.JSONDecodeError:
-            raw_out = None
-    if not isinstance(raw_out, dict) and isinstance(obj.get("result"), str):
-        try:
-            cand_res = json.loads(obj["result"].strip())
-            if isinstance(cand_res, dict):
-                raw_out = cand_res
-        except json.JSONDecodeError:
-            pass
-    structured = dict(raw_out) if isinstance(raw_out, dict) else None
+def _try_parse_json_str(val: Any) -> dict[str, Any] | None:
+    if isinstance(val, dict):
+        return dict(val)
+    if not isinstance(val, str):
+        return None
+    try:
+        parsed = json.loads(val.strip())
+    except json.JSONDecodeError:
+        return None
+    return dict(parsed) if isinstance(parsed, dict) else None
+
+
+def _extract_claude_usage(obj: Mapping[str, Any], request_model: str) -> dict[str, Any]:
     raw_u = obj.get("usage") if isinstance(obj.get("usage"), Mapping) else {}
     in_tok = _opt_nonneg_int(raw_u.get("input_tokens"))
     cache_r = _opt_nonneg_int(raw_u.get("cache_read_input_tokens", raw_u.get("cache_read_tokens")))
     cache_w = _opt_nonneg_int(raw_u.get("cache_creation_input_tokens", raw_u.get("cache_write_tokens")))
-    out_tok = _opt_nonneg_int(raw_u.get("output_tokens"))
     ctx = ((in_tok or 0) + (cache_r or 0)) if (in_tok is not None or cache_r is not None) else None
     usage: dict[str, Any] = {
-        "input_tokens": in_tok,
-        "cache_read_tokens": cache_r,
-        "cache_write_tokens": cache_w,
-        "output_tokens": out_tok,
-        "initial_context_tokens": ctx,
-        "peak_context_tokens": ctx,
-        "request_model": request_model,
-        "response_model": str(obj.get("model") or "").strip() or None,
+        "input_tokens": in_tok, "cache_read_tokens": cache_r, "cache_write_tokens": cache_w,
+        "output_tokens": _opt_nonneg_int(raw_u.get("output_tokens")),
+        "initial_context_tokens": ctx, "peak_context_tokens": ctx,
+        "request_model": request_model, "response_model": str(obj.get("model") or "").strip() or None,
     }
     cost = obj.get("total_cost_usd", obj.get("cost_usd"))
     if isinstance(cost, (int, float)) and not isinstance(cost, bool):
         usage["cost_usd"] = float(cost)
+    return usage
+
+
+def parse_claude_json_output(
+    stdout: str, *, request_model: str,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+    """Parse `claude -p --output-format json` payload into `(structured_output, session_id, usage)`."""
+    obj = service_build_sandbox.parse_json_blob(stdout)
+    if obj is None:
+        return None, None, {"request_model": request_model}
+    structured = _try_parse_json_str(obj.get("structured_output")) or _try_parse_json_str(obj.get("result"))
     sess = str(obj.get("session_id") or "").strip() or None
-    return structured, sess, usage
+    return structured, sess, _extract_claude_usage(obj, request_model)
 
 
 class ClaudeHeadlessRunner:
@@ -260,6 +248,21 @@ class ClaudeHeadlessRunner:
         self.unsafe_no_sandbox = bool(unsafe_no_sandbox)
         self._subproc = subprocess_runner
 
+    def _exec_proc(
+        self, cmd: list[str], req: Any, env: dict[str, str], *, is_coder: bool,
+    ) -> tuple[subprocess.CompletedProcess[str], tuple[str, ...]]:
+        timeout = float(max(1, req.timeout_s)) + 30.0
+        if self._subproc is not None:
+            unv = ("Claude runner executed unsandboxed (--unsafe-no-sandbox)",) if self.unsafe_no_sandbox else ()
+            return self._subproc(cmd, Path(req.cwd), env, timeout), unv
+        return execute_sandboxed_runner_proc(
+            cmd, Path(req.cwd), env, timeout, label="Claude runner",
+            service=req.service, log_path=req.log_path, is_coder=is_coder,
+            gate_log_paths=getattr(req, "gate_log_paths", ()),
+            unsafe_no_sandbox=self.unsafe_no_sandbox,
+            preserve_env_keys=("ANTHROPIC_API_KEY",),
+        )
+
     def _run(self, req: Any, *, is_coder: bool) -> Any:
         from agent_os import service_build_runner as runner_mod
 
@@ -270,33 +273,13 @@ class ClaudeHeadlessRunner:
             max_turns=self.max_turns, max_budget_usd=self.max_budget_usd, claude_bin=self.claude_bin,
         )
         env = build_claude_env(req.role, extra_env=req.env_extra)
-        timeout = float(max(1, req.timeout_s)) + 30.0
-        start = time.monotonic()
-        unverified: tuple[str, ...] = ()
+        start, unverified = time.monotonic(), ()
         try:
-            if self._subproc is not None:
-                if self.unsafe_no_sandbox:
-                    unverified = ("Claude runner executed unsandboxed (--unsafe-no-sandbox)",)
-                proc = self._subproc(cmd, Path(req.cwd), env, timeout)
-            else:
-                proc, unverified = execute_sandboxed_runner_proc(
-                    cmd, Path(req.cwd), env, timeout, label="Claude runner",
-                    service=req.service, log_path=req.log_path, is_coder=is_coder,
-                    gate_log_paths=getattr(req, "gate_log_paths", ()),
-                    unsafe_no_sandbox=self.unsafe_no_sandbox,
-                    preserve_env_keys=("ANTHROPIC_API_KEY",),
-                )
+            proc, unverified = self._exec_proc(cmd, req, env, is_coder=is_coder)
         except subprocess.TimeoutExpired as exc:
-            ms = int((time.monotonic() - start) * 1000)
-            return runner_mod.RunnerResponse(
-                False, 124, raw_stderr=str(exc), duration_ms=ms, timed_out=True,
-                error=f"timeout after {req.timeout_s}s", unverified_surfaces=unverified,
-            )
+            return runner_mod.RunnerResponse(False, 124, raw_stderr=str(exc), duration_ms=int((time.monotonic() - start) * 1000), timed_out=True, error=f"timeout after {req.timeout_s}s", unverified_surfaces=unverified)
         except OSError as exc:
-            return runner_mod.RunnerResponse(
-                False, 1, raw_stderr=str(exc), duration_ms=int((time.monotonic() - start) * 1000),
-                error=str(exc), unverified_surfaces=unverified,
-            )
+            return runner_mod.RunnerResponse(False, 1, raw_stderr=str(exc), duration_ms=int((time.monotonic() - start) * 1000), error=str(exc), unverified_surfaces=unverified)
         req.log_path.write_text((proc.stdout or "") + "\n" + (proc.stderr or ""), encoding="utf-8")
         structured, sess_id, usage = parse_claude_json_output(proc.stdout, request_model=req.model)
         valid_out = runner_mod.is_valid_structured(structured, is_coder=is_coder)
@@ -316,3 +299,25 @@ class ClaudeHeadlessRunner:
     def run_verifier(self, req: Any) -> Any:
         """Execute a read-only `service-verifier` turn via `claude -p --bare`."""
         return self._run(req, is_coder=False)
+
+
+def resolve_runner(
+    choice: str = "auto",
+    *,
+    unsafe_no_sandbox: bool = False,
+    max_turns: int = 25,
+    max_budget_usd: float | None = None,
+) -> Any:
+    """Resolve headless runner (`auto` -> `agy` if present else `claude`, or explicit `agy`/`claude`)."""
+    from agent_os import service_build_runner as runner_mod
+
+    norm = (choice or "auto").strip().lower()
+    if norm not in ("auto", "agy", "claude"):
+        raise ValueError(f"unsupported runner '{choice}' (expected auto, agy, or claude)")
+    if norm == "claude" or (norm == "auto" and not shutil.which("agy") and shutil.which("claude")):
+        return ClaudeHeadlessRunner(
+            max_turns=max_turns,
+            max_budget_usd=float(max_budget_usd if max_budget_usd is not None else 2.0),
+            unsafe_no_sandbox=unsafe_no_sandbox,
+        )
+    return runner_mod.AgyHeadlessRunner(unsafe_no_sandbox=unsafe_no_sandbox)

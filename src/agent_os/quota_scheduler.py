@@ -422,9 +422,11 @@ class AgyQuotaProvider:
         self.timeout_s = float(timeout_s)
 
     def snapshot(self) -> QuotaSnapshot:
+        """Probe current subscription quota via `agy usage`."""
         return fetch_agy_usage(command=self.command, timeout_s=self.timeout_s)
 
     def record_spend(self, cost_usd: float) -> None:
+        """No-op spend hook for subscription providers."""
         return None
 
 
@@ -443,11 +445,13 @@ class UsdBudgetQuotaProvider:
         self._lock = threading.Lock()
 
     def record_spend(self, cost_usd: float) -> None:
+        """Accumulate observed USD API spend against `max_budget_usd`."""
         if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool) and cost_usd > 0:
             with self._lock:
                 self._spent_usd += float(cost_usd)
 
     def snapshot(self) -> QuotaSnapshot:
+        """Return synthetic quota snapshot derived from remaining USD budget percentage."""
         with self._lock:
             rem_pct = max(0.0, min(100.0, ((self.max_budget_usd - self._spent_usd) / self.max_budget_usd) * 100.0))
         buckets = {
@@ -467,6 +471,14 @@ def resolve_quota_provider(
     return AgyQuotaProvider()
 
 
+def _resolve_threshold(threshold_pct: float | None, thresholds: Mapping[str, Any]) -> float:
+    raw = threshold_pct if threshold_pct is not None else thresholds.get("five_hour_pause_pct", 15)
+    eff = _finite_pct(raw)
+    if eff is None or eff < 0.0 or eff > 100.0:
+        raise ValueError(f"invalid threshold_pct: {raw!r} (expected 0..100)")
+    return eff
+
+
 def check_quota(
     family: str = "gemini",
     *,
@@ -480,10 +492,7 @@ def check_quota(
     opts = options or QuotaCheckOptions()
     cfg = policy if policy is not None else load_routing_policy()
     thresholds = cfg.get("thresholds") or {}
-    raw_threshold = threshold_pct if threshold_pct is not None else thresholds.get("five_hour_pause_pct", 15)
-    eff_threshold = _finite_pct(raw_threshold)
-    if eff_threshold is None or eff_threshold < 0.0 or eff_threshold > 100.0:
-        raise ValueError(f"invalid threshold_pct: {raw_threshold!r} (expected 0..100)")
+    eff_threshold = _resolve_threshold(threshold_pct, thresholds)
     eff_max_par = int(opts.max_parallel if opts.max_parallel is not None else thresholds.get("max_parallel_default", 4))
     with telemetry.span("quota.check", card_id=opts.card_id, role=opts.role, model_family=family) as sp:
         try:

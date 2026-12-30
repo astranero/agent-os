@@ -355,17 +355,7 @@ def _has_file_redirection(command: str) -> bool:
     return False
 
 
-def _is_ro_mutating_stage(stage: list[str]) -> str | None:
-    if not stage:
-        return None
-    base = os.path.basename(stage[0]).lower()
-    rest = stage[1:]
-    if base in _RO_MUTATING_BINS:
-        return f"mutating command `{base}`"
-    if base == "git":
-        sub, _ = _parse_git_subcommand(rest)
-        if sub in _RO_MUTATING_GIT:
-            return f"mutating `git {sub}`"
+def _is_inplace_or_pkg_mutation(base: str, rest: list[str]) -> str | None:
     if base in ("sed", "perl", "ruby") and any(t == "-i" or t.startswith(("-i", "--in-place")) for t in rest):
         return f"in-place edit `{base} -i`"
     if base in ("python", "python3", "node", "perl", "ruby") and _RO_INLINE_WRITE_RE.search(" ".join(rest)):
@@ -375,12 +365,19 @@ def _is_ro_mutating_stage(stage: list[str]) -> str | None:
     return None
 
 
-def check_read_only_shell_command(role: str, command: str) -> str | None:
-    """Deny shell commands that perform file writes/mutations when invoked by a read-only role."""
-    if not command or not command.strip():
+def _is_ro_mutating_stage(stage: list[str]) -> str | None:
+    if not stage:
         return None
-    if _has_file_redirection(command):
-        return f"Blocked shell write redirection for read-only role '{role}'."
+    base, rest = os.path.basename(stage[0]).lower(), stage[1:]
+    if base in _RO_MUTATING_BINS:
+        return f"mutating command `{base}`"
+    if base == "git":
+        sub, _ = _parse_git_subcommand(rest)
+        return f"mutating `git {sub}`" if sub in _RO_MUTATING_GIT else None
+    return _is_inplace_or_pkg_mutation(base, rest)
+
+
+def _split_ro_segments(command: str) -> list[list[str]]:
     import shlex
     try:
         tokens = shlex.split(command)
@@ -393,10 +390,24 @@ def check_read_only_shell_command(role: str, command: str) -> str | None:
                 segments.append([])
         else:
             segments[-1].append(tok)
-    for seg in segments:
-        while seg and (os.path.basename(seg[0]).lower() in ("env", "sudo", "command", "time", "nohup") or "=" in seg[0]):
-            seg = seg[1:]
-        if hit := _is_ro_mutating_stage(seg):
+    return segments
+
+
+def _strip_ro_wrappers(seg: list[str]) -> list[str]:
+    wrappers = ("env", "sudo", "command", "time", "nohup")
+    while seg and (os.path.basename(seg[0]).lower() in wrappers or "=" in seg[0]):
+        seg = seg[1:]
+    return seg
+
+
+def check_read_only_shell_command(role: str, command: str) -> str | None:
+    """Deny shell commands that perform file writes/mutations when invoked by a read-only role."""
+    if not command or not command.strip():
+        return None
+    if _has_file_redirection(command):
+        return f"Blocked shell write redirection for read-only role '{role}'."
+    for seg in _split_ro_segments(command):
+        if hit := _is_ro_mutating_stage(_strip_ro_wrappers(seg)):
             return f"Blocked {hit} for read-only role '{role}'."
     if _RO_INLINE_WRITE_RE.search(command):
         return f"Blocked inline file write in shell command for read-only role '{role}'."

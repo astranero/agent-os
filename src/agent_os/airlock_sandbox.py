@@ -266,17 +266,20 @@ def _workspace_denied_subpaths(ws: Path, extra_deny_reads: Sequence[Path]) -> li
     return denied
 
 
+def _is_denied_path(path: Path, denied: Sequence[Path]) -> bool:
+    return any(path == d or path.is_relative_to(d) for d in denied)
+
+
 def _expand_nono_allows(cur: Path, denied: Sequence[Path], depth: int = 0) -> list[Path]:
     if not any(d == cur or d.is_relative_to(cur) for d in denied):
         return [cur]
-    if any(cur == d or cur.is_relative_to(d) for d in denied) or not cur.is_dir() or depth >= 6:
+    if _is_denied_path(cur, denied) or not cur.is_dir() or depth >= 6:
         return []
     allowed: list[Path] = []
     for child in sorted(cur.iterdir()):
         resolved = child.resolve()
-        if any(resolved == d or resolved.is_relative_to(d) for d in denied):
-            continue
-        allowed.extend(_expand_nono_allows(resolved, denied, depth + 1))
+        if not _is_denied_path(resolved, denied):
+            allowed.extend(_expand_nono_allows(resolved, denied, depth + 1))
     return allowed
 
 
@@ -343,6 +346,26 @@ def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
     return [*cmd, "--", *command]
 
 
+def _path_tuple(raw: object) -> tuple[Path, ...]:
+    return tuple(Path(p) for p in (raw or ()))  # type: ignore[arg-type]
+
+
+def _sandbox_opts_from_extra(workspace: Path, tmp_dir: Path, backend: str, extra: Mapping[str, object]) -> SandboxOptions:
+    raw_port = extra.get("broker_port")
+    raw_sock = extra.get("broker_socket")
+    return SandboxOptions(
+        workspace=workspace,
+        tmp_dir=tmp_dir,
+        backend=backend,
+        no_network=bool(extra.get("no_network", False)),
+        broker_port=int(raw_port) if raw_port is not None else None,
+        broker_socket=Path(str(raw_sock)) if raw_sock is not None else None,
+        extra_deny_reads=_path_tuple(extra.get("extra_deny_reads")),
+        extra_allow_reads=_path_tuple(extra.get("extra_allow_reads")),
+        extra_allow_writes=_path_tuple(extra.get("extra_allow_writes")),
+    )
+
+
 def build_sandbox_command(
     command: Sequence[str],
     *,
@@ -354,19 +377,7 @@ def build_sandbox_command(
 ) -> list[str]:
     """Construct list-form argv wrapping `command` inside the selected OS kernel sandbox."""
     resolved = resolve_backend(backend) if backend == "auto" else backend
-    no_network = bool(extra.get("no_network", False))
-    raw_port = extra.get("broker_port")
-    broker_port = int(raw_port) if raw_port is not None else None
-    raw_sock = extra.get("broker_socket")
-    broker_socket = Path(str(raw_sock)) if raw_sock is not None else None
-    deny_tuple = tuple(Path(p) for p in (extra.get("extra_deny_reads") or ()))  # type: ignore[arg-type]
-    allow_r = tuple(Path(p) for p in (extra.get("extra_allow_reads") or ()))  # type: ignore[arg-type]
-    allow_w = tuple(Path(p) for p in (extra.get("extra_allow_writes") or ()))  # type: ignore[arg-type]
-    opts = SandboxOptions(
-        workspace=workspace, tmp_dir=tmp_dir, backend=resolved or backend,
-        no_network=no_network, broker_port=broker_port, broker_socket=broker_socket,
-        extra_deny_reads=deny_tuple, extra_allow_reads=allow_r, extra_allow_writes=allow_w,
-    )
+    opts = _sandbox_opts_from_extra(workspace, tmp_dir, resolved or backend, extra)
     if resolved == "seatbelt":
         exe = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
         if profile_path is None:
@@ -381,14 +392,11 @@ def build_sandbox_command(
 
 def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[str, object]) -> Path:
     broker_port = options.get("broker_port")
-    extra_deny = tuple(options.get("extra_deny_reads") or ())  # type: ignore[arg-type]
-    extra_allow_r = tuple(options.get("extra_allow_reads") or ())  # type: ignore[arg-type]
-    extra_allow_w = tuple(options.get("extra_allow_writes") or ())  # type: ignore[arg-type]
     sbpl = render_seatbelt_profile(
         workspace, tmp_dir,
-        extra_deny_reads=extra_deny,
-        extra_allow_reads=extra_allow_r,
-        extra_allow_writes=extra_allow_w,
+        extra_deny_reads=_path_tuple(options.get("extra_deny_reads")),
+        extra_allow_reads=_path_tuple(options.get("extra_allow_reads")),
+        extra_allow_writes=_path_tuple(options.get("extra_allow_writes")),
         no_network=bool(options.get("no_network", False)),
         broker_port=int(broker_port) if broker_port is not None else None,
     )
@@ -396,6 +404,20 @@ def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[st
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(sbpl)
     return Path(raw_path)
+
+
+def _select_run_backend(req_backend: str, workspace: Path, extra_deny: tuple[Path, ...]) -> str | None:
+    backend = resolve_backend(req_backend)
+    if req_backend == "auto" and backend == "nono" and _workspace_denied_subpaths(workspace.resolve(), extra_deny) and shutil.which("bwrap"):
+        return "bwrap"
+    return backend
+
+
+def _clean_run_env(env: Mapping[str, str] | None, options: Mapping[str, object]) -> dict[str, str]:
+    raw_env = env if env is not None else os.environ
+    if bool(options.get("pre_sanitized", False)):
+        return dict(raw_env)
+    return sanitize_environment(raw_env, secret_allowlist=options.get("secret_allowlist"))[0]  # type: ignore[arg-type]
 
 
 def run_in_sandbox(
@@ -408,23 +430,12 @@ def run_in_sandbox(
 ) -> subprocess.CompletedProcess[str]:
     """Execute `command` inside a kernel sandbox with sanitized environment and fail-closed defaults."""
     req_backend = str(options.get("backend") or "auto")
-    no_network = bool(options.get("no_network", False))
-    extra_deny = tuple(Path(p) for p in (options.get("extra_deny_reads") or ()))  # type: ignore[arg-type]
-    extra_allow_r = tuple(Path(p) for p in (options.get("extra_allow_reads") or ()))  # type: ignore[arg-type]
-    extra_allow_w = tuple(Path(p) for p in (options.get("extra_allow_writes") or ()))  # type: ignore[arg-type]
-    allow_unsafe = bool(options.get("allow_unsafe_fallback", False))
-    secret_allowlist = options.get("secret_allowlist")  # type: ignore[arg-type]
-    pre_sanitized = bool(options.get("pre_sanitized", False))
+    extra_deny = _path_tuple(options.get("extra_deny_reads"))
     timeout = float(options.get("timeout") or 120.0)
-
-    raw_env = env if env is not None else os.environ
-    clean_env = dict(raw_env) if pre_sanitized else sanitize_environment(raw_env, secret_allowlist=secret_allowlist)[0]
-
-    backend = resolve_backend(req_backend)
-    if req_backend == "auto" and backend == "nono" and _workspace_denied_subpaths(workspace.resolve(), extra_deny) and shutil.which("bwrap"):
-        backend = "bwrap"
+    clean_env = _clean_run_env(env, options)
+    backend = _select_run_backend(req_backend, workspace, extra_deny)
     if backend is None:
-        if not allow_unsafe:
+        if not bool(options.get("allow_unsafe_fallback", False)):
             raise AirlockUnavailableError(
                 f"No kernel sandbox backend available for requested='{req_backend}'. Refusing unsandboxed execution."
             )
@@ -432,14 +443,14 @@ def run_in_sandbox(
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
     clean_env["TMPDIR"] = str(tmp_dir.resolve())
-    profile_file: Path | None = None
+    profile_file = _write_seatbelt_tempfile(workspace, tmp_dir, options) if backend == "seatbelt" else None
     try:
-        if backend == "seatbelt":
-            profile_file = _write_seatbelt_tempfile(workspace, tmp_dir, options)
         argv = build_sandbox_command(
             command, workspace=workspace, tmp_dir=tmp_dir, backend=backend,
-            profile_path=profile_file, no_network=no_network, extra_deny_reads=extra_deny,
-            extra_allow_reads=extra_allow_r, extra_allow_writes=extra_allow_w,
+            profile_path=profile_file, no_network=bool(options.get("no_network", False)),
+            extra_deny_reads=extra_deny,
+            extra_allow_reads=_path_tuple(options.get("extra_allow_reads")),
+            extra_allow_writes=_path_tuple(options.get("extra_allow_writes")),
         )
         return subprocess.run(argv, cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
     finally:
