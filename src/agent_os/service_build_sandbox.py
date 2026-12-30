@@ -12,16 +12,20 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from agent_os import (
     airlock_sandbox,
     context_fit,
+    coordinator,
     hook_policy,
     jittest_gate,
+    parallel_scheduler,
     paths,
     repo_guard_bridge,
     repo_guard_gates,
@@ -410,3 +414,177 @@ def append_progress_note_file(svc_dir: Path | None, service: str | None, card_id
     else:
         progress.write_text(f"# {service} Progress\n\n{entry}", encoding="utf-8")
     return progress
+
+
+class RunBudgetTracker:
+    """Thread-safe global wall-clock and token circuit breaker for a service build run."""
+
+    def __init__(self, max_wall_seconds: int | None = None, max_tokens: int | None = None) -> None:
+        self.max_wall_seconds = max_wall_seconds
+        self.max_tokens = max_tokens
+        self._start_mono = time.monotonic()
+        self._total_tokens = 0
+        self._lock = threading.Lock()
+
+    def record_usage(self, usage: Mapping[str, Any] | None) -> None:
+        if not isinstance(usage, Mapping):
+            return
+        added = sum(
+            int(v)
+            for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+            if isinstance((v := usage.get(k)), int) and not isinstance(v, bool) and v > 0
+        )
+        if added > 0:
+            with self._lock:
+                self._total_tokens += added
+
+    def exceeded_reason(self) -> str | None:
+        if self.max_wall_seconds is not None:
+            elapsed = time.monotonic() - self._start_mono
+            if elapsed >= self.max_wall_seconds:
+                return f"global run wall-clock budget exceeded ({elapsed:.1f}s >= {self.max_wall_seconds}s)"
+        if self.max_tokens is not None:
+            with self._lock:
+                toks = self._total_tokens
+            if toks >= self.max_tokens:
+                return f"global run token budget exceeded ({toks} >= {self.max_tokens})"
+        return None
+
+
+def _ensure_worktree_locked(
+    repo_root: Path, run: dict[str, Any], base_branch: str, worktree_base: Path | None,
+) -> Path:
+    wt_val = run.get("worktree_path")
+    if isinstance(wt_val, str) and wt_val and Path(wt_val).is_dir():
+        run_ledger.save_run(repo_root, run)
+        run_ledger.write_run_pointer(repo_root, run)
+        return Path(wt_val)
+    branch = str(run.get("branch") or f"card/{run['card_id']}")
+    cand = coordinator.worktree_target_path(repo_root, branch, worktree_base=worktree_base)
+    if cand.exists():
+        coordinator.cleanup_orphaned_worktree(repo_root, cand, force=True)
+    wt = coordinator.create_worktree(repo_root, branch, base_ref=base_branch, worktree_base=worktree_base)
+    run["worktree_path"] = str(wt)
+    run_ledger.save_run(repo_root, run)
+    run_ledger.write_run_pointer(repo_root, run)
+    return wt
+
+
+def claim_or_resume_card(
+    repo_root: Path, card: Any, ledger_id: str, base_branch: str, cfg: Any,
+) -> tuple[dict[str, Any], Path]:
+    """Claim or resume a card while holding `card_lock` across ownership check, worktree, and save."""
+    emit_action: str | None = None
+    claimed_run: dict[str, Any] | None = None
+    wt: Path | None = None
+    with run_ledger.card_lock(repo_root, ledger_id):
+        existing = run_ledger.load_run(repo_root, ledger_id)
+        now = run_ledger.utc_now()
+        if existing is not None and existing.get("status") == "quota_pause":
+            existing.update({
+                "status": "in_progress", "resumed_at": now, "last_heartbeat_at": now,
+                "reset_at": None, "pause_reason": None, "service": card.service, "touches": list(card.touches),
+                **run_ledger.current_owner_metadata(now),
+            })
+            wt = _ensure_worktree_locked(repo_root, existing, base_branch, cfg.worktree_base)
+            claimed_run, emit_action = existing, "resume"
+        elif existing is not None and existing.get("status") == "in_progress":
+            if run_ledger.is_owner_active(existing, current_pid=os.getpid()) and not cfg.force_reclaim:
+                raise coordinator.CoordinatorError(
+                    f"card '{card.card_id}' is actively owned by live PID {existing.get('owner_pid')} "
+                    f"on {existing.get('owner_host')}; pass --force-reclaim to override"
+                )
+            existing.update({
+                "last_heartbeat_at": now, "service": card.service, "touches": list(card.touches),
+                **run_ledger.current_owner_metadata(now),
+            })
+            existing.setdefault("heartbeats", []).append({"timestamp": now, "note": "resumed by service_build"})
+            wt = _ensure_worktree_locked(repo_root, existing, base_branch, cfg.worktree_base)
+            claimed_run, emit_action = existing, "heartbeat"
+    if claimed_run is not None and wt is not None:
+        if emit_action:
+            run_ledger.emit_ledger_span(emit_action, claimed_run)
+        return claimed_run, wt
+    if not card.card_path:
+        raise coordinator.CoordinatorError(f"card '{card.card_id}' has no card_path on disk")
+    opts = coordinator.ClaimOptions(
+        use_worktree=True, base_ref=base_branch, worktree_base=cfg.worktree_base,
+        max_attempts=cfg.max_attempts, service=card.service, touches=tuple(card.touches),
+    )
+    run = coordinator.claim_card(repo_root, card.card_path, cfg.role, opts)
+    return run, Path(str(run["worktree_path"]))
+
+
+@dataclass(frozen=True)
+class BuildPlan:
+    """Validated build plan with DAG waves, critical path, catalog fit, and pre-flight warnings."""
+
+    root: str
+    cards_dir: str
+    base_branch: str
+    schedule: parallel_scheduler.SchedulePlan
+    fit_report: Any
+    warnings: tuple[str, ...]
+    completed_ids: tuple[str, ...]
+    resumable_ids: tuple[str, ...]
+    escalated_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "root": self.root, "cards_dir": self.cards_dir, "base_branch": self.base_branch,
+            "waves": [list(w) for w in self.schedule.waves],
+            "critical_path": list(self.schedule.critical_path.card_ids),
+            "critical_path_ms": self.schedule.critical_path.total_weight_ms,
+            "max_parallel": self.schedule.max_parallel,
+            "completed_ids": list(self.completed_ids), "resumable_ids": list(self.resumable_ids),
+            "escalated_ids": list(self.escalated_ids),
+            "warnings": list(self.warnings),
+            "fit": self.fit_report.to_dict() if self.fit_report else None,
+        }
+
+
+@dataclass(frozen=True)
+class CardBuildOutcome:
+    """Outcome of running the deterministic build lifecycle for one implementation card."""
+
+    card_id: str
+    service: str | None
+    status: str  # completed | escalated | quota_pause | failed
+    attempts: int = 0
+    needs_human: bool = False
+    worktree_path: str | None = None
+    receipt_path: str | None = None
+    merged_sha: str | None = None
+    prefix_hashes: tuple[str, ...] = ()
+    reset_at: str | None = None
+    failure_category: str | None = None
+    error: str = ""
+    escalation_packet: dict[str, Any] | None = None
+    unverified_surfaces: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class BuildRunResult:
+    """Aggregated outcome of `run_build` across a card DAG."""
+
+    status: str
+    completed: tuple[str, ...]
+    escalated: tuple[str, ...]
+    paused: tuple[str, ...]
+    failed: tuple[str, ...]
+    blocked: tuple[str, ...]
+    needs_human: bool
+    outcomes: dict[str, CardBuildOutcome]
+    schedule_result: parallel_scheduler.ScheduleRunResult | None
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status, "completed": list(self.completed), "escalated": list(self.escalated),
+            "paused": list(self.paused), "failed": list(self.failed), "blocked": list(self.blocked),
+            "needs_human": self.needs_human, "warnings": list(self.warnings),
+            "outcomes": {k: v.to_dict() for k, v in self.outcomes.items()},
+        }

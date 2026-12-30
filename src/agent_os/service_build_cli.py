@@ -44,6 +44,13 @@ def _add_exec_subparsers(cmds: Any) -> None:
         p.add_argument("--parallel", type=int, default=parallel_scheduler.DEFAULT_MAX_PARALLEL)
         p.add_argument("--cost-mode", choices=("strict", "experiment"), default=None)
         p.add_argument("--levers", default=None)
+        p.add_argument("--runner", choices=("auto", "agy", "claude"), default="auto")
+        p.add_argument("--unsafe-no-sandbox", action="store_true")
+        p.add_argument("--allow-unfit", action="store_true")
+        p.add_argument("--force-reclaim", action="store_true")
+        p.add_argument("--max-wall-seconds", type=int, default=None)
+        p.add_argument("--max-tokens", type=int, default=None)
+        p.add_argument("--max-budget-usd", type=float, default=None)
 
 
 def _add_ops_subparsers(cmds: Any) -> None:
@@ -97,12 +104,23 @@ def _emit_warnings(warnings: Sequence[str]) -> None:
         print(f"WARNING: {warn}", file=sys.stderr)
 
 
+def _opt_positive_int(val: int | None, flag: str) -> int | None:
+    if val is not None and val < 1:
+        raise ValueError(f"{flag} must be a positive integer, got {val}")
+    return val
+
+
 def _cfg_from_args(opts: argparse.Namespace) -> service_build.BuildConfig:
     raw_lev = getattr(opts, "levers", None)
     levers = tuple(s.strip() for s in raw_lev.split(",") if s.strip()) if raw_lev else None
     par = int(getattr(opts, "parallel", parallel_scheduler.DEFAULT_MAX_PARALLEL))
     if par < 1:
         raise ValueError(f"--parallel must be a positive integer, got {par}")
+    max_wall = _opt_positive_int(getattr(opts, "max_wall_seconds", None), "--max-wall-seconds")
+    max_toks = _opt_positive_int(getattr(opts, "max_tokens", None), "--max-tokens")
+    max_usd = getattr(opts, "max_budget_usd", None)
+    if max_usd is not None and max_usd <= 0:
+        raise ValueError(f"--max-budget-usd must be positive, got {max_usd}")
     return service_build.BuildConfig(
         cards_dir=getattr(opts, "cards_dir", None),
         base_branch=getattr(opts, "base_branch", None),
@@ -110,6 +128,13 @@ def _cfg_from_args(opts: argparse.Namespace) -> service_build.BuildConfig:
         parallel_one=(par == 1),
         cost_mode=getattr(opts, "cost_mode", None),
         requested_levers=levers,
+        runner=str(getattr(opts, "runner", "auto") or "auto"),
+        unsafe_no_sandbox=bool(getattr(opts, "unsafe_no_sandbox", False)),
+        allow_unfit=bool(getattr(opts, "allow_unfit", False)),
+        force_reclaim=bool(getattr(opts, "force_reclaim", False)),
+        max_wall_seconds=max_wall,
+        max_tokens=max_toks,
+        max_budget_usd=max_usd,
     )
 
 

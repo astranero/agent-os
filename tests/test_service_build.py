@@ -582,6 +582,199 @@ class ServiceBuildTests(unittest.TestCase):
         self.assertEqual(resp.usage["initial_context_tokens"], 22000)
         self.assertEqual(resp.usage["peak_context_tokens"], 40000)
 
+    def test_multi_wave_dag_resume_and_wave2_fresh_prefix_snapshot_sees_wave1_code(self) -> None:
+        # 1. Pre-completed Wave 1 card A in ledger + Wave 2 card B depending on A resumes without SchedulerError
+        (self.cards_dir / "BILL-A.md").write_text(_make_ready_card("BILL-A", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        (self.cards_dir / "BILL-B.md").write_text(
+            _make_ready_card("BILL-B", "billing", ["services/billing/app.py"], depends_on=["BILL-A"]), encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add wave cards"], cwd=str(self.repo), check=True)
+
+        # Mark BILL-A completed in ledger
+        coordinator.claim_card(self.repo, str(self.cards_dir / "BILL-A.md"), "service-coder")
+        rec = self.tmp / "a_receipt.md"
+        rec.write_text("# PASS\n", encoding="utf-8")
+        coordinator.complete_run(self.repo, "BILL-A", rec)
+
+        ran_cards: list[str] = []
+
+        def coder_b(req: service_build_runner.RunnerRequest) -> service_build_runner.RunnerResponse:
+            ran_cards.append(str(req.card_id))
+            (req.cwd / "services" / "billing" / "app.py").write_text("def late_fee(amount):\n    return amount // 10\n", encoding="utf-8")
+            return service_build_runner.RunnerResponse(
+                ok=True, returncode=0,
+                structured_output={"status": "done", "diff_stat": "1", "tests": ["ok"], "receipt": "ok", "needs_human": False, "summary": "B done"},
+            )
+
+        ok_ver = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0, structured_output={"verdict": "PASS", "issues": [], "tampering_checked": True, "summary": "ok"},
+        )
+        cfg = service_build.BuildConfig(
+            cards_dir=self.cards_dir, base_branch="main", quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks(),
+        )
+        res_resume = service_build.run_build(self.repo, self.cards_dir, runner=_ScriptedRunner(coder_b, ok_ver), config=cfg)
+        self.assertEqual(res_resume.status, "completed")
+        self.assertEqual(ran_cards, ["BILL-B"])
+        self.assertEqual(res_resume.completed, ("BILL-B",))
+
+        # 2. Full 2-wave run: Wave 2 snapshots fresh HEAD containing Wave 1's merged code & stays stable across retries
+        (self.cards_dir / "BILL-W1.md").write_text(_make_ready_card("BILL-W1", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        (self.cards_dir / "BILL-W2.md").write_text(
+            _make_ready_card("BILL-W2", "billing", ["services/billing/app.py"], depends_on=["BILL-W1"]), encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add W1 W2"], cwd=str(self.repo), check=True)
+
+        w2_prompts: list[str] = []
+
+        def wave_coder(req: service_build_runner.RunnerRequest) -> service_build_runner.RunnerResponse:
+            if req.card_id == "BILL-W1":
+                (req.cwd / "services" / "billing" / "app.py").write_text(
+                    "def wave1_sentinel():\n    return 42\ndef late_fee(amount):\n    return amount // 10\n",
+                    encoding="utf-8",
+                )
+            else:
+                w2_prompts.append(req.prompt)
+                if req.attempt == 1:
+                    (req.cwd / "services" / "billing" / "app.py").write_text("def late_fee(amount):\n    return 0\n", encoding="utf-8")
+                else:
+                    (req.cwd / "services" / "billing" / "app.py").write_text(
+                        "def wave1_sentinel():\n    return 42\ndef late_fee(amount):\n    return amount // 10\n",
+                        encoding="utf-8",
+                    )
+            return service_build_runner.RunnerResponse(
+                ok=True, returncode=0,
+                structured_output={"status": "done", "diff_stat": "1", "tests": ["ok"], "receipt": "ok", "needs_human": False, "summary": "ok"},
+            )
+
+        res_waves = service_build.run_build(self.repo, self.cards_dir, runner=_ScriptedRunner(wave_coder, ok_ver), config=cfg)
+        self.assertEqual(res_waves.status, "completed")
+        self.assertEqual(len(w2_prompts), 2)
+        p1_head = w2_prompts[0].split(cost_policy.CACHE_BREAKPOINT, 1)[0]
+        p2_head = w2_prompts[1].split(cost_policy.CACHE_BREAKPOINT, 1)[0]
+        self.assertIn("wave1_sentinel", p1_head)
+        self.assertEqual(p1_head, p2_head)
+
+    def test_cross_process_pid_guard_red_fit_block_gaps_injection_quota_refresh_budget_and_claude_cli(self) -> None:
+        import socket
+
+        # 1. Cross-process live-PID guard refuses hijack unless force_reclaim=True or dead PID
+        (self.cards_dir / "BILL-OWN.md").write_text(_make_ready_card("BILL-OWN", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add BILL-OWN"], cwd=str(self.repo), check=True)
+        spec = service_build.load_cards(self.repo, self.cards_dir)[0]
+        claimed = coordinator.claim_card(self.repo, str(self.cards_dir / "BILL-OWN.md"), "service-coder")
+        claimed["owner_pid"] = os.getppid()
+        claimed["owner_host"] = socket.gethostname()
+        run_ledger.save_run(self.repo, claimed)
+
+        cfg_base = service_build.BuildConfig(cards_dir=self.cards_dir, base_branch="main", quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks())
+        with self.assertRaisesRegex(coordinator.CoordinatorError, "live PID"):
+            service_build._claim_or_resume(self.repo, spec, "main", cfg_base)
+
+        cfg_force = service_build.BuildConfig(
+            cards_dir=self.cards_dir, base_branch="main", force_reclaim=True,
+            quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks(),
+        )
+        reclaimed, _wt = service_build._claim_or_resume(self.repo, spec, "main", cfg_force)
+        self.assertEqual(reclaimed["owner_pid"], os.getpid())
+        coordinator.abort_run(self.repo, "BILL-OWN", "reset")
+
+        # 2. Context Pack ## Gaps passed below CACHE_BREAKPOINT + quota refresh before Attempt 2 pauses on drop
+        call_count = 0
+
+        def dropping_quota(fam: str) -> quota_scheduler.QuotaDecision:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return self._healthy_quota(fam)
+            low = quota_scheduler.parse_agy_usage(
+                "Gemini  Five hour limit remaining  5%  2026-12-30 18:00 UTC\n"
+                "Claude  Five hour limit remaining  80%  2026-12-30 18:00 UTC\n"
+            )
+            return quota_scheduler.check_quota(fam, snapshot=low)
+
+        seen_prompts: list[str] = []
+
+        def fail_once_coder(req: service_build_runner.RunnerRequest) -> service_build_runner.RunnerResponse:
+            seen_prompts.append(req.prompt)
+            return service_build_runner.RunnerResponse(
+                ok=True, returncode=0,
+                structured_output={"status": "done", "diff_stat": "0", "tests": [], "receipt": "", "needs_human": False, "summary": "broken"},
+                usage={"input_tokens": 500, "output_tokens": 100},
+            )
+
+        ok_ver = lambda req: service_build_runner.RunnerResponse(
+            ok=True, returncode=0, structured_output={"verdict": "PASS", "issues": [], "tampering_checked": True, "summary": "ok"},
+        )
+        with mock.patch(
+            "agent_os.service_build_prep.prep_context_pack",
+            return_value=(f"# Static\n{cost_policy.CACHE_BREAKPOINT}\n## Gaps\n- Missing refund schema\n", "# Static"),
+        ):
+            out_pause = service_build.run_card_lifecycle(
+                self.repo, spec, _ScriptedRunner(fail_once_coder, ok_ver),
+                config=service_build.BuildConfig(
+                    cards_dir=self.cards_dir, base_branch="main", quota_checker=dropping_quota, gate_hooks=_passing_gate_hooks(),
+                ),
+            )
+        self.assertEqual(out_pause.status, "quota_pause")
+        self.assertEqual(len(seen_prompts), 1)
+        dyn_part = seen_prompts[0].split(cost_policy.CACHE_BREAKPOINT, 1)[1]
+        self.assertIn("Missing refund schema", dyn_part)
+        coordinator.abort_run(self.repo, "BILL-OWN", "reset")
+
+        # 3. Global run token circuit breaker halts cleanly with budget_exceeded
+        out_budget = service_build.run_build(
+            self.repo, self.cards_dir, runner=_ScriptedRunner(fail_once_coder, ok_ver),
+            config=service_build.BuildConfig(
+                cards_dir=self.cards_dir, base_branch="main", max_tokens=200,
+                quota_checker=self._healthy_quota, gate_hooks=_passing_gate_hooks(),
+            ),
+        )
+        self.assertEqual(out_budget.status, "escalated")
+        self.assertTrue(out_budget.needs_human)
+        self.assertEqual(out_budget.outcomes["BILL-OWN"].failure_category, "budget_exceeded")
+
+        # 4. RED fit_report blocks run_build & run_next unless allow_unfit=True
+        (self.repo / "services" / "billing" / "contracts" / "huge.yaml").write_text("k: " + ("a" * 150_000), encoding="utf-8")
+        with mock.patch.object(context_fit, "_get_bpe_encoder", return_value=None):
+            with self.assertRaisesRegex(ValueError, "allow-unfit"):
+                service_build.run_build(self.repo, self.cards_dir, runner=_ScriptedRunner(fail_once_coder, ok_ver), config=cfg_base)
+            with self.assertRaisesRegex(ValueError, "allow-unfit"):
+                service_build.run_next(self.repo, self.cards_dir, runner=_ScriptedRunner(fail_once_coder, ok_ver), config=cfg_base)
+        (self.repo / "services" / "billing" / "contracts" / "huge.yaml").unlink()
+
+        # 5. CLI parses new flags (--runner claude, --unsafe-no-sandbox, --allow-unfit, --force-reclaim, --max-wall-seconds, --max-tokens)
+        from agent_os import service_build_cli
+        parsed = service_build_cli.build_parser().parse_args([
+            "run", "--runner", "claude", "--unsafe-no-sandbox", "--allow-unfit",
+            "--force-reclaim", "--max-wall-seconds", "120", "--max-tokens", "50000", "--max-budget-usd", "3.5",
+        ])
+        cli_cfg = service_build_cli._cfg_from_args(parsed)
+        self.assertEqual(cli_cfg.runner, "claude")
+        self.assertTrue(cli_cfg.unsafe_no_sandbox and cli_cfg.allow_unfit and cli_cfg.force_reclaim)
+        self.assertEqual((cli_cfg.max_wall_seconds, cli_cfg.max_tokens, cli_cfg.max_budget_usd), (120, 50000, 3.5))
+
+        # 6. BuildConfig(runner="claude") uses UsdBudgetQuotaProvider without ever calling `agy usage`
+        coordinator.abort_run(self.repo, "BILL-OWN", "reset for claude budget test")
+        def ok_claude_coder(req: service_build_runner.RunnerRequest) -> service_build_runner.RunnerResponse:
+            (req.cwd / "services" / "billing" / "app.py").write_text("def late_fee(amount):\n    return amount // 10\n", encoding="utf-8")
+            return service_build_runner.RunnerResponse(
+                ok=True, returncode=0,
+                structured_output={"status": "done", "diff_stat": "1", "tests": ["ok"], "receipt": "ok", "needs_human": False, "summary": "done"},
+                usage={"input_tokens": 100, "output_tokens": 50, "cost_usd": 0.25},
+            )
+        with mock.patch("agent_os.quota_scheduler.fetch_agy_usage", side_effect=AssertionError("agy usage must not be called for claude")):
+            res_cl_usd = service_build.run_build(
+                self.repo, self.cards_dir, runner=_ScriptedRunner(ok_claude_coder, ok_ver),
+                config=service_build.BuildConfig(
+                    cards_dir=self.cards_dir, base_branch="main", runner="claude", max_budget_usd=5.0,
+                    gate_hooks=_passing_gate_hooks(),
+                ),
+            )
+        self.assertEqual(res_cl_usd.status, "completed")
+
 
 if __name__ == "__main__":
     unittest.main()
