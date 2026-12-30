@@ -383,7 +383,15 @@ class WorkflowPolicyTests(unittest.TestCase):
         triggers = self.triggers()
         self.assertIn("ready_for_review", triggers["pull_request"]["types"])
         self.assertIn("edited", triggers["pull_request"]["types"])
-        self.assertEqual(triggers["push"]["branches"], ["main"])
+        self.assertIn("labeled", triggers["pull_request"]["types"])
+        self.assertIn("unlabeled", triggers["pull_request"]["types"])
+        self.assertIn("push", triggers)
+        self.assertNotIn("branches", triggers["push"] or {})
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(
+            self.workflow.get("concurrency"),
+            {"group": "quality-gates-${{ github.ref }}", "cancel-in-progress": True},
+        )
 
     def test_workflow_grants_only_read_permissions(self):
         permissions = self.workflow["permissions"]
@@ -392,7 +400,9 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job.get("name", job_key)):
                 job_permissions = job.get("permissions", {"x": "read"})
                 if job_key == "codeql":
-                    self.assertEqual(job_permissions, {"security-events": "write"})
+                    self.assertEqual(job_permissions.get("security-events"), "write")
+                    other_perms = {k: v for k, v in job_permissions.items() if k != "security-events"}
+                    self.assertTrue(set(other_perms.values()).issubset({"read"}))
                 else:
                     self.assertEqual(set(job_permissions.values()), {"read"})
 
@@ -433,9 +443,92 @@ class WorkflowPolicyTests(unittest.TestCase):
             "python tools/validate_constitution.py",
             "python tools/generate_github_templates.py --check",
             "python tools/check_pull_request.py check",
+            "python -m agent_os.catalog_query validate --fit",
         ):
             with self.subTest(command=command):
                 self.assertIn(command, all_commands)
+
+    def test_workflow_uses_node24_pinned_actions_and_guards_ghas_for_private_repos(self):
+        expected_pins = (
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
+            "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1",
+            "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7",
+            "github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7",
+            "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7",
+        )
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        for pin in expected_pins:
+            with self.subTest(pin=pin):
+                self.assertIn(pin, text)
+
+        ghas_guard = "github.event.repository.private == false || vars.ENABLE_GHAS == 'true'"
+        for job_key in ("dependency-review", "codeql"):
+            steps = self.workflow["jobs"][job_key]["steps"]
+            action_steps = [s for s in steps if "uses" in s]
+            self.assertTrue(action_steps, f"{job_key} has no action steps")
+            for step in action_steps:
+                self.assertEqual(step.get("if"), ghas_guard)
+            notice_steps = [s for s in steps if "run" in s and "ENABLE_GHAS" in s["run"]]
+            self.assertTrue(notice_steps, f"{job_key} missing private-repo skip notice step")
+
+    def test_workflow_forwards_pr_labels_via_env_and_not_inline_expression(self):
+        pr_steps = self.workflow["jobs"]["pull-request-gate"]["steps"]
+        check_step = next(s for s in pr_steps if "check_pull_request.py check" in s.get("run", ""))
+        env = check_step.get("env", {})
+        self.assertEqual(
+            env.get("PR_LABELS_JSON"),
+            "${{ toJSON(github.event.pull_request.labels.*.name) }}",
+        )
+        self.assertIn("--label", check_step["run"])
+        self.assertNotIn("${{", check_step["run"])
+
+    def test_pr_label_env_parsing_forwards_size_waived_to_cli(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            body_path = Path(directory) / "pr-body.md"
+            card_path = Path(directory) / "card.md"
+            body_path.write_text(
+                FILLED_PULL_REQUEST + "\nSize waiver: Atomic mechanical migration.\n",
+                encoding="utf-8",
+            )
+            card_path.write_text(pilot_card("Passed"), encoding="utf-8")
+            script = (
+                "set -e\n"
+                "label_args=()\n"
+                "while IFS= read -r label; do\n"
+                '  [ -n "$label" ] && label_args+=(--label "$label")\n'
+                "done < <(\"$PYTHON_BIN\" -c 'import json, os; [print(x) for x in (json.loads(os.environ.get(\"PR_LABELS_JSON\") or \"[]\") or []) if isinstance(x, str)]')\n"
+                '"$PYTHON_BIN" "$CHECK_SCRIPT" check --pr-body "$PR_BODY_PATH" --card "$CARD_PATH" --draft false --changed-lines 650 "${label_args[@]}"\n'
+            )
+            base_env = dict(
+                os.environ,
+                PYTHON_BIN=sys.executable,
+                CHECK_SCRIPT=str(CHECK_SCRIPT),
+                PR_BODY_PATH=str(body_path),
+                CARD_PATH=str(card_path),
+            )
+            waived = subprocess.run(
+                ["bash", "-c", script],
+                env=dict(base_env, PR_LABELS_JSON='["size/waived", "area: ci"]'),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(waived.returncode, 0, waived.stdout + waived.stderr)
+
+            for raw_json in ("[]", "null", ""):
+                with self.subTest(PR_LABELS_JSON=raw_json):
+                    unwaived = subprocess.run(
+                        ["bash", "-c", script],
+                        env=dict(base_env, PR_LABELS_JSON=raw_json),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(unwaived.returncode, 1)
+                    self.assertIn("small-batch ceiling", unwaived.stdout)
 
 
 if __name__ == "__main__":

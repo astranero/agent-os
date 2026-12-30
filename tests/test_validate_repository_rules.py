@@ -63,7 +63,12 @@ VALID_CODEOWNERS = """\
 VALID_DEPENDABOT = {
     "version": 2,
     "updates": [
-        {"package-ecosystem": "github-actions", "directory": "/", "schedule": {"interval": "weekly"}},
+        {
+            "package-ecosystem": "github-actions",
+            "directory": "/",
+            "schedule": {"interval": "weekly"},
+            "groups": {"codeql-action": {"patterns": ["github/codeql-action*"]}},
+        },
         {"package-ecosystem": "pip", "directory": "/", "schedule": {"interval": "weekly"}},
     ],
 }
@@ -188,6 +193,25 @@ class DependabotTests(unittest.TestCase):
     def test_wrong_version_fails(self):
         config = dict(VALID_DEPENDABOT, version=1)
         self.assertIn("version", "\n".join(rules.find_dependabot_problems(config)))
+
+    def test_ungrouped_codeql_action_in_dependabot_fails(self):
+        config = copy.deepcopy(VALID_DEPENDABOT)
+        config["updates"][0].pop("groups")
+        problems = rules.find_dependabot_problems(config)
+        self.assertIn("github/codeql-action*", "\n".join(problems))
+
+    def test_real_dependabot_groups_codeql_actions(self):
+        config = yaml.safe_load((PROJECT_ROOT / rules.DEPENDABOT_PATH).read_text(encoding="utf-8"))
+        gh_updates = [
+            u for u in config.get("updates", []) if u.get("package-ecosystem") == "github-actions"
+        ]
+        self.assertEqual(len(gh_updates), 1)
+        patterns = [
+            pattern
+            for group in (gh_updates[0].get("groups") or {}).values()
+            for pattern in (group.get("patterns") or [])
+        ]
+        self.assertIn("github/codeql-action*", patterns)
 
 
 class RealRepositoryTests(unittest.TestCase):

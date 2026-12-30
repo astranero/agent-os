@@ -71,6 +71,7 @@ PLACEHOLDER_OWNERS = {
 }
 
 REQUIRED_DEPENDABOT_ECOSYSTEMS = ("github-actions", "pip")
+CODEQL_ACTION_GROUP_PATTERNS = frozenset({"github/codeql-action*", "github/codeql-action/*"})
 
 
 # ---------------------------------------------------------------- ruleset
@@ -231,20 +232,47 @@ def find_codeowners_problems(text: str) -> list[str]:
 # ------------------------------------------------------------- Dependabot
 
 
+def _group_matches_codeql(group_cfg: Any) -> bool:
+    """Return True if a single Dependabot group config matches `github/codeql-action*`."""
+    if not isinstance(group_cfg, dict):
+        return False
+    patterns = group_cfg.get("patterns")
+    if not isinstance(patterns, list):
+        return False
+    return any(isinstance(p, str) and p.strip() in CODEQL_ACTION_GROUP_PATTERNS for p in patterns)
+
+
+def _has_codeql_action_group(updates: Sequence[Any]) -> bool:
+    """Return True if a `github-actions` update entry groups `github/codeql-action*`."""
+    for update in updates:
+        if not isinstance(update, dict) or update.get("package-ecosystem") != "github-actions":
+            continue
+        groups = update.get("groups")
+        if isinstance(groups, dict) and any(_group_matches_codeql(cfg) for cfg in groups.values()):
+            return True
+    return False
+
+
 def find_dependabot_problems(config: dict[str, Any]) -> list[str]:
-    """Verify Dependabot configuration version and scheduled ecosystems."""
+    """Verify Dependabot configuration version, scheduled ecosystems, and CodeQL grouping."""
     problems: list[str] = []
     if config.get("version") != 2:
         problems.append("dependabot.yml: version must be 2")
 
+    updates = config.get("updates", [])
     watched = {
         update.get("package-ecosystem")
-        for update in config.get("updates", [])
-        if update.get("schedule", {}).get("interval")
+        for update in updates
+        if isinstance(update, dict) and update.get("schedule", {}).get("interval")
     }
     for ecosystem in REQUIRED_DEPENDABOT_ECOSYSTEMS:
         if ecosystem not in watched:
             problems.append(f"dependabot.yml: must update '{ecosystem}' on a schedule")
+    if "github-actions" in watched and not _has_codeql_action_group(updates):
+        problems.append(
+            "dependabot.yml: github-actions updates must group 'github/codeql-action*' "
+            "so CodeQL actions stay on the same version"
+        )
     return problems
 
 

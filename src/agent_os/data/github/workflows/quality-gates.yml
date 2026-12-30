@@ -1,23 +1,27 @@
-# Quality gates for every pull request and every push to main.
+# Quality gates for every pull request, every branch push, and manual dispatch.
 #
 # Security notes:
 # - Read-only token: this workflow never writes to the repository.
 # - Pull-request text reaches shell commands only through environment
 #   variables, never through ${{ }} expressions inside `run`, so a crafted
 #   PR body cannot inject commands.
-# - Only GitHub's own open-source actions are used (reuse-first, no cost).
+# - Only GitHub's own open-source actions are used (reuse-first, no cost),
+#   pinned to full Node-24-ready commit SHAs.
 # - Dependabot PRs cannot contain `Closes #N`, so they skip only the
 #   linked-card job (approved by the project manager, 2026-11-20). The
 #   check uses the PR author, which only Dependabot can be; every other
 #   check and the code-owner review still apply.
+# - Dependency review and CodeQL run in full on public repositories and on
+#   private repositories that set repository variable ENABLE_GHAS=true,
+#   while succeeding cleanly with a notice on private repos without GHAS.
 
 name: Quality gates
 
 on:
   pull_request:
-    types: [opened, edited, reopened, synchronize, ready_for_review]
+    types: [opened, edited, reopened, synchronize, ready_for_review, labeled, unlabeled]
   push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -67,6 +71,14 @@ jobs:
       - name: Agent surface security and SKILL.md audit
         run: python tools/audit_agent_surface.py
 
+      - name: Service catalog context-fit
+        run: |
+          if [ -f catalog-info.yaml ]; then
+            PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}src:tools/_vendor" python -m agent_os.catalog_query validate --fit
+          else
+            echo "No catalog-info.yaml present; skipping service catalog context-fit."
+          fi
+
   pull-request-gate:
     name: Pull request and linked card
     if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
@@ -91,16 +103,22 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_ADDITIONS: ${{ github.event.pull_request.additions }}
           PR_DELETIONS: ${{ github.event.pull_request.deletions }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
           issue_number="$(python tools/check_pull_request.py linked-issue "$RUNNER_TEMP/pr-body.md")"
           gh issue view "$issue_number" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/card.md"
           changed_lines=$(( ${PR_ADDITIONS:-0} + ${PR_DELETIONS:-0} ))
+          label_args=()
+          while IFS= read -r label; do
+            [ -n "$label" ] && label_args+=(--label "$label")
+          done < <(python -c 'import json, os; [print(x) for x in (json.loads(os.environ.get("PR_LABELS_JSON") or "[]") or []) if isinstance(x, str)]')
           python tools/check_pull_request.py check \
             --pr-body "$RUNNER_TEMP/pr-body.md" \
             --card "$RUNNER_TEMP/card.md" \
             --draft "$PR_DRAFT" \
-            --changed-lines "$changed_lines"
+            --changed-lines "$changed_lines" \
+            "${label_args[@]}"
 
   dependency-review:
     name: Dependency review
@@ -111,31 +129,51 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+      - name: Dependency review (public repos or GHAS-enabled private repos)
+        if: github.event.repository.private == false || vars.ENABLE_GHAS == 'true'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
+
+      - name: Skip notice on private repos without GHAS
+        if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
+        run: echo "::notice::Skipping Dependency review on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
 
   codeql:
     name: CodeQL
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
+      contents: read
       security-events: write
     strategy:
       fail-fast: false
       matrix:
         language: [python]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout repository
+        if: github.event.repository.private == false || vars.ENABLE_GHAS == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
+      - name: Initialize CodeQL
+        if: github.event.repository.private == false || vars.ENABLE_GHAS == 'true'
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
 
-      - uses: github/codeql-action/autobuild@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
+      - name: Autobuild
+        if: github.event.repository.private == false || vars.ENABLE_GHAS == 'true'
+        uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
 
-      - uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
+      - name: Perform CodeQL Analysis
+        if: github.event.repository.private == false || vars.ENABLE_GHAS == 'true'
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
+
+      - name: Skip notice on private repos without GHAS
+        if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
+        run: echo "::notice::Skipping CodeQL on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
