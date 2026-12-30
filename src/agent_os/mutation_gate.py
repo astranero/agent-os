@@ -291,9 +291,12 @@ def _run_mut_cmd(
     if subprocess.run is not _ORIG_SUBPROCESS_RUN and cancel_token is None:
         return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout_s, check=False), None
     deny = service_build_sandbox.build_default_deny_reads(cwd)
+    bin_path = Path(cmd[0]).resolve() if (cmd and Path(cmd[0]).is_file()) else None
+    allow_reads = (bin_path,) if bin_path is not None else ()
     with service_build_sandbox.sandboxed_command(
         cmd, workspace=cwd, env=env, label="Mutation gate",
-        no_network=True, unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
+        no_network=True, unsafe_no_sandbox=unsafe_no_sandbox,
+        extra_deny_reads=deny, extra_allow_reads=allow_reads,
     ) as (eff_cmd, clean_env, surf):
         rc, out, timed_out = service_build_sandbox.run_cancellable_argv(eff_cmd, cwd, clean_env, timeout_s, cancel_token)
     if cancel_token is not None and cancel_token.is_cancelled() and rc == 130:

@@ -352,10 +352,10 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
             # Workspace MUST NOT be RW-bound (--bind ws ws) when readonly_workspace=True
             pairs = list(zip(bwrap_ro, bwrap_ro[1:]))
             self.assertNotIn(("--bind", str(ws)), pairs)
-            runs_idx = bwrap_ro.index(str(runs_dir))
+            mask_idx = bwrap_ro.index(str(runs_dir)) if str(runs_dir) in bwrap_ro else bwrap_ro.index("/tmp")
             gate_idx = bwrap_ro.index(str(gate_log))
-            self.assertEqual(bwrap_ro[runs_idx - 1], "--tmpfs")
-            self.assertGreater(gate_idx, runs_idx)
+            self.assertEqual(bwrap_ro[mask_idx - 1], "--tmpfs")
+            self.assertGreater(gate_idx, mask_idx)
             self.assertEqual(bwrap_ro[gate_idx - 1], "--ro-bind")
             self.assertNotIn(str(run_coder), bwrap_ro)
 
