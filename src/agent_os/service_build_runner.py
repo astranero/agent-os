@@ -18,6 +18,7 @@ from agent_os import parallel_scheduler, paths, run_ledger, telemetry, telemetry
 _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 DEFAULT_CODER_PERMISSIONS: tuple[str, ...] = (
+    "read_file(*)",
     "command(pytest)",
     "command(python3)",
     "command(node)",
@@ -28,6 +29,7 @@ DEFAULT_CODER_PERMISSIONS: tuple[str, ...] = (
     "command(repo-guard)",
     "command(agent-os)",
 )
+DEFAULT_VERIFIER_PERMISSIONS: tuple[str, ...] = ("read_file(*)",)
 DEFAULT_MCP_CONFIG_PATH = Path.home() / ".gemini" / "config" / "mcp_config.json"
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 DEFAULT_CONVERSATIONS_DIR = Path.home() / ".gemini" / "antigravity" / "conversations"
@@ -182,7 +184,8 @@ def build_verifier_command(
         mode=opts.mode or "accept-edits", output_fmt="json",
     )
     timeout_s = max(1, int(opts.timeout_s if opts.timeout_s is not None else 300))
-    return [*cmd, "--json-schema", str(schema_path), "--print-timeout", f"{timeout_s}s", "--log-file", str(log_path)]
+    settings = json.dumps({"permissions": {"allow": list(DEFAULT_VERIFIER_PERMISSIONS)}}, separators=(",", ":"))
+    return [*cmd, "--json-schema", str(schema_path), "--print-timeout", f"{timeout_s}s", "--log-file", str(log_path), "--settings", settings]
 
 
 def build_runner_env(

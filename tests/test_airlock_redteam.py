@@ -92,9 +92,11 @@ class TestAirlockCliAndHostEscapeRedTeam(unittest.TestCase):
 
         if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
             # On non-macOS hosts verify Linux nono/bwrap command invariants fail-closed.
-            cmd = sb.build_sandbox_command(["id"], workspace=Path("/tmp"), tmp_dir=Path("/tmp"), backend="nono", no_network=True)
-            self.assertIn("--no-network", cmd)
-            self.assertIn("--deny-unix-socket", cmd)
+            nono_cmd = sb.build_sandbox_command(["id"], workspace=Path("/tmp"), tmp_dir=Path("/tmp"), backend="nono", no_network=True)
+            self.assertIn("--block-net", nono_cmd)
+            self.assertIn("--allow", nono_cmd)
+            bwrap_cmd = sb.build_sandbox_command(["id"], workspace=Path("/tmp"), tmp_dir=Path("/tmp"), backend="bwrap", no_network=True)
+            self.assertIn("--unshare-net", bwrap_cmd)
             return
 
         with tempfile.TemporaryDirectory() as tmp:

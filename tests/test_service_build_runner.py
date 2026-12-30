@@ -89,7 +89,8 @@ class ServiceBuildRunnerTests(unittest.TestCase):
         self.assertEqual(verifier_cmd[verifier_cmd.index("--json-schema") + 1], str(verifier_schema))
         self.assertEqual(verifier_cmd[verifier_cmd.index("--print-timeout") + 1], "300s")
         self.assertEqual(verifier_cmd[verifier_cmd.index("--log-file") + 1], str(verifier_log))
-        self.assertNotIn("--settings", verifier_cmd)
+        verifier_settings = json.loads(verifier_cmd[verifier_cmd.index("--settings") + 1])
+        self.assertEqual(verifier_settings["permissions"]["allow"], ["read_file(*)"])
 
     def test_runner_env_preserves_real_home_sets_role_and_propagates_traceparent(self) -> None:
         real_home = os.environ.get("HOME", str(Path.home()))
