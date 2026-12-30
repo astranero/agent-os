@@ -161,6 +161,44 @@ class BootstrapProjectTests(unittest.TestCase):
             with self.assertRaisesRegex(bootstrap_project.BootstrapError, "malformed Agent OS markers"):
                 bootstrap_project.bootstrap_project(PROJECT_ROOT, target, options=opts)
 
+    def test_adopt_node_ts_repo_generates_polyglot_ci_and_grouped_dependabot(self) -> None:
+        import json
+
+        import yaml
+        from agent_os import validate_repository_rules
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ts-service"
+            target.mkdir()
+            (target / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "ts-service",
+                        "scripts": {"test": "vitest run", "typecheck": "tsc --noEmit"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (target / "package-lock.json").write_text("{}\n", encoding="utf-8")
+            opts = bootstrap_project.BootstrapOptions(owner="@demo", adopt=True)
+            bootstrap_project.bootstrap_project(None, target, options=opts)
+
+            wf_text = (target / ".github" / "workflows" / "quality-gates.yml").read_text(encoding="utf-8")
+            self.assertIn("actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0", wf_text)
+            self.assertIn("npm ci", wf_text)
+            self.assertIn("npm run typecheck", wf_text)
+            self.assertIn("npm test", wf_text)
+            self.assertIn("agent-os.git@main", wf_text)
+            self.assertIn("github.event.repository.private == false || vars.ENABLE_GHAS == 'true'", wf_text)
+            self.assertIn("PR_LABELS_JSON", wf_text)
+            wf = yaml.safe_load(wf_text)
+            self.assertEqual(wf["jobs"]["codeql"]["strategy"]["matrix"]["language"], ["javascript-typescript"])
+
+            dep = yaml.safe_load((target / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+            ecosystems = {u["package-ecosystem"] for u in dep["updates"]}
+            self.assertEqual(ecosystems, {"github-actions", "pip", "npm"})
+            self.assertEqual(validate_repository_rules.validate_repository(target), [])
+
 
 if __name__ == "__main__":
     unittest.main()

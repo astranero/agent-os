@@ -31,13 +31,13 @@ class AgentOsCliTests(unittest.TestCase):
         help_proc = self._run_module(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for cmd in (
-            "init", "adopt", "setup", "doctor", "profile", "compile",
+            "init", "adopt", "ci", "setup", "doctor", "profile", "compile",
             "verify", "audit", "card", "pr", "packet", "hook",
             "claim", "worktree", "watchdog", "status",
             "attempt", "complete", "heartbeat", "abort", "queue",
             "catalog", "service", "build", "bench",
         ):
-            self.assertIn(cmd, help_proc.stdout)
+            self.assertIn(f"\n  {cmd}", help_proc.stdout)
 
         ver_proc = self._run_module(["--version"])
         self.assertEqual(ver_proc.returncode, 0)
@@ -173,6 +173,33 @@ class AgentOsCliTests(unittest.TestCase):
             q_run = run_cli(["queue", "run", "--force", "--json"])
             self.assertEqual(q_run.returncode, 0, q_run.stdout + q_run.stderr)
             self.assertEqual(json.loads(q_run.stdout)["executed"][0]["status"], "completed")
+
+    def test_cli_ci_init_standalone_and_governed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            standalone = Path(directory) / "standalone-node"
+            standalone.mkdir()
+            (standalone / "package.json").write_text(
+                json.dumps({"name": "platform", "scripts": {"test": "node --test"}}),
+                encoding="utf-8",
+            )
+            (standalone / "package-lock.json").write_text("{}\n", encoding="utf-8")
+            proc = self._run_module(["ci", "init", "--root", str(standalone), "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "standalone")
+            self.assertIn(".github/workflows/ci.yml", payload["written"])
+            ci_text = (standalone / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("npm ci", ci_text)
+            self.assertIn("javascript-typescript", ci_text)
+
+            governed = Path(directory) / "governed-py"
+            (governed / ".ai").mkdir(parents=True)
+            (governed / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+            gov_proc = self._run_module(["ci", "init", "--root", str(governed), "--json"])
+            self.assertEqual(gov_proc.returncode, 0, gov_proc.stdout + gov_proc.stderr)
+            gov_payload = json.loads(gov_proc.stdout)
+            self.assertEqual(gov_payload["mode"], "thin")
+            self.assertIn(".github/workflows/quality-gates.yml", gov_payload["written"])
 
 
 if __name__ == "__main__":

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from agent_os import __version__
+from agent_os import __version__, ci_workflows
 
 AGENTS_START_MARKER = "<!-- agent-os:start -->"
 AGENTS_END_MARKER = "<!-- agent-os:end -->"
@@ -222,129 +223,12 @@ def add_optional_harness_files(
                 files[rel_path] = renderer()
 
 
-THIN_QUALITY_GATES_TEMPLATE = """# Lightweight Agent OS quality gates (thin mode — zero vendored Python tools).
-# Job names match `.ai/policies/main-branch-ruleset.json` in exact 4-job lockstep.
-
-name: Quality gates
-
-on:
-  pull_request:
-    types: [opened, edited, reopened, synchronize, ready_for_review]
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-  issues: read
-  pull-requests: read
-
-concurrency:
-  group: quality-gates-${{ github.ref }}
-  cancel-in-progress: true
-
-jobs:
-  repository-checks:
-    name: Tests, constitution, and template drift
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Install Agent OS CLI
-        run: python -m pip install --no-cache-dir "agent-os @ git+https://github.com/astranero/agent-os.git@v__VERSION__"
-
-      - name: Governance, provider drift, rules, and surface audit
-        run: |
-          python -m agent_os.validate_constitution
-          python -m agent_os.generate_github_templates --check
-          agent-os compile --check
-          python -m agent_os.validate_repository_rules
-          agent-os audit
-
-      - name: Project unit tests
-        run: python -m unittest discover -s tests -v
-
-  pull-request-gate:
-    name: Pull request and linked card
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Install Agent OS CLI
-        run: python -m pip install --no-cache-dir "agent-os @ git+https://github.com/astranero/agent-os.git@v__VERSION__"
-
-      - name: Check pull request and linked card
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
-          PR_ADDITIONS: ${{ github.event.pull_request.additions }}
-          PR_DELETIONS: ${{ github.event.pull_request.deletions }}
-        run: |
-          printf '%s\\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
-          issue_number="$(agent-os pr linked-issue "$RUNNER_TEMP/pr-body.md")"
-          gh issue view "$issue_number" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/card.md"
-          changed_lines=$(( ${PR_ADDITIONS:-0} + ${PR_DELETIONS:-0} ))
-          agent-os pr check \\
-            --pr-body "$RUNNER_TEMP/pr-body.md" \\
-            --card "$RUNNER_TEMP/card.md" \\
-            --draft "$PR_DRAFT" \\
-            --changed-lines "$changed_lines"
-
-  dependency-review:
-    name: Dependency review
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
-        with:
-          fail-on-severity: high
-
-  codeql:
-    name: CodeQL
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [python]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
-        with:
-          languages: ${{ matrix.language }}
-
-      - uses: github/codeql-action/autobuild@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
-
-      - uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
-        with:
-          category: "/language:${{ matrix.language }}"
-"""
+THIN_QUALITY_GATES_TEMPLATE = ci_workflows.render_thin_quality_gates_workflow("__VERSION__")
 
 
-def render_thin_quality_gates_workflow(version: str = __version__) -> str:
-    """Render lightweight 4-job GitHub Actions workflow using installed `agent-os` CLI."""
-    return THIN_QUALITY_GATES_TEMPLATE.replace("__VERSION__", version)
+def render_thin_quality_gates_workflow(
+    version: str = __version__, root: Path | str | None = None
+) -> str:
+    """Render stack-aware 4-job GitHub Actions workflow using installed `agent-os` CLI."""
+    stack = ci_workflows.detect_repo_ci_stack(root)
+    return ci_workflows.render_thin_quality_gates_workflow(version=version, stack=stack)

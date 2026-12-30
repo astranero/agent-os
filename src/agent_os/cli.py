@@ -4,6 +4,7 @@
 Commands:
     init      Initialize a fresh Agent OS project directory (thin default, --vendor-tools opt-in)
     adopt     Non-destructively adopt Agent OS in an existing repository
+    ci        Generate polyglot, private-repo-safe GitHub Actions and Dependabot workflows
     setup     Install global or repo rules, skills, and hooks across harnesses
     doctor    Verify self-containment, fail-closed hooks, duplicates, and security
     profile   Apply or export a declarative non-secret machine profile
@@ -49,6 +50,7 @@ CLI_VERSION = __version__
 SUBCOMMAND_HELP: dict[str, str] = {
     "init": "Initialize a fresh Agent OS project directory (thin default, --vendor-tools opt-in)",
     "adopt": "Non-destructively adopt Agent OS in an existing repository",
+    "ci": "Generate polyglot, private-repo-safe GitHub Actions and Dependabot workflows",
     "setup": "Configure global or repo Agent OS rules, skills, and hooks across harnesses",
     "doctor": "Diagnose wheel self-containment, active fail-closed hooks, and duplicates",
     "profile": "Apply or export a declarative non-secret machine profile manifest",
@@ -111,6 +113,11 @@ def _run_bootstrap(mode: str, rest: list[str]) -> int:
     from agent_os import bootstrap_project
 
     return int(bootstrap_project.main(forwarded))
+
+
+def _dispatch_ci(rest: list[str]) -> int:
+    from agent_os import ci_workflows
+    return int(ci_workflows.main(rest))
 
 
 def _dispatch_setup(rest: list[str]) -> int:
@@ -208,6 +215,7 @@ def _dispatch_workflow(command: str) -> Callable[[list[str]], int]:
 
 
 DIRECT_HANDLERS: dict[str, Callable[[list[str]], int]] = {
+    "ci": _dispatch_ci,
     "setup": _dispatch_setup,
     "doctor": _dispatch_doctor,
     "profile": _dispatch_profile,

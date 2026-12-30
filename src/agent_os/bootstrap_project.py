@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_os import __version__, compile_providers, generate_github_templates, harness_templates, resources
+from agent_os import __version__, ci_workflows, compile_providers, generate_github_templates, harness_templates, resources
 from agent_os import validate_repository_rules as repo_rules
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -362,9 +362,9 @@ def _write_if_allowed(path: Path, content: str, overwrite: bool) -> None:
 
 
 def _materialize_thin_bundled_assets(dst: Path, overwrite: bool) -> None:
-    """Copy `.ai/` and `.github/dependabot.yml` from bundled package data without Python tools."""
+    """Copy `.ai/` from bundled package data without vendored Python tools."""
     for rel_path, raw_bytes in sorted(resources.bundled_data_files().items()):
-        if not (rel_path.startswith(".ai/") or rel_path == ".github/dependabot.yml"):
+        if not rel_path.startswith(".ai/"):
             continue
         dest = dst / rel_path
         if dest.is_symlink():
@@ -384,12 +384,15 @@ def _copy_framework_files(src: Path | None, dst: Path, overwrite: bool, *, vendo
             _materialize_thin_bundled_assets(dst, overwrite=overwrite)
         else:
             _copy_directory_safe(src, ".ai", dst, overwrite=overwrite)
-            dep_src = src / ".github" / "dependabot.yml"
-            if dep_src.is_file():
-                _write_if_allowed(dst / ".github" / "dependabot.yml", dep_src.read_text(encoding="utf-8"), overwrite=overwrite)
+        stack = ci_workflows.detect_repo_ci_stack(dst)
+        _write_if_allowed(
+            dst / ".github" / "dependabot.yml",
+            ci_workflows.render_dependabot_yml(stack, include_pip=True),
+            overwrite=overwrite,
+        )
         _write_if_allowed(
             dst / ".github" / "workflows" / "quality-gates.yml",
-            harness_templates.render_thin_quality_gates_workflow(__version__),
+            harness_templates.render_thin_quality_gates_workflow(__version__, root=dst),
             overwrite=overwrite,
         )
         return
