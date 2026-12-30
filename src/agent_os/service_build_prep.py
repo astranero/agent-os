@@ -253,7 +253,11 @@ def progress_tail(wt: Path, service: str | None) -> str:
 
 def commit_worktree_changes(wt: Path, card_id: str, service: str | None) -> None:
     """Stage and commit worktree changes (excluding `.agent-os/`) ahead of serial MergeQueue."""
-    _require_git(wt, "add", "-A", "--", ".", ":!.agent-os")
+    _require_git(wt, "add", "-A")
+    subprocess.run(
+        [*service_build_sandbox.SAFE_GIT_PREFIX, "reset", "-q", "--", ".agent-os"],
+        cwd=str(wt), capture_output=True, text=True, check=False,
+    )
     diff = _require_git(wt, "diff", "--cached", "--name-only")
     if diff.stdout.strip():
         _require_git(wt, "commit", "-m", f"feat({service or 'repo'}): complete {card_id}")

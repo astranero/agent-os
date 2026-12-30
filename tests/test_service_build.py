@@ -775,6 +775,28 @@ class ServiceBuildTests(unittest.TestCase):
             )
         self.assertEqual(res_cl_usd.status, "completed")
 
+    def test_commit_worktree_changes_handles_gitignored_agent_os_and_abort_prunes_card_branch(self) -> None:
+        from agent_os import service_build_prep
+
+        (self.repo / ".gitignore").write_text(".agent-os/\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "ignore .agent-os"], cwd=str(self.repo), check=True)
+        (self.repo / ".agent-os").mkdir(exist_ok=True)
+        (self.repo / ".agent-os" / "run.json").write_text('{"card_id": "X"}\n', encoding="utf-8")
+        (self.repo / "services" / "billing" / "app.py").write_text("def late_fee(amount):\n    return amount // 5\n", encoding="utf-8")
+        service_build_prep.commit_worktree_changes(self.repo, "BILL-GI", "billing")
+        files_in_head = subprocess.check_output(["git", "show", "--name-only", "--format=", "HEAD"], cwd=str(self.repo), text=True).splitlines()
+        self.assertIn("services/billing/app.py", files_in_head)
+        self.assertFalse(any(f.startswith(".agent-os") for f in files_in_head))
+
+        card_p = self.cards_dir / "BILL-AB.md"
+        card_p.write_text(_make_ready_card("BILL-AB", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        run = coordinator.claim_card(self.repo, card_p, "service-coder", coordinator.ClaimOptions(use_worktree=True, worktree_base=self.tmp / "wts"))
+        branch = str(run["branch"])
+        self.assertEqual(subprocess.run(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=str(self.repo), capture_output=True).returncode, 0)
+        coordinator.abort_run(self.repo, "BILL-AB", "cleanup test")
+        self.assertNotEqual(subprocess.run(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=str(self.repo), capture_output=True).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -416,6 +416,13 @@ def record_attempt(
     return run
 
 
+def _cleanup_card_worktree_and_branch(root: Path, run: dict[str, Any]) -> None:
+    cleanup_orphaned_worktree(root, run.get("worktree_path"), force=True)
+    branch = str(run.get("branch") or "")
+    if branch.startswith("card/") and SAFE_BRANCH_RE.match(branch):
+        _run_git(["branch", "-D", branch], Path(root).resolve())
+
+
 def complete_run(root: Path, card_id: str, receipt_path: Path, *, clean_wt: bool = True) -> dict[str, Any]:
     """Mark an active run completed after verifying a non-empty Verification Receipt exists."""
     safe_card = _sanitize_id(card_id)
@@ -432,7 +439,7 @@ def complete_run(root: Path, card_id: str, receipt_path: Path, *, clean_wt: bool
         run_ledger.save_run(root, run)
         run_ledger.clear_run_pointers(root, run)
     if clean_wt:
-        cleanup_orphaned_worktree(root, run.get("worktree_path"), force=True)
+        _cleanup_card_worktree_and_branch(root, run)
     run_ledger.emit_ledger_span("complete", run)
     return run
 
@@ -450,7 +457,7 @@ def abort_run(root: Path, card_id: str, reason: str, *, clean_wt: bool = True) -
         run_ledger.save_run(root, run)
         run_ledger.clear_run_pointers(root, run)
     if clean_wt:
-        cleanup_orphaned_worktree(root, run.get("worktree_path"), force=True)
+        _cleanup_card_worktree_and_branch(root, run)
     run_ledger.emit_ledger_span("abort", run)
     return run
 
