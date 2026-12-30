@@ -551,14 +551,10 @@ def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[st
     return Path(raw_path)
 
 
-def _select_run_backend(
-    req_backend: str, workspace: Path, extra_deny: tuple[Path, ...], extra_deny_writes: tuple[Path, ...] = (),
-) -> str | None:
+def _select_run_backend(req_backend: str, workspace: Path, extra_deny: tuple[Path, ...], extra_deny_writes: tuple[Path, ...] = ()) -> str | None:
     backend = resolve_backend(req_backend)
     needs_bwrap = bool(_workspace_denied_subpaths(workspace.resolve(), extra_deny) or extra_deny_writes)
-    if req_backend == "auto" and backend == "nono" and needs_bwrap and is_bwrap_supported():
-        return "bwrap"
-    return backend
+    return "bwrap" if (req_backend == "auto" and backend == "nono" and needs_bwrap and is_bwrap_supported()) else backend
 
 
 def _clean_run_env(env: Mapping[str, str] | None, options: Mapping[str, object]) -> dict[str, str]:
@@ -569,17 +565,12 @@ def _clean_run_env(env: Mapping[str, str] | None, options: Mapping[str, object])
 
 
 def run_in_sandbox(
-    command: Sequence[str],
-    *,
-    workspace: Path,
-    tmp_dir: Path,
-    env: Mapping[str, str] | None = None,
-    **options: object,
+    command: Sequence[str], *, workspace: Path, tmp_dir: Path,
+    env: Mapping[str, str] | None = None, **options: object,
 ) -> subprocess.CompletedProcess[str]:
     """Execute `command` inside a kernel sandbox with sanitized environment and fail-closed defaults."""
     req_backend = str(options.get("backend") or "auto")
-    extra_deny = _path_tuple(options.get("extra_deny_reads"))
-    extra_deny_w = _path_tuple(options.get("extra_deny_writes"))
+    extra_deny, extra_deny_w = _path_tuple(options.get("extra_deny_reads")), _path_tuple(options.get("extra_deny_writes"))
     timeout = float(options.get("timeout") or 120.0)
     clean_env = _clean_run_env(env, options)
     backend = _select_run_backend(req_backend, workspace, extra_deny, extra_deny_w)
@@ -589,19 +580,16 @@ def run_in_sandbox(
                 f"No kernel sandbox backend available for requested='{req_backend}'. Refusing unsandboxed execution."
             )
         return subprocess.run(list(command), cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
-
     tmp_dir.mkdir(parents=True, exist_ok=True)
     clean_env["TMPDIR"] = str(tmp_dir.resolve())
     profile_file = _write_seatbelt_tempfile(workspace, tmp_dir, options) if backend == "seatbelt" else None
     try:
         argv = build_sandbox_command(
-            command, workspace=workspace, tmp_dir=tmp_dir, backend=backend,
-            profile_path=profile_file, no_network=bool(options.get("no_network", False)),
-            extra_deny_reads=extra_deny,
+            command, workspace=workspace, tmp_dir=tmp_dir, backend=backend, profile_path=profile_file,
+            no_network=bool(options.get("no_network", False)), extra_deny_reads=extra_deny,
             extra_allow_reads=_path_tuple(options.get("extra_allow_reads")),
             extra_allow_writes=_path_tuple(options.get("extra_allow_writes")),
-            extra_deny_writes=extra_deny_w,
-            readonly_workspace=bool(options.get("readonly_workspace", False)),
+            extra_deny_writes=extra_deny_w, readonly_workspace=bool(options.get("readonly_workspace", False)),
         )
         return subprocess.run(argv, cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
     finally:

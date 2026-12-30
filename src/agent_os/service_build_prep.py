@@ -572,31 +572,27 @@ def build_escalation_packet(
     repo_root: Path, card: parallel_scheduler.CardSpec, state_info: Mapping[str, Any], reason: str,
 ) -> dict[str, Any]:
     """Assemble full provenance escalation packet for a Strike-3 or `needs_human` halt."""
-    ledger_id = str(state_info["ledger_id"])
-    worktree = Path(state_info["worktree"])
-    last_digest = state_info.get("last_digest")
-    run = run_ledger.load_run(repo_root, ledger_id) or state_info.get("run") or {}
-    diff_stat = git(worktree, "diff", "--stat").stdout.strip() or "(clean)"
+    worktree, last_digest = Path(state_info["worktree"]), state_info.get("last_digest")
+    run = run_ledger.load_run(repo_root, str(state_info["ledger_id"])) or state_info.get("run") or {}
     return {
         "card_id": card.card_id, "service": card.service, "reason": reason,
-        "attempts": list(run.get("attempts") or ()), "git_diff_stat": diff_stat, "worktree_path": str(worktree),
+        "attempts": list(run.get("attempts") or ()), "worktree_path": str(worktree),
+        "git_diff_stat": git(worktree, "diff", "--stat").stdout.strip() or "(clean)",
         "last_failure_digest": last_digest.summary_text if last_digest else "",
         "unverified_surfaces": sorted(set(state_info.get("unverified") or ())),
     }
 
 
-def resolve_active_levers(
-    repo_root: Path, card_id: str | None, requested: tuple[str, ...] | None, cost_mode: str | None,
-) -> tuple[str, ...]:
+def resolve_active_levers(repo_root: Path, card_id: str | None, requested: tuple[str, ...] | None, cost_mode: str | None) -> tuple[str, ...]:
     """Load cost policy and validate active levers against strict/experiment mode."""
     c_policy = cost_policy.load_cost_policy(repo_root=repo_root)
-    raw = requested if requested is not None else cost_policy.default_active_levers(c_policy)
-    return cost_policy.validate_levers(raw, policy=c_policy, mode=cost_mode, card_id=card_id)
+    return cost_policy.validate_levers(
+        requested if requested is not None else cost_policy.default_active_levers(c_policy),
+        policy=c_policy, mode=cost_mode, card_id=card_id,
+    )
 
 
-def partition_ledger_statuses(
-    repo_root: Path, cards: list[parallel_scheduler.CardSpec],
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+def partition_ledger_statuses(repo_root: Path, cards: list[parallel_scheduler.CardSpec]) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Map tracked run ledger statuses back to `(completed, resumable, escalated)` card IDs."""
     lid_to_cid = {ledger_card_id(c): c.card_id for c in cards}
     runs = run_ledger.list_runs(repo_root)

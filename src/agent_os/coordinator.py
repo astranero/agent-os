@@ -588,12 +588,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     """CLI entrypoint for Agent OS git-native coordination."""
     options = build_coordinator_parser().parse_args(list(arguments) if arguments is not None else None)
     options.root = resolve_project_root(options.root)
+    dispatch = {"worktree": _dispatch_worktree, "status": _dispatch_status}.get(options.command, _dispatch_lifecycle)
     try:
-        if options.command == "worktree":
-            return _dispatch_worktree(options)
-        if options.command == "status":
-            return _dispatch_status(options)
-        return _dispatch_lifecycle(options)
+        return dispatch(options)
     except (OSError, CoordinatorError, run_ledger.LedgerError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
