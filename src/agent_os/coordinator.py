@@ -105,6 +105,23 @@ def _verify_role_can_claim(root: Path, role: str) -> None:
         raise CoordinatorError(f"role '{role}' lacks required capability 'claim_ready_card'")
 
 
+def _link_worktree_node_modules(repo_root: Path, target: Path) -> None:
+    """Symlink `<repo_root>/node_modules` into `target` and exclude the symlink from git."""
+    src_nm, dst_nm = repo_root / "node_modules", target / "node_modules"
+    if not src_nm.is_dir() or dst_nm.exists() or dst_nm.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        dst_nm.symlink_to(src_nm.resolve(), target_is_directory=True)
+        excl_proc = _run_git(["rev-parse", "--git-path", "info/exclude"], target)
+        if excl_proc.returncode == 0 and excl_proc.stdout.strip():
+            excl = Path(excl_proc.stdout.strip())
+            excl = excl if excl.is_absolute() else (target / excl)
+            existing = excl.read_text(encoding="utf-8", errors="replace").splitlines() if excl.is_file() else []
+            if "/node_modules" not in existing:
+                excl.parent.mkdir(parents=True, exist_ok=True)
+                excl.write_text("\n".join([*existing, "/node_modules"]) + "\n", encoding="utf-8")
+
+
 def create_worktree(
     root: Path,
     branch: str,
@@ -132,11 +149,7 @@ def create_worktree(
     proc = _run_git(cmd, repo_root)
     if proc.returncode != 0:
         raise CoordinatorError(f"git worktree add failed: {proc.stderr.strip() or proc.stdout.strip()}")
-    src_node_modules = repo_root / "node_modules"
-    dst_node_modules = target / "node_modules"
-    if src_node_modules.is_dir() and not dst_node_modules.exists() and not dst_node_modules.is_symlink():
-        with contextlib.suppress(OSError):
-            dst_node_modules.symlink_to(src_node_modules.resolve(), target_is_directory=True)
+    _link_worktree_node_modules(repo_root, target)
     return target
 
 

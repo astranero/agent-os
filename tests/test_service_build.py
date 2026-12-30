@@ -532,6 +532,8 @@ class ServiceBuildTests(unittest.TestCase):
         _run, wt = service_build._claim_or_resume(self.repo, spec, "main", cfg)
         self.assertTrue((wt / "node_modules").is_dir())
         self.assertTrue((wt / "node_modules" / "vitest").is_dir())
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(wt), capture_output=True, text=True, check=True).stdout
+        self.assertNotIn("node_modules", st)
 
         # 2. Scheduler-level exceptions propagate into BuildRunResult.failed (never status='completed')
         from agent_os import parallel_scheduler
