@@ -20,7 +20,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
-from agent_os import run_ledger, telemetry
+from agent_os import repo_guard_gates, run_ledger, telemetry
 from agent_os.paths import is_within_root
 
 _MERGE_LOCK_GUARD = threading.Lock()
@@ -270,10 +270,21 @@ def _merge_steps(
     return _ff_detached_base(repo, wt, shas, ctx, opts, sp)
 
 
+def _validate_branch_ref(ref: str) -> str:
+    safe = repo_guard_gates.validate_diff_base(ref)
+    if not safe or ".." in safe or safe.startswith("/"):
+        raise ValueError(f"invalid git branch ref: {ref!r}")
+    return safe
+
+
 def _resolve_merge_options(base_branch: str | None, options: MergeOptions | None) -> MergeOptions:
-    if options is None:
-        return MergeOptions(base_branch=base_branch or "main")
-    return dataclasses.replace(options, base_branch=base_branch) if base_branch is not None else options
+    resolved = MergeOptions(base_branch=base_branch or "main") if options is None else (
+        dataclasses.replace(options, base_branch=base_branch) if base_branch is not None else options
+    )
+    _validate_branch_ref(resolved.base_branch)
+    if resolved.branch is not None:
+        _validate_branch_ref(resolved.branch)
+    return resolved
 
 
 def merge_completed_worktree(
@@ -305,7 +316,7 @@ class MergeQueue:
         regenerate_fn: Callable[[Path], Any] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
-        self.base_branch = base_branch
+        self.base_branch = _validate_branch_ref(base_branch)
         self.reverify_fn = reverify_fn
         self.regenerate_fn = regenerate_fn
 

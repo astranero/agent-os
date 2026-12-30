@@ -354,6 +354,7 @@ def _execute_repo_guard_check(
     if disabled:
         return {"status": "skipped", "reason": "disabled via --no-repo-guard"}
     diff_base = repo_guard_gates.validate_diff_base(diff_base)
+    diff_range = repo_guard_gates.validate_diff_base(diff_range)
     binary = shutil.which("repo-guard")
     if not binary:
         return {"status": "skipped", "reason": "repo-guard not installed on PATH"}

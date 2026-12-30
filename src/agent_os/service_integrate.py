@@ -150,7 +150,7 @@ def _probe_once(url: str, sock_timeout: float) -> bool:
         conn = conn_cls(parsed.hostname, port=parsed.port, timeout=sock_timeout)
         conn.request("GET", target)
         return 200 <= conn.getresponse().status < 300
-    except (OSError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException):
         return False
     finally:
         if conn is not None:

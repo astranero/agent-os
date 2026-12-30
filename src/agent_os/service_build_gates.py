@@ -7,6 +7,8 @@ import concurrent.futures
 import contextvars
 import json
 import os
+import shlex
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -142,10 +144,12 @@ def _default_test_commands(ctx: GateContext) -> tuple[str, ...]:
     parsed = parse_verification_commands(ctx.card_text)
     if parsed:
         return parsed
-    if ctx.service and (ctx.worktree / "services" / ctx.service / "tests").is_dir():
-        return (f"python3 -m unittest discover -s services/{ctx.service}/tests",)
+    py = shlex.quote(sys.executable)
+    svc_dir = service_build_prep.resolve_service_dir(ctx.worktree, ctx.service)
+    if svc_dir is not None and (svc_dir / "tests").is_dir():
+        return (f"{py} -m unittest discover -s services/{ctx.service}/tests",)
     if (ctx.worktree / "tests").is_dir():
-        return ("python3 -m unittest discover -s tests",)
+        return (f"{py} -m unittest discover -s tests",)
     return ()
 
 
@@ -330,15 +334,14 @@ def _git_diff_text(worktree: Path, base_ref: str) -> str:
 
 
 def _list_service_files(worktree: Path, service: str | None) -> list[str]:
-    if not service:
+    svc_dir = service_build_prep.resolve_service_dir(worktree, service)
+    if svc_dir is None or not svc_dir.is_dir():
         return []
-    svc_dir = worktree / "services" / service
-    if not svc_dir.is_dir():
-        return []
+    resolved_wt = Path(worktree).resolve()
     return [
-        p.relative_to(worktree).as_posix()
+        p.resolve().relative_to(resolved_wt).as_posix()
         for p in sorted(svc_dir.rglob("*"))
-        if p.is_file() and paths.is_within_root(p, worktree) and not context_fit.is_excluded_path(p.relative_to(svc_dir))
+        if p.is_file() and paths.is_within_root(p, svc_dir) and not context_fit.is_excluded_path(p.relative_to(svc_dir))
     ]
 
 
@@ -512,12 +515,12 @@ def write_verification_receipt(
 
 def append_progress_note(worktree_or_root: Path, service: str | None, card_id: str, summary: str) -> Path | None:
     """Append a concise handoff line to `services/<svc>/PROGRESS.md` when the service dir exists."""
-    if not service:
-        return None
-    svc_dir = Path(worktree_or_root) / "services" / service
-    if not svc_dir.is_dir():
+    svc_dir = service_build_prep.resolve_service_dir(worktree_or_root, service)
+    if svc_dir is None or not svc_dir.is_dir():
         return None
     progress = svc_dir / "PROGRESS.md"
+    if progress.is_symlink() or not paths.is_within_root(progress, svc_dir):
+        raise ValueError(f"PROGRESS.md escapes service directory: {service!r}")
     clean_summary = " ".join(summary.strip().split())[:240] or "Completed card."
     entry = f"- [{run_ledger.utc_now()}] `{card_id}`: {clean_summary}\n"
     if progress.is_file():

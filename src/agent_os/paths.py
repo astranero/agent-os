@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 
@@ -33,3 +35,20 @@ def is_within_root(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create or verify a user-private (`0o700`) non-symlink directory (CWE-377 guard)."""
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlinked private directory: {path}")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"expected non-symlink directory: {path}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise PermissionError(f"private directory not owned by current user: {path}")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        os.chmod(path, 0o700)
+        if stat.S_IMODE(path.lstat().st_mode) & 0o077:
+            raise PermissionError(f"private directory permissions too open: {path}")
+    return path

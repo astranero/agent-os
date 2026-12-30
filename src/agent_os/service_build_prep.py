@@ -26,8 +26,10 @@ from agent_os import (
     parallel_scheduler,
     paths,
     quota_scheduler,
+    repo_guard_gates,
     run_ledger,
     service_catalog,
+    service_catalog_schema,
     telemetry,
     validate_card,
 )
@@ -89,8 +91,22 @@ def validate_catalog_fit(repo_root: Path) -> context_fit.CatalogFitReport | None
     return context_fit.evaluate_catalog_fit(service_catalog.build_index(cat))
 
 
+def resolve_service_dir(root: Path, service: str | None) -> Path | None:
+    """Validate `service` against `NAME_PATTERN` and enforce `root/services/<service>` containment."""
+    if not service:
+        return None
+    if "\n" in service or "\r" in service or not service_catalog_schema.NAME_PATTERN.fullmatch(service):
+        raise ValueError(f"invalid service name: {service!r}")
+    services_root = (Path(root).resolve() / "services").resolve()
+    svc_dir = (services_root / service).resolve()
+    if not paths.is_within_root(svc_dir, services_root) or svc_dir == services_root:
+        raise ValueError(f"service directory escapes services root: {service!r}")
+    return svc_dir
+
+
 def _list_service_paths(repo_root: Path, prefix: str, ref: str) -> list[str]:
-    ls = git(repo_root, "ls-tree", "-r", "--name-only", ref, "--", prefix)
+    safe_ref = repo_guard_gates.validate_diff_base(ref) or "HEAD"
+    ls = git(repo_root, "ls-tree", "-r", "--name-only", safe_ref, "--", prefix)
     if ls.returncode == 0 and ls.stdout.strip():
         return sorted(p.strip() for p in ls.stdout.splitlines() if p.strip())
     svc_dir = repo_root / prefix
@@ -99,9 +115,12 @@ def _list_service_paths(repo_root: Path, prefix: str, ref: str) -> list[str]:
 
 def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str]:
     """Read multiple `<ref>:<rel>` blobs in one `git cat-file --batch` subprocess."""
+    safe_ref = repo_guard_gates.validate_diff_base(ref)
     if not rels:
         return {}
-    stdin_bytes = ("\n".join(f"{ref}:{rel}" for rel in rels) + "\n").encode("utf-8", errors="surrogateescape")
+    if any("\n" in rel or "\r" in rel or "\x00" in rel for rel in rels):
+        raise ValueError("git cat-file path contains control character")
+    stdin_bytes = ("\n".join(f"{safe_ref}:{rel}" for rel in rels) + "\n").encode("utf-8", errors="surrogateescape")
     proc = subprocess.run(
         ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, timeout=60, check=False,
     )
@@ -129,20 +148,22 @@ def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str
 
 def read_service_files_snapshot(repo_root: Path, service: str | None, ref: str) -> tuple[tuple[str, str], ...]:
     """Read byte-stable target-service files at git `ref`, excluding `PROGRESS.md` and lockfiles."""
-    if not service:
+    svc_dir = resolve_service_dir(repo_root, service)
+    if svc_dir is None:
         return ()
+    safe_ref = repo_guard_gates.validate_diff_base(ref) or "HEAD"
     prefix = f"services/{service}"
     wanted = [
-        rel for rel in _list_service_paths(repo_root, prefix, ref)
+        rel for rel in _list_service_paths(repo_root, prefix, safe_ref)
         if (sub := Path(rel).relative_to(prefix)).name != "PROGRESS.md" and not context_fit.is_excluded_path(sub)
     ]
-    batched = _batch_git_show(repo_root, ref, wanted)
+    batched = _batch_git_show(repo_root, safe_ref, wanted)
     files: list[tuple[str, str]] = []
     for rel in wanted:
         content = batched.get(rel)
         if content is None:
-            disk = repo_root / rel
-            content = disk.read_text(encoding="utf-8", errors="replace")[:16_000] if disk.is_file() else None
+            disk = (repo_root / rel).resolve()
+            content = disk.read_text(encoding="utf-8", errors="replace")[:16_000] if disk.is_file() and paths.is_within_root(disk, svc_dir) else None
         if content is not None:
             files.append((rel, content))
     return tuple(files)
@@ -189,7 +210,8 @@ def run_concurrent_prep(
 
 def reset_worktree_for_retry(repo_root: Path, wt: Path, base_branch: str, run: dict[str, Any]) -> None:
     """Reset card worktree to latest `base_branch` before a retry while preserving `.agent-os/run.json`."""
-    base_sha = git(repo_root, "rev-parse", f"refs/heads/{base_branch}").stdout.strip() or "HEAD"
+    safe_branch = repo_guard_gates.validate_diff_base(base_branch) or "main"
+    base_sha = git(repo_root, "rev-parse", f"refs/heads/{safe_branch}").stdout.strip() or "HEAD"
     git(wt, "reset", "--hard", base_sha)
     git(wt, "clean", "-fd", "-e", ".agent-os")
     run_ledger.write_run_pointer(repo_root, run)
@@ -197,10 +219,11 @@ def reset_worktree_for_retry(repo_root: Path, wt: Path, base_branch: str, run: d
 
 def progress_tail(wt: Path, service: str | None) -> str:
     """Return the last 20 lines of `services/<svc>/PROGRESS.md` (dynamic section below breakpoint)."""
-    if not service:
+    svc_dir = resolve_service_dir(wt, service)
+    if svc_dir is None:
         return ""
-    p = wt / "services" / service / "PROGRESS.md"
-    return "\n".join(p.read_text(encoding="utf-8").splitlines()[-20:]) if p.is_file() else ""
+    p = svc_dir / "PROGRESS.md"
+    return "\n".join(p.read_text(encoding="utf-8").splitlines()[-20:]) if p.is_file() and paths.is_within_root(p, svc_dir) else ""
 
 
 def commit_worktree_changes(wt: Path, card_id: str, service: str | None) -> None:
@@ -245,15 +268,17 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     """Terminate a process group cleanly (`SIGTERM`, then `SIGKILL`) without raising."""
     if proc.poll() is not None:
         return
-    with contextlib.suppress(OSError):
-        os.killpg(proc.pid, signal.SIGTERM)
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
     with contextlib.suppress(OSError):
         proc.terminate()
     try:
         proc.wait(timeout=0.4)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        if hasattr(os, "killpg"):
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         with contextlib.suppress(OSError):
             proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
@@ -414,7 +439,8 @@ def _render_untracked_diff(worktree: Path, rel: str, remaining: int) -> str:
 
 def git_diff_with_untracked(worktree: Path, base_ref: str, *, max_chars: int = 24_000) -> str:
     """Return `git diff <base_ref>` plus synthetic diffs for newly created untracked worktree files."""
-    proc = git(worktree, "diff", base_ref, "--no-color")
+    safe_ref = repo_guard_gates.validate_diff_base(base_ref) or "HEAD"
+    proc = git(worktree, "diff", "--no-color", safe_ref, "--")
     chunks: list[str] = [proc.stdout] if proc.returncode == 0 and proc.stdout else []
     used = sum(len(c) for c in chunks)
     st = git(worktree, "status", "--porcelain", "-z", "-uall")

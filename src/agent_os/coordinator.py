@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_os import resources, run_ledger, telemetry, validate_card
+from agent_os import repo_guard_gates, resources, run_ledger, telemetry, validate_card
 from agent_os import validate_constitution as constitution
 from agent_os.paths import resolve_project_root
 
@@ -116,6 +116,10 @@ def create_worktree(
     repo_root = Path(root).resolve()
     if not SAFE_BRANCH_RE.match(branch) or ".." in branch or branch.startswith(("/", "-")):
         raise CoordinatorError(f"invalid branch name '{branch}'")
+    try:
+        safe_base = repo_guard_gates.validate_diff_base(base_ref) or "HEAD"
+    except ValueError as exc:
+        raise CoordinatorError(str(exc)) from exc
     safe_branch = _sanitize_id(branch.replace("/", "-"))
     resolved_base = Path(worktree_base).resolve() if worktree_base is not None else run_ledger.default_worktree_root()
     target = resolved_base / f"{repo_root.name}-{safe_branch}"
@@ -124,7 +128,7 @@ def create_worktree(
     target.parent.mkdir(parents=True, exist_ok=True)
 
     branch_exists = _run_git(["rev-parse", "--verify", f"refs/heads/{branch}"], repo_root).returncode == 0
-    cmd = ["worktree", "add", str(target), branch] if branch_exists else ["worktree", "add", "-b", branch, str(target), base_ref]
+    cmd = ["worktree", "add", "--", str(target), branch] if branch_exists else ["worktree", "add", "-b", branch, "--", str(target), safe_base]
     proc = _run_git(cmd, repo_root)
     if proc.returncode != 0:
         raise CoordinatorError(f"git worktree add failed: {proc.stderr.strip() or proc.stdout.strip()}")

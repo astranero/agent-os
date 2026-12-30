@@ -49,13 +49,14 @@ def _parse_json(stdout: str) -> dict[str, Any] | None:
 
 
 def validate_diff_base(ref: str | None) -> str | None:
-    """Validate an optional git base ref against flag injection and whitespace."""
+    """Validate an optional git base ref/range against option injection, whitespace, and control chars."""
     if ref is None:
         return None
-    cleaned = str(ref).strip()
-    if not cleaned or cleaned.startswith("-") or any(ch.isspace() for ch in cleaned):
+    if not isinstance(ref, str) or not ref or ref.startswith("-"):
         raise ValueError(f"invalid git base ref: {ref!r}")
-    return cleaned
+    if any(ch in ref for ch in ("\x00", "\n", "\r")) or any(ch.isspace() for ch in ref):
+        raise ValueError(f"invalid git base ref: {ref!r}")
+    return ref
 
 
 _valid_ref = validate_diff_base

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_os import check_pull_request, telemetry
+from agent_os import check_pull_request, repo_guard_gates, telemetry
 
 PACKAGE_PARENT = Path(__file__).resolve().parents[1]
 SOFT_MAX_FILES = 5
@@ -147,8 +147,9 @@ def _parse_numstat(numstat_out: str) -> tuple[list[str], int, int]:
 
 def _select_git_diff_args(root: Path, diff_base: str | None) -> tuple[list[str], str]:
     """Determine git diff range arguments and a human-readable range label."""
-    if diff_base:
-        return [diff_base], f"{diff_base}..WORKTREE"
+    safe_base = repo_guard_gates.validate_diff_base(diff_base)
+    if safe_base:
+        return [safe_base], f"{safe_base}..WORKTREE"
     code, status_out, _, _ = run_subprocess(["git", "status", "--porcelain"], root)
     if code == 0 and status_out:
         has_head, _, _, _ = run_subprocess(["git", "rev-parse", "--verify", "HEAD"], root)
@@ -222,6 +223,7 @@ def _collect_untracked_worktree(root: Path, existing: set[str]) -> tuple[list[st
 
 def audit_git_diff(root: Path, diff_base: str | None = None) -> dict[str, Any]:
     """Audit git diff size, whitespace/conflicts, added-line hazards, and test integrity."""
+    diff_base = repo_guard_gates.validate_diff_base(diff_base)
     in_git, _, _, _ = run_subprocess(["git", "rev-parse", "--is-inside-work-tree"], root)
     if in_git != 0:
         return _empty_diff_audit(False, "NONE")
@@ -230,13 +232,13 @@ def audit_git_diff(root: Path, diff_base: str | None = None) -> dict[str, Any]:
         return _empty_diff_audit(True, label)
 
     hazards: list[str] = []
-    chk_code, chk_out, _, _ = run_subprocess(["git", "diff", "--check", *diff_args], root)
+    chk_code, chk_out, _, _ = run_subprocess(["git", "diff", "--check", *diff_args, "--"], root)
     if chk_code != 0:
         hazards.append(f"git diff --check failed: {chk_out.splitlines()[0] if chk_out else 'whitespace/conflict error'}")
 
-    _, numstat_out, _, _ = run_subprocess(["git", "diff", "--numstat", *diff_args], root)
+    _, numstat_out, _, _ = run_subprocess(["git", "diff", "--numstat", *diff_args, "--"], root)
     changed_files, code_files, net_loc = _parse_numstat(numstat_out)
-    _, patch_out, _, _ = run_subprocess(["git", "diff", "--unified=0", *diff_args], root)
+    _, patch_out, _, _ = run_subprocess(["git", "diff", "--unified=0", *diff_args, "--"], root)
     patch_hazards, advisories = _scan_added_diff_lines(patch_out)
     hazards.extend(patch_hazards)
 

@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from agent_os import hook_ir
+from agent_os import hook_ir, paths
 
 REPO_GUARD_POST_HOOK_RE = re.compile(r"\b(?:repo-guard|ai-repo)\s+hook\s+post-tool\b")
 REPO_GUARD_ENGINE_ARG_RE = re.compile(r"--mode(?:=|\s+)engine\b")
@@ -275,7 +275,7 @@ def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | N
 
 
 def session_state_path(payload: dict[str, Any], repo_root: Path) -> Path:
-    """Return per-session state file under artifact scratch or `/tmp/agent-os-hooks/`."""
+    """Return per-session state file under artifact scratch or a private `/tmp/agent-os-hooks-<uid>/`."""
     artifact_dir = payload.get("artifactDirectoryPath")
     if isinstance(artifact_dir, str) and artifact_dir.strip():
         return Path(artifact_dir) / "scratch" / "agent-os-hook-state.json"
@@ -287,7 +287,9 @@ def session_state_path(payload: dict[str, Any], repo_root: Path) -> Path:
     )
     import hashlib
     digest = hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / "agent-os-hooks" / f"session-{digest}.json"
+    uid = getattr(os, "getuid", lambda: "user")()
+    state_dir = paths.ensure_private_dir(Path(tempfile.gettempdir()) / f"agent-os-hooks-{uid}")
+    return state_dir / f"session-{digest}.json"
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -311,7 +313,7 @@ def load_state(path: Path) -> dict[str, Any]:
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
     """Persist hook session state to disk."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 

@@ -26,6 +26,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from agent_os import repo_guard_gates
+
 _SHADOW_IGNORE_NAMES = frozenset({
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".pytest_cache", "dist", "build",
 })
@@ -146,7 +148,7 @@ def generate_targeted_mutants(
 
 
 def _git_changed_lines(root: Path, rel_file: str, diff_range: str | None = None) -> set[int] | None:
-    ref = diff_range or "HEAD"
+    ref = repo_guard_gates.validate_diff_base(diff_range) or "HEAD"
     try:
         proc = subprocess.run(
             ["git", "diff", "--unified=0", ref, "--", rel_file],
@@ -178,9 +180,12 @@ def _is_candidate_py(rel: str) -> bool:
 
 
 def _git_diff_py_files(root: Path, diff_range: str) -> list[str]:
+    safe_range = repo_guard_gates.validate_diff_base(diff_range)
+    if not safe_range:
+        return []
     try:
         proc = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_range],
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", safe_range, "--"],
             cwd=str(root), capture_output=True, text=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -194,8 +199,9 @@ def _git_diff_py_files(root: Path, diff_range: str) -> list[str]:
 
 
 def _discover_changed_py_files(root: Path, diff_range: str | None = None) -> list[str]:
-    if diff_range:
-        return sorted(set(_git_diff_py_files(root, diff_range)))[:10]
+    safe_range = repo_guard_gates.validate_diff_base(diff_range)
+    if safe_range:
+        return sorted(set(_git_diff_py_files(root, safe_range)))[:10]
     found: list[str] = []
     try:
         proc = subprocess.run(
@@ -393,8 +399,9 @@ def run_jittest_gate(
 ) -> dict[str, Any]:
     """Run the ACH diff-scoped JiTTest mutation gate + shortcut audit on `root`."""
     t0 = time.monotonic()
+    safe_range = repo_guard_gates.validate_diff_base(diff_range)
     src_root = Path(root).expanduser().resolve()
-    files = list(target_files) if target_files else _discover_changed_py_files(src_root, diff_range=diff_range)
+    files = list(target_files) if target_files else _discover_changed_py_files(src_root, diff_range=safe_range)
     mutants: list[dict[str, Any]] = []
     shortcuts: list[dict[str, Any]] = []
     for rel in files:

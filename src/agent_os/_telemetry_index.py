@@ -20,6 +20,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agent_os import paths
+
 _SCHEMA_VER = "v3"
 _DB_USER_VER = 3
 _HEAD_SIG_BYTES = 512
@@ -39,9 +41,7 @@ def _index_root() -> Path:
         return base
     except OSError:
         uid = getattr(os, "getuid", lambda: "user")()
-        fb = Path(tempfile.gettempdir()) / f"agent-os-tel-index-{uid}"
-        fb.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return fb
+        return paths.ensure_private_dir(Path(tempfile.gettempdir()) / f"agent-os-tel-index-{uid}")
 
 
 def _db_path_for(store: Path) -> Path:

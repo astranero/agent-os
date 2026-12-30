@@ -1,39 +1,9 @@
 """Agent OS step-level telemetry: stdlib-only OTLP-JSON spans (one trace per run).
 
-Stable API (every later slice emits spans only through these names)::
-
-    from agent_os import telemetry
-
-    with telemetry.span("gate.tests", card_id="BILL-12", attempt=1) as sp:
-        sp.set("gen_ai.usage.input_tokens", 1200)      # dotted keys verbatim
-        if failed:
-            sp.fail("test_fail", error_type="AssertionError", message="1 failed")
-
-    @telemetry.span("compile.check")                   # decorator form
-    def check() -> int: ...
-
-    subprocess.run(cmd, env=telemetry.child_env())     # explicit propagation
-
-Semantics:
-
-* **Trace context.** A span parents to the innermost open span, else to an
-  inherited W3C ``TRACEPARENT`` (``00-<trace>-<span>-<flags>``), else starts a new
-  trace (trace id == run id). While a span is open ``os.environ["TRACEPARENT"]``
-  points at it, so child processes (repo-guard, ``agy -p``, test runners) join.
-* **Fixed schema.** Every span carries all ``SCHEMA_KEYS`` (unknown values are
-  ``null``, never invented) plus the semconv aliases in ``ATTRIBUTE_ALIASES``
-  (legacy and current ``gen_ai.*`` names both written). Keyword shorthands map to
-  ``agent_os.<name>`` (``card_id=`` -> ``agent_os.card_id``).
-* **Status.** ``ok`` or ``error``. Errors carry ``error.type`` and
-  ``agent_os.failure_category`` from ``FAILURE_CATEGORIES`` (unknown -> ``infra``).
-  An escaping exception marks the span ``infra`` (``timeout`` for timeouts);
-  ``SystemExit(0)`` stays ``ok``.
-* **Store.** Append-only JSON lines, one OTLP ``ExportTraceServiceRequest`` per
-  line, in ``$AGENT_OS_TELEMETRY_DIR`` or
-  ``$XDG_STATE_HOME|~/.local/state``/``agent-os/telemetry/spans-YYYYMMDD.jsonl``.
-  Pointers, not payloads: never put prompt bodies or raw logs in attributes.
-* **Fail-open.** Write/export errors never propagate; one stderr warning per
-  process. ``AGENT_OS_TELEMETRY=0`` disables emission.
+API: `telemetry.span("stage", ...)`, `sp.set(...)`, `sp.fail(...)`, `telemetry.child_env()`.
+Emits W3C `TRACEPARENT`-linked spans with fixed `SCHEMA_KEYS` and `ATTRIBUTE_ALIASES`
+to append-only JSONL under `$AGENT_OS_TELEMETRY_DIR` or `~/.local/state/agent-os/telemetry/`.
+Always fail-open (never raises; warns once to stderr); `AGENT_OS_TELEMETRY=0` disables.
 """
 
 from __future__ import annotations
@@ -84,6 +54,14 @@ ATTRIBUTE_ALIASES: dict[str, tuple[str, ...]] = {
 }
 _ALIAS_TO_CANONICAL = {alias: key for key, aliases in ATTRIBUTE_ALIASES.items() for alias in aliases}
 _TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$")
+_FILE_DATE_RE = re.compile(r"\d{8}")
+_CRED_URI_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@'\"]*:)(?:[^/\s@'\"]+)@")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}")
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}|sk-(?:ant-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,})\b|-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+)
 _TIMEOUT_TYPES = frozenset({"TimeoutError", "TimeoutExpired"})
 _CURRENT: contextvars.ContextVar[Span | None] = contextvars.ContextVar("agent_os_span", default=None)
 _ENV_LOCK = threading.Lock()
@@ -137,6 +115,15 @@ def parse_traceparent(value: str | None) -> tuple[str, str] | None:
     return match.group(1), match.group(2)
 
 
+def redact_secrets(message: str) -> str:
+    """Redact common API tokens, Bearer headers, private-key markers, and credential URIs."""
+    if not message:
+        return ""
+    cleaned = _CRED_URI_RE.sub(r"\1[REDACTED]@", message)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
+    return _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+
+
 class Span:
     """One timed step. Mutate via `set`/`update`/`fail`; emitted when its scope closes."""
 
@@ -174,9 +161,9 @@ class Span:
         return self
 
     def fail(self, category: str, *, error_type: str | None = None, message: str = "") -> Span:
-        """Mark the span `error` with a normalized failure category."""
+        """Mark the span `error` with a normalized failure category and redacted message."""
         self.status = "error"
-        self.status_message = message[:500]
+        self.status_message = redact_secrets(message)[:500]
         self.attributes["agent_os.failure_category"] = category if category in FAILURE_CATEGORIES else "infra"
         self.attributes["error.type"] = error_type or category
         return self
@@ -192,13 +179,8 @@ class Span:
             for alias in aliases:
                 attrs[alias] = attrs.get(key)
         return {
-            "traceId": self.trace_id,
-            "spanId": self.span_id,
-            "parentSpanId": self.parent_span_id,
-            "name": self.name,
-            "kind": 1,
-            "startTimeUnixNano": str(self.start_ns),
-            "endTimeUnixNano": str(self.end_ns),
+            "traceId": self.trace_id, "spanId": self.span_id, "parentSpanId": self.parent_span_id,
+            "name": self.name, "kind": 1, "startTimeUnixNano": str(self.start_ns), "endTimeUnixNano": str(self.end_ns),
             "attributes": [{"key": k, "value": _encode_value(v)} for k, v in attrs.items()],
             "status": {"code": 2 if self.status == "error" else 1, "message": self.status_message},
         }
@@ -326,16 +308,16 @@ def _append_locked_line(path: Path, line: str) -> None:
 
 
 def write_otlp_spans(
-    otlp_spans: list[dict[str, Any]],
-    *,
-    endpoint: str | None = None,
-    file_date: str | None = None,
-    directory: Path | None = None,
+    otlp_spans: list[dict[str, Any]], *, endpoint: str | None = None,
+    file_date: str | None = None, directory: Path | None = None,
 ) -> bool:
     """Append OTLP spans as one JSON line to today's store file (and optional OTLP HTTP); never raises."""
     if not enabled() or not otlp_spans:
         return False
     day = file_date or time.strftime("%Y%m%d")
+    if not isinstance(day, str) or "\n" in day or not _FILE_DATE_RE.fullmatch(day):
+        warn_once(f"invalid telemetry file_date: {day!r}")
+        return False
     wrote = False
     try:
         line = json.dumps(export_request(otlp_spans), separators=(",", ":"), default=str, allow_nan=False)
@@ -459,16 +441,11 @@ def _flatten(otlp_span: dict[str, Any]) -> dict[str, Any]:
     end = _safe_int(otlp_span.get("endTimeUnixNano"), start)
     status_obj = otlp_span.get("status") if isinstance(otlp_span.get("status"), dict) else {}
     return {
-        "trace_id": str(otlp_span.get("traceId") or ""),
-        "span_id": str(otlp_span.get("spanId") or ""),
-        "parent_span_id": str(otlp_span.get("parentSpanId") or ""),
-        "name": str(otlp_span.get("name") or ""),
-        "start_ns": start,
-        "end_ns": end,
-        "duration_ms": max(0.0, (end - start) / 1e6),
+        "trace_id": str(otlp_span.get("traceId") or ""), "span_id": str(otlp_span.get("spanId") or ""),
+        "parent_span_id": str(otlp_span.get("parentSpanId") or ""), "name": str(otlp_span.get("name") or ""),
+        "start_ns": start, "end_ns": end, "duration_ms": max(0.0, (end - start) / 1e6),
         "status": "error" if status_obj.get("code") == 2 else "ok",
-        "status_message": str(status_obj.get("message") or ""),
-        "attributes": attrs,
+        "status_message": str(status_obj.get("message") or ""), "attributes": attrs,
     }
 
 

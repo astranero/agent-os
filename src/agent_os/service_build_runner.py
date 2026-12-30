@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -12,7 +13,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from agent_os import parallel_scheduler, run_ledger, telemetry, telemetry_ingest
+from agent_os import parallel_scheduler, paths, run_ledger, telemetry, telemetry_ingest
+
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 DEFAULT_CODER_PERMISSIONS: tuple[str, ...] = (
     "command(pytest)",
@@ -340,22 +343,35 @@ def _is_valid_structured(structured: dict[str, Any] | None, *, is_coder: bool) -
     return str(structured.get("verdict") or "").upper() in ("PASS", "REJECT") and "summary" in structured
 
 
-def _resolve_transcript_candidate(response: RunnerResponse, conversations_dir: Path | str | None) -> Path | None:
-    if response.transcript_path:
-        return Path(response.transcript_path).expanduser()
-    if not response.conversation_id:
-        return None
-    cid = response.conversation_id
-    candidates: list[Path] = []
+def _allowed_transcript_roots(conversations_dir: Path | str | None) -> list[Path]:
+    roots: list[Path] = []
     if conversations_dir is not None:
-        base = Path(conversations_dir).expanduser()
-        candidates.extend([base / cid / "transcript_full.jsonl", base / cid / ".system_generated" / "logs" / "transcript_full.jsonl"])
+        roots.append(Path(conversations_dir).expanduser().resolve())
+    roots.append(DEFAULT_BRAIN_DIR.expanduser().resolve())
+    roots.append(DEFAULT_CONVERSATIONS_DIR.expanduser().resolve())
+    return roots
+
+
+def _resolve_transcript_candidate(response: RunnerResponse, conversations_dir: Path | str | None) -> Path | None:
+    allowed_roots = _allowed_transcript_roots(conversations_dir)
+    if response.transcript_path:
+        resolved = Path(response.transcript_path).expanduser().resolve()
+        return resolved if any(paths.is_within_root(resolved, root) for root in allowed_roots) else None
+    cid = response.conversation_id
+    if not isinstance(cid, str) or "\n" in cid or ".." in cid or not _SAFE_CONV_ID_RE.fullmatch(cid):
+        return None
+    pairs: list[tuple[Path, Path]] = []
+    if conversations_dir is not None:
+        base = Path(conversations_dir).expanduser().resolve()
+        pairs.extend([(base, base / cid / "transcript_full.jsonl"), (base, base / cid / ".system_generated" / "logs" / "transcript_full.jsonl")])
     else:
-        candidates.extend([
-            DEFAULT_BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript_full.jsonl",
-            DEFAULT_CONVERSATIONS_DIR / cid / "transcript_full.jsonl",
+        brain_base, conv_base = DEFAULT_BRAIN_DIR.expanduser().resolve(), DEFAULT_CONVERSATIONS_DIR.expanduser().resolve()
+        pairs.extend([
+            (brain_base, brain_base / cid / ".system_generated" / "logs" / "transcript_full.jsonl"),
+            (conv_base, conv_base / cid / "transcript_full.jsonl"),
         ])
-    return next((c for c in candidates if c.is_file()), candidates[0])
+    safe_candidates = [cand.resolve() for base, cand in pairs if paths.is_within_root(cand, base)]
+    return next((c for c in safe_candidates if c.is_file()), None)
 
 
 def ingest_attempt_transcript(

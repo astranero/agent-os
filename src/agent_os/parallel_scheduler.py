@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, quota_scheduler, telemetry, validate_card
+from agent_os import _yaml_fast, quota_scheduler, service_catalog_schema, telemetry, validate_card
 from agent_os.merge_queue import MergeOptions, MergeQueue, MergeResult, merge_completed_worktree
 from agent_os.path_leases import paths_overlap
 
@@ -143,12 +143,17 @@ def _extract_fields(card_text: str, sections: Mapping[str, str]) -> dict[str, An
             fields[match.group(1).lower()] = match.group(2).strip()
     return fields
 
+def _is_valid_service_name(val: str) -> bool:
+    return "\n" not in val and "\r" not in val and service_catalog_schema.NAME_PATTERN.fullmatch(val) is not None
+
 def _infer_service(explicit: Any, touches: tuple[str, ...], contract: str) -> str | None:
     if isinstance(explicit, str) and (val := explicit.strip().strip("`\"'")) and val.lower() != "none":
+        if not _is_valid_service_name(val):
+            raise SchedulerError(f"invalid service name: {val!r}")
         return val
-    found = {m.group(1) for p in touches if (m := _SVC_PATH_RE.search(p.replace("\\", "/")))}
+    found = {m.group(1) for p in touches if (m := _SVC_PATH_RE.search(p.replace("\\", "/"))) and _is_valid_service_name(m.group(1))}
     if not found:
-        found = {m.group(1) for m in _SVC_PATH_RE.finditer(contract)}
+        found = {m.group(1) for m in _SVC_PATH_RE.finditer(contract) if _is_valid_service_name(m.group(1))}
     return next(iter(found)) if len(found) == 1 else None
 
 def _catalog_apis(catalog_index: Any, service: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
