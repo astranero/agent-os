@@ -68,10 +68,6 @@ COMMENT_PATTERN = re.compile(r"<!--.*?-->", re.DOTALL)
 # Template placeholders may wrap across lines, so `<...>` may contain newlines.
 PLACEHOLDER_PATTERN = re.compile(r"\bTBD\b|\bTODO\b|<[^<>]+>")
 SEPARATOR_CELL_PATTERN = re.compile(r"^:?-+:?$")
-USER_STORY_PATTERN = re.compile(
-    r"^As (an? .+?|the .+?),?\s+I want (.+?),?\s+so that (.+?)\.?$",
-    re.IGNORECASE | re.DOTALL,
-)
 SCENARIO_PATTERN = re.compile(r"^(?:Scenario|Scenario Outline|Example):\s*(.+)$")
 STEP_PATTERN = re.compile(r"^(Given|When|Then|And|But)\s+(.+)$")
 REUSE_FIELD_PATTERN = re.compile(
@@ -179,12 +175,27 @@ def split_sections(card_text: str) -> tuple[str | None, dict[str, str]]:
 
 
 def parse_user_story(text: str) -> dict[str, str] | None:
-    """Parse an 'As a ..., I want ..., so that ...' user story."""
+    """Parse an 'As a ..., I want ..., so that ...' user story in linear time."""
     normalized = " ".join(COMMENT_PATTERN.sub("", text).split())
-    match = USER_STORY_PATTERN.match(normalized)
-    if not match:
+    low = normalized.lower()
+    if not low.startswith("as "):
         return None
-    role, capability, value = (part.strip() for part in match.groups())
+    rest, rest_low = normalized[3:], low[3:]
+    iw_idx = rest_low.find(" i want ")
+    if iw_idx == -1:
+        return None
+    role = rest[:iw_idx].removesuffix(",").strip()
+    if not role.lower().startswith(("a ", "an ", "the ")):
+        return None
+    after_iw = rest[iw_idx + 8 :]
+    after_iw_low = rest_low[iw_idx + 8 :]
+    st_idx = after_iw_low.find(" so that ")
+    if st_idx == -1:
+        return None
+    capability = after_iw[:st_idx].removesuffix(",").strip()
+    value = after_iw[st_idx + 9 :].removesuffix(".").strip()
+    if not capability or not value:
+        return None
     return {"role": role, "capability": capability, "value": value}
 
 

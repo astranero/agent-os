@@ -26,15 +26,9 @@ HEADER_LINE = (
 )
 SEPARATOR_LINE = "| :--- | :--- | :--- | ---: | :--- | :--- | :--- | :--- |"
 
-USER_REQUEST_RE = re.compile(
-    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
-    re.DOTALL,
-)
-STRIP_META_RE = re.compile(
-    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?"
-    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
-    re.DOTALL,
-)
+_USER_REQUEST_OPEN = "<USER_REQUEST>"
+_USER_REQUEST_CLOSE = "</USER_REQUEST>"
+_META_TAG_NAMES = ("ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE", "SYSTEM_MESSAGE")
 CORRECTION_RE = re.compile(
     r"\b("
     r"don't|do not|stop doing|never do|why did you|you forgot|"
@@ -322,11 +316,38 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _strip_tag_pair(text: str, open_tag: str, close_tag: str) -> str:
+    """Remove matched `<TAG>...</TAG>` spans in strictly linear time using `str.find()`."""
+    if open_tag not in text or close_tag not in text:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    while True:
+        start = text.find(open_tag, cursor)
+        if start == -1:
+            parts.append(text[cursor:])
+            break
+        end = text.find(close_tag, start + len(open_tag))
+        if end == -1:
+            parts.append(text[cursor:])
+            break
+        parts.append(text[cursor:start])
+        cursor = end + len(close_tag)
+    return "".join(parts)
+
+
 def extract_user_request_text(content: str) -> str:
-    """Extract real user prompt text, excluding Antigravity metadata tags."""
-    match = USER_REQUEST_RE.search(content)
-    body = match.group(1) if match else STRIP_META_RE.sub("", content)
-    return " ".join(body.split())
+    """Extract real user prompt text, excluding Antigravity metadata tags, in linear time."""
+    start = content.find(_USER_REQUEST_OPEN)
+    if start != -1:
+        body_start = start + len(_USER_REQUEST_OPEN)
+        end = content.find(_USER_REQUEST_CLOSE, body_start)
+        if end != -1:
+            return " ".join(content[body_start:end].split())
+    cleaned = content
+    for tag in _META_TAG_NAMES:
+        cleaned = _strip_tag_pair(cleaned, f"<{tag}>", f"</{tag}>")
+    return " ".join(cleaned.split())
 
 
 def _extract_correction_hit(raw_line: str, conv_id: str) -> tuple[str, str] | None:

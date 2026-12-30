@@ -69,20 +69,16 @@ LINE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "detected fake system prompt delimiter tag",
         re.compile(r"<\s*/?\s*(?:SYSTEM|SYSTEM_PROMPT|INSTRUCTIONS_OVERRIDE)\s*>", re.IGNORECASE),
     ),
-    (
-        "remote-exec",
-        "detected remote pipe-to-shell payload",
-        re.compile(
-            r"\b(?:curl|wget)\b[^\n|]*https?://[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?(?!\s+-m\s+json\.tool\b))\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "remote-exec",
-        "detected base64 decode piped to shell",
-        re.compile(r"\bbase64\s+(?:-d|--decode)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", re.IGNORECASE),
-    ),
 )
+
+_REMOTE_FETCH_RE = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+_PIPE_REMOTE_SHELL_RE = re.compile(
+    r"^\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?(?!\s+-m\s+json\.tool\b))\b",
+    re.IGNORECASE,
+)
+_BASE64_DECODE_RE = re.compile(r"\bbase64\s+(?:-d|--decode)\b", re.IGNORECASE)
+_PIPE_BASE64_SHELL_RE = re.compile(r"^\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", re.IGNORECASE)
 
 CREDENTIAL_SOURCE_RE = re.compile(
     r"(?:~/\.ssh|\$HOME/\.ssh|/etc/shadow|~/\.aws(?:/credentials)?|~/\.netrc|~/\.npmrc|~/\.pypirc"
@@ -173,6 +169,31 @@ def discover_surface_files(root: Path) -> tuple[list[Path], list[AuditFinding]]:
     return files, findings
 
 
+def _scan_pipe_rules(rel_path: str, lineno: int, line: str) -> list[AuditFinding]:
+    """Detect remote pipe-to-shell and base64-to-shell pipelines in linear time."""
+    if "|" not in line:
+        return []
+    segments = line.split("|")
+    found_remote = False
+    found_b64 = False
+    findings: list[AuditFinding] = []
+    for idx in range(len(segments) - 1):
+        left, right = segments[idx], segments[idx + 1]
+        if not found_remote and _PIPE_REMOTE_SHELL_RE.match(right):
+            fetch_match = _REMOTE_FETCH_RE.search(left)
+            if fetch_match is not None and _HTTP_URL_RE.search(left, fetch_match.end()) is not None:
+                found_remote = True
+                findings.append(
+                    AuditFinding("CRITICAL", "remote-exec", rel_path, lineno, "detected remote pipe-to-shell payload")
+                )
+        if not found_b64 and _PIPE_BASE64_SHELL_RE.match(right) and _BASE64_DECODE_RE.search(left):
+            found_b64 = True
+            findings.append(
+                AuditFinding("CRITICAL", "remote-exec", rel_path, lineno, "detected base64 decode piped to shell")
+            )
+    return findings
+
+
 def _scan_single_line(rel_path: str, lineno: int, line: str) -> list[AuditFinding]:
     """Run per-line Unicode, prompt-injection, remote-exec, and secret checks."""
     findings: list[AuditFinding] = []
@@ -183,6 +204,7 @@ def _scan_single_line(rel_path: str, lineno: int, line: str) -> list[AuditFindin
     for category, message, pattern in LINE_RULES:
         if pattern.search(line):
             findings.append(AuditFinding("CRITICAL", category, rel_path, lineno, message))
+    findings.extend(_scan_pipe_rules(rel_path, lineno, line))
     secret_label = shell_safety.find_live_secret(line)
     if secret_label:
         findings.append(

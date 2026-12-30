@@ -67,29 +67,33 @@ _PRIVATE_PATH_RE = re.compile(
     r"(?:^|[/\s'\"=])\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials)(?=$|[/\s'\"])|"
     r"/etc/(?:shadow|master\.passwd)|"
     r"/Library/Keychains|"
-    r"(?:^|[/\s'\"=;|&<>])\.env(?!\.(?:example|sample|template|dist|defaults|schema)(?=$|[/\s'\"=;|&<>]))(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"=;|&<>])|"
-    r"(?:^|[/\s'\"])(?:id_rsa|id_ed25519|credentials\.json|keychain)(?=$|[/\s'\"])|"
-    r"\b(?:printenv|env\s*\|)\b.*(?:key|secret|token|pass))",
-    re.IGNORECASE | re.DOTALL,
+    r"(?:^|[/\s'\"=;|&<>@])\.env(?!\.(?:example|sample|template|dist|defaults|schema)(?=$|[/\s'\"=;|&<>]))(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"=;|&<>])|"
+    r"(?:^|[/\s'\"])(?:id_rsa|id_ed25519|credentials\.json|keychain)(?=$|[/\s'\"]))",
+    re.IGNORECASE,
 )
+_ENV_DUMP_RE = re.compile(r"\b(?:printenv\b|env\s*\|)", re.IGNORECASE)
+_ENV_SECRET_RE = re.compile(r"(?:key|secret|token|pass)", re.IGNORECASE)
 _UNTRUSTED_TOOL_TOKENS = (
     "web_fetch", "webfetch", "search_web", "websearch", "read_url",
     "fetch_issue", "get_issue", "read_email", "scrape", "browse",
 )
-_UNTRUSTED_CMD_RE = re.compile(
-    r"(?:\bgh\s+(?:issue|pr)\s+view\b|\b(?:curl|wget|fetch)\b.*https?://)",
-    re.IGNORECASE | re.DOTALL,
-)
+_UNTRUSTED_CMD_RE = re.compile(r"\bgh\s+(?:issue|pr)\s+view\b", re.IGNORECASE)
+_FETCH_CMD_RE = re.compile(r"\b(?:curl|wget|fetch)\b", re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
 _EGRESS_TOOL_TOKENS = (
     "send_email", "post_message", "create_comment", "webhook", "slack",
     "http_post", "upload", "publish",
 )
+_CURL_WGET_RE = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
+_CURL_EGRESS_ARG_RE = re.compile(
+    r"(?:-X\s*POST|--request\s+POST|-d\b|--data|--json|--post-file|-F\b|-T\b|--upload-file|-H\b|--header|\?[^\s'\"?=]+=)",
+    re.IGNORECASE,
+)
 _EGRESS_CMD_RE = re.compile(
-    r"(?:\b(?:curl|wget)\b.*(?:-X\s*POST|--request\s+POST|-d\b|--data|--json|--post-file|-F\b|-T\b|--upload-file|-H\b|--header|\?[^\s'\"]+=)|"
-    r"\b(?:urllib\.request|requests\.(?:post|put|patch|get)|httpx\.(?:post|put|patch|get)|http\.client|socket\.create_connection|fetch\s*\()|"
+    r"(?:\b(?:urllib\.request|requests\.(?:post|put|patch|get)|httpx\.(?:post|put|patch|get)|http\.client|socket\.create_connection|fetch\s*\()|"
     r"\b(?:nc|ncat|netcat|scp|rsync|sftp|dig|nslookup)\b|"
     r"\bgit\s+push\b|\bgh\s+(?:pr\s+create|issue\s+comment|pr\s+comment)\b)",
-    re.IGNORECASE | re.DOTALL,
+    re.IGNORECASE,
 )
 
 
@@ -166,13 +170,27 @@ def _flatten_args_text(args: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _matches_ordered(first: re.Pattern[str], second: re.Pattern[str], text: str) -> bool:
+    """Return True if `first` matches before `second` in `text` without `.*` backtracking."""
+    hit = first.search(text)
+    return hit is not None and second.search(text, hit.end()) is not None
+
+
 def classify_tool_legs(tool_name: str, args: dict[str, Any]) -> tuple[bool, bool, bool, str]:
     """Deterministically classify `(private, untrusted, egress, label)` for one tool call."""
     low = tool_name.strip().lower()
     text = _flatten_args_text(args)
-    is_private = bool(_PRIVATE_PATH_RE.search(text))
-    is_untrusted = any(tok in low for tok in _UNTRUSTED_TOOL_TOKENS) or bool(_UNTRUSTED_CMD_RE.search(text))
-    is_egress = any(tok in low for tok in _EGRESS_TOOL_TOKENS) or bool(_EGRESS_CMD_RE.search(text))
+    is_private = bool(_PRIVATE_PATH_RE.search(text)) or _matches_ordered(_ENV_DUMP_RE, _ENV_SECRET_RE, text)
+    is_untrusted = (
+        any(tok in low for tok in _UNTRUSTED_TOOL_TOKENS)
+        or bool(_UNTRUSTED_CMD_RE.search(text))
+        or _matches_ordered(_FETCH_CMD_RE, _HTTP_URL_RE, text)
+    )
+    is_egress = (
+        any(tok in low for tok in _EGRESS_TOOL_TOKENS)
+        or bool(_EGRESS_CMD_RE.search(text))
+        or _matches_ordered(_CURL_WGET_RE, _CURL_EGRESS_ARG_RE, text)
+    )
     return is_private, is_untrusted, is_egress, f"{low}:{text[:60].strip()}" if text.strip() else low
 
 

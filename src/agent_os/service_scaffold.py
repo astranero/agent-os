@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, paths, telemetry
+from agent_os import _yaml_fast, path_leases, paths, telemetry
 from agent_os.service_catalog_schema import (
     API_VERSION, DEFAULT_CATALOG_FILE, DEFAULT_TOPOLOGY, MAX_NAME_LENGTH,
     NAME_PATTERN, SUPPORTED_TOPOLOGIES, TOPOLOGY_ANNOTATION,
@@ -163,16 +163,7 @@ def _norm_target(raw: str) -> str:
 
 def _segment_glob_matches(rel_posix: str, pattern_posix: str) -> bool:
     """Match a POSIX path against a glob where `*` stays within one segment and `**` crosses segments."""
-    parts = [p for p in pattern_posix.split("/") if p]
-    regex_parts: list[str] = []
-    for idx, seg in enumerate(parts):
-        if seg == "**":
-            regex_parts.append("(?:.*/)?" if idx < len(parts) - 1 else ".*")
-        else:
-            escaped = re.escape(seg).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
-            suffix = "/" if idx < len(parts) - 1 else ""
-            regex_parts.append(escaped + suffix)
-    return re.fullmatch("".join(regex_parts), rel_posix) is not None
+    return path_leases.glob_matches(rel_posix, pattern_posix)
 
 
 def _target_covered(docs: list[dict[str, Any]], rel_target: str) -> bool:

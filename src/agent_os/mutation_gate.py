@@ -28,7 +28,10 @@ _TEST_SUFFIXES = (
 )
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _MUTMUT_LINE_RE = re.compile(r"^([^\s:]+\.py):(\d+):\s*(killed|survived)\b(?:\s*\(?([^)]*)\)?)?", re.IGNORECASE)
-_SUMMARY_RE = re.compile(r"(?:🎉\s*(\d+).*?🙁\s*(\d+))|(?:killed\s*[:=]\s*(\d+).*?survived\s*[:=]\s*(\d+))", re.IGNORECASE)
+_SUMMARY_RE = re.compile(
+    r"(?:🎉\s*(\d+)[^\n]{0,80}?🙁\s*(\d+))|(?:killed\s*[:=]\s*(\d+)[^\n]{0,80}?survived\s*[:=]\s*(\d+))",
+    re.IGNORECASE,
+)
 _V3_SURVIVED_RE = re.compile(r"^(?:survived\s*:\s*(\S+)|(\S+?)\s*:\s*survived)\s*$", re.IGNORECASE)
 _MAX_MUTMUT_SHOW = 50
 

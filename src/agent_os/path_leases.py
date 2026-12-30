@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import posixpath
-import re
 from collections.abc import Sequence
 from functools import lru_cache
+from typing import Any
 
 _GLOB_CHARS = frozenset("*?[")
 
@@ -23,49 +23,123 @@ def _is_glob(path: str) -> bool:
     return any(ch in path for ch in _GLOB_CHARS)
 
 
-def _glob_char_class(pattern: str, start: int) -> tuple[str, int]:
+def _build_char_class(body: str, neg: bool) -> tuple[str, tuple[bool, frozenset[str], tuple[tuple[str, str], ...]]]:
+    singles: set[str] = set()
+    ranges: list[tuple[str, str]] = []
+    k, m = 0, len(body)
+    while k < m:
+        if k + 2 < m and body[k + 1] == "-":
+            ranges.append((body[k], body[k + 2]))
+            k += 3
+        else:
+            singles.add(body[k])
+            k += 1
+    return ("cls", (neg, frozenset(singles), tuple(ranges)))
+
+
+def _parse_char_class(pattern: str, start: int) -> tuple[tuple[str, Any], int]:
+    n = len(pattern)
     j = start + 1
-    if j < len(pattern) and pattern[j] in ("!", "^"):
+    neg = j < n and pattern[j] in ("!", "^")
+    if neg:
         j += 1
-    if j < len(pattern) and pattern[j] == "]":
+    body_start = j
+    if j < n and pattern[j] == "]":
         j += 1
-    while j < len(pattern) and pattern[j] not in ("]", "/"):
+    while j < n and pattern[j] != "]":
         j += 1
-    if j >= len(pattern) or pattern[j] != "]":
-        return r"\[", start + 1
-    body = pattern[start + 1 : j]
-    neg = body[0] in ("!", "^")
-    inner = (body[1:] if neg else body).replace("\\", r"\\")
-    return f"(?!/)[{'^' if neg else ''}{inner}]", j + 1
+    if j >= n:
+        return ("lit", "["), start + 1
+    return _build_char_class(pattern[body_start:j], neg), j + 1
 
 
 @lru_cache(maxsize=256)
-def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-    parts, i, n = ["^"], 0, len(pattern)
+def _compile_segment(seg: str) -> tuple[tuple[str, Any] | None, ...]:
+    tokens: list[tuple[str, Any] | None] = []
+    i, n = 0, len(seg)
     while i < n:
-        if pattern[i : i + 3] == "**/":
-            parts.append("(?:.*/)?")
-            i += 3
-        elif pattern[i : i + 2] == "**":
-            parts.append(".*")
-            i += 2
-        elif pattern[i] == "*":
-            parts.append("[^/]*")
+        ch = seg[i]
+        if ch == "*":
+            if not tokens or tokens[-1] is not None:
+                tokens.append(None)
             i += 1
-        elif pattern[i] == "?":
-            parts.append("[^/]")
+        elif ch == "?":
+            tokens.append(("any", None))
             i += 1
-        elif pattern[i] == "[":
-            tok, i = _glob_char_class(pattern, i)
-            parts.append(tok)
+        elif ch == "[":
+            tok, i = _parse_char_class(seg, i)
+            tokens.append(tok)
         else:
-            parts.append(re.escape(pattern[i]))
+            tokens.append(("lit", ch))
             i += 1
-    return re.compile("".join(parts) + "$")
+    return tuple(tokens)
+
+
+def _char_matches(tok: tuple[str, Any], ch: str) -> bool:
+    kind, data = tok
+    if kind == "any":
+        return True
+    if kind == "lit":
+        return ch == data
+    neg, singles, ranges = data
+    hit = ch in singles or any(lo <= ch <= hi for lo, hi in ranges)
+    return not hit if neg else hit
 
 
 def _seg_matches(p_seg: str, c_seg: str) -> bool:
-    return bool(_glob_to_regex(p_seg).match(c_seg)) if _is_glob(p_seg) else p_seg == c_seg
+    if not _is_glob(p_seg):
+        return p_seg == c_seg
+    tokens = _compile_segment(p_seg)
+    ti = si = 0
+    star_ti, match_si = -1, 0
+    while si < len(c_seg):
+        if ti < len(tokens) and tokens[ti] is None:
+            star_ti, match_si = ti, si
+            ti += 1
+        elif ti < len(tokens) and _char_matches(tokens[ti], c_seg[si]):  # type: ignore[arg-type]
+            ti += 1
+            si += 1
+        elif star_ti != -1:
+            match_si += 1
+            si, ti = match_si, star_ti + 1
+        else:
+            return False
+    while ti < len(tokens) and tokens[ti] is None:
+        ti += 1
+    return ti == len(tokens)
+
+
+def _collapse_double_stars(segs: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for seg in segs:
+        if seg and not (seg == "**" and out and out[-1] == "**"):
+            out.append(seg)
+    return tuple(out)
+
+
+def glob_matches(path: str, pattern: str) -> bool:
+    """Match POSIX `path` against `pattern` without regex backtracking (`*` per-segment, `**` recursive)."""
+    c_segs = [s for s in path.split("/") if s]
+    p_segs = _collapse_double_stars(pattern.split("/"))
+    if not c_segs or not p_segs:
+        return False
+    pi = ci = 0
+    star_pi, match_ci = -1, 0
+    while ci < len(c_segs):
+        if pi < len(p_segs) and p_segs[pi] == "**":
+            star_pi, match_ci = pi, ci
+            pi += 1
+        elif pi < len(p_segs) and _seg_matches(p_segs[pi], c_segs[ci]):
+            pi += 1
+            ci += 1
+        elif star_pi != -1:
+            match_ci += 1
+            ci, pi = match_ci, star_pi + 1
+        else:
+            return False
+    while pi < len(p_segs) and p_segs[pi] == "**":
+        pi += 1
+    return pi == len(p_segs)
 
 
 def _step_descend_states(p_segs: Sequence[str], states: set[int], c_seg: str) -> set[int]:
@@ -104,12 +178,16 @@ def _static_prefix(path: str) -> list[str]:
 
 def _literal_ext(path: str) -> str | None:
     tail = path.rsplit("/", 1)[-1]
-    ext = ("." + tail.rsplit(".", 1)[1]) if "." in tail else None
+    ext = posixpath.splitext(tail)[1]
     return None if not ext or _is_glob(ext) else ext.lower()
 
 
 def _concrete_vs_glob(concrete: str, pattern: str) -> bool:
-    return bool(_glob_to_regex(pattern).match(concrete)) or _pattern_can_descend(pattern.split("/"), concrete.split("/"))
+    if glob_matches(concrete, pattern) or pattern.startswith(concrete + "/"):
+        return True
+    if _literal_ext(concrete) is not None:
+        return False
+    return _pattern_can_descend(pattern.split("/"), concrete.split("/"))
 
 
 def _segments_overlap(sa: str, sb: str) -> bool:
@@ -125,8 +203,8 @@ def _segments_overlap(sa: str, sb: str) -> bool:
 def _globs_overlap(a: str, b: str) -> bool:
     if "**" not in a and "**" not in b:
         sa, sb = a.split("/"), b.split("/")
-        return len(sa) == len(sb) and all(_segments_overlap(x, y) for x, y in zip(sa, sb))
-    if any(sa != sb for sa, sb in zip(_static_prefix(a), _static_prefix(b))):
+        return len(sa) == len(sb) and all(_segments_overlap(x, y) for x, y in zip(sa, sb, strict=True))
+    if any(sa != sb for sa, sb in zip(_static_prefix(a), _static_prefix(b), strict=False)):
         return False
     ea, eb = _literal_ext(a), _literal_ext(b)
     return not (ea and eb and ea != eb)
