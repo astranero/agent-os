@@ -282,8 +282,9 @@ def render_seatbelt_profile(
     write_roots: tuple[Path | str, ...] = (tmp_dir, *extra_allow_writes) if readonly_workspace else (workspace, tmp_dir, *extra_allow_writes)
     for wpath in _path_variants(write_roots):
         lines.append(f'(allow file-write* (subpath "{_sbpl_quote(wpath)}"))')
-    for dev in ("/dev/null", "/dev/tty", "/dev/dtracehelper", "/dev/stdout", "/dev/stderr"):
+    for dev in ("/dev/null", "/dev/tty", "/dev/ptmx", "/dev/dtracehelper", "/dev/stdout", "/dev/stderr"):
         lines.append(f'(allow file-write* (literal "{dev}"))')
+    lines.append('(allow file-write* (regex #"^/dev/ttys[0-9]+$"))')
     for dwpath in _path_variants(extra_deny_writes):
         lines.append(f'(deny file-write* (subpath "{_sbpl_quote(dwpath)}"))')
 

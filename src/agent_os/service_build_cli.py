@@ -48,6 +48,7 @@ def _add_exec_subparsers(cmds: Any) -> None:
         p.add_argument("--runner", choices=("auto", "agy", "claude"), default="auto")
         p.add_argument("--unsafe-no-sandbox", action="store_true")
         p.add_argument("--allow-unfit", action="store_true")
+        p.add_argument("--allow-single-family", action="store_true", help="Allow single-family quota and same-family distinct-tier verifier when opposite family is exhausted")
         p.add_argument("--force-reclaim", action="store_true")
         p.add_argument("--max-wall-seconds", type=int, default=None)
         p.add_argument("--max-tokens", type=int, default=None)
@@ -137,6 +138,8 @@ def _cfg_from_args(opts: argparse.Namespace) -> service_build.BuildConfig:
         runner=str(getattr(opts, "runner", "auto") or "auto"),
         unsafe_no_sandbox=bool(getattr(opts, "unsafe_no_sandbox", False)),
         allow_unfit=bool(getattr(opts, "allow_unfit", False)),
+        allow_single_family_quota=bool(getattr(opts, "allow_single_family", False)),
+        allow_same_family_verifier=bool(getattr(opts, "allow_single_family", False)),
         force_reclaim=bool(getattr(opts, "force_reclaim", False)),
         max_wall_seconds=max_wall,
         max_tokens=max_toks,

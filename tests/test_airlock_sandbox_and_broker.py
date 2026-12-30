@@ -415,6 +415,29 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
                 self.assertEqual(p_ok_cache.returncode, 0, p_ok_cache.stderr)
                 self.assertEqual((cfg_dir / "cache.txt").read_text(encoding="utf-8"), "ok")
 
+    def test_seatbelt_allows_pty_allocation_and_cli_allow_single_family_flag(self) -> None:
+        from agent_os import airlock_sandbox as sb, service_build_cli
+
+        profile = sb.render_seatbelt_profile(Path("/tmp/ws"), Path("/tmp/td"), no_network=True)
+        self.assertIn('(allow file-write* (literal "/dev/ptmx"))', profile)
+        self.assertIn('(allow file-write* (regex #"^/dev/ttys[0-9]+$"))', profile)
+
+        opts = service_build_cli.build_parser().parse_args(["run", "--parallel", "2", "--allow-single-family"])
+        cfg = service_build_cli._cfg_from_args(opts)
+        self.assertTrue(cfg.allow_single_family_quota)
+        self.assertTrue(cfg.allow_same_family_verifier)
+
+        if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp).resolve() / "ws"
+                td = Path(tmp).resolve() / "td"
+                ws.mkdir(); td.mkdir()
+                proc = sb.run_in_sandbox(
+                    [sys.executable, "-c", "import os, pty; m, s = pty.openpty(); os.write(s, b'ok'); print(os.read(m, 2).decode()); os.close(m); os.close(s)"],
+                    workspace=ws, tmp_dir=td, no_network=True,
+                )
+                self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
