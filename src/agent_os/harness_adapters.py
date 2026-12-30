@@ -95,6 +95,8 @@ def _compile_user_bundle(ai_root: Path) -> UserBundle:
     )
     skills = {wf["name"]: compile_providers.render_skill_md(wf) for wf in workflows}
     agents = {role["name"]: compile_providers.render_github_agent(role) for role in roles}
+    for rel, content in plugin_agents.render_claude_agent_files(ai_root).items():
+        agents[Path(rel).stem] = content
     raw_plugin = plugin_bundle.render_plugin_files(global_rules, skills, compile_providers.TOOL_MATCHER)
     raw_plugin.update(plugin_agents.render_agent_files(ai_root))
     prefix = f"{plugin_bundle.PLUGIN_PREFIX}/"
@@ -342,6 +344,9 @@ class HarnessAdapter:
         else:
             written = compile_providers.write_all(repo_root, targets)
             actions = [{"path": str(repo_root / rel), "action": "write", "backup": None} for rel in written]
+        if self.spec.name == "claude":
+            for rel, content in sorted(plugin_agents.render_claude_agent_files(repo_root / ".ai").items()):
+                actions.append(_atomic_write_text(repo_root / rel, content, dry_run=dry_run))
         return {
             "harness": self.spec.name,
             "display_name": self.spec.display_name,

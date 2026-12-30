@@ -168,6 +168,22 @@ class QuotaSchedulerTests(unittest.TestCase):
             qs.route_model("service-verifier", coder_family="gemini", snapshot=both0, policy=policy, allow_same_family_fallback=True).blocked
         )
 
+    def test_usd_budget_quota_provider_works_without_agy_and_pauses_when_exhausted(self) -> None:
+        from agent_os import quota_scheduler as qs
+
+        provider = qs.UsdBudgetQuotaProvider(max_budget_usd=4.0)
+        with mock.patch("agent_os.quota_scheduler.fetch_agy_usage", side_effect=AssertionError("agy usage must not be called")):
+            dec1 = qs.check_quota("claude", provider=provider)
+            self.assertEqual((dec1.action, dec1.reason), ("allow", "ok"))
+            self.assertEqual(dec1.remaining_5h_pct, 100.0)
+
+            provider.record_spend(3.6)  # 10% remaining (< 15% pause threshold)
+            dec2 = qs.check_quota("claude", provider=provider)
+            self.assertEqual((dec2.action, dec2.reason, dec2.slots), ("pause", "quota_pause", 0))
+
+        self.assertIsInstance(qs.resolve_quota_provider("claude", max_budget_usd=5.0), qs.UsdBudgetQuotaProvider)
+        self.assertIsInstance(qs.resolve_quota_provider("agy"), qs.AgyQuotaProvider)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,14 +6,26 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from agent_os import parallel_scheduler, paths, run_ledger, telemetry, telemetry_ingest
+from agent_os import (
+    airlock_sandbox,
+    parallel_scheduler,
+    paths,
+    run_ledger,
+    service_build_claude,
+    telemetry,
+    telemetry_ingest,
+)
+
+ClaudeHeadlessRunner = service_build_claude.ClaudeHeadlessRunner
+build_claude_command = service_build_claude.build_claude_command
 
 _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -29,7 +41,7 @@ DEFAULT_CODER_PERMISSIONS: tuple[str, ...] = (
     "command(repo-guard)",
     "command(agent-os)",
 )
-DEFAULT_VERIFIER_PERMISSIONS: tuple[str, ...] = ("read_file(*)",)
+DEFAULT_VERIFIER_PERMISSIONS: tuple[str, ...] = service_build_claude.DEFAULT_VERIFIER_ALLOW
 DEFAULT_MCP_CONFIG_PATH = Path.home() / ".gemini" / "config" / "mcp_config.json"
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 DEFAULT_CONVERSATIONS_DIR = Path.home() / ".gemini" / "antigravity" / "conversations"
@@ -86,6 +98,9 @@ class CommandOptions:
     mode: str | None = None
     permissions_allow: tuple[str, ...] = DEFAULT_CODER_PERMISSIONS
     agy_bin: str = "agy"
+    worktree: Path | None = None
+    service: str | None = None
+    gate_log_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +122,7 @@ class RunnerRequest:
     env_extra: Mapping[str, str] = field(default_factory=dict)
     permissions_allow: tuple[str, ...] = DEFAULT_CODER_PERMISSIONS
     schema_path: Path | None = None
+    gate_log_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,6 +140,7 @@ class RunnerResponse:
     duration_ms: int = 0
     timed_out: bool = False
     error: str = ""
+    unverified_surfaces: tuple[str, ...] = ()
 
 
 class BuildRunner(Protocol):
@@ -184,7 +201,8 @@ def build_verifier_command(
         mode=opts.mode or "accept-edits", output_fmt="json",
     )
     timeout_s = max(1, int(opts.timeout_s if opts.timeout_s is not None else 300))
-    settings = json.dumps({"permissions": {"allow": list(DEFAULT_VERIFIER_PERMISSIONS)}}, separators=(",", ":"))
+    perms = service_build_claude.build_verifier_permissions(opts.worktree, opts.service, opts.gate_log_paths)
+    settings = json.dumps({"permissions": perms}, separators=(",", ":"))
     return [*cmd, "--json-schema", str(schema_path), "--print-timeout", f"{timeout_s}s", "--log-file", str(log_path), "--settings", settings]
 
 
@@ -194,8 +212,9 @@ def build_runner_env(
     base_env: Mapping[str, str] | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Construct child env preserving real `HOME`, setting `AGENT_OS_ROLE`, and propagating `TRACEPARENT`."""
-    merged = dict(os.environ if base_env is None else base_env)
+    """Construct sanitized child env preserving real `HOME`, `AGENT_OS_ROLE`, and `TRACEPARENT`."""
+    raw = dict(os.environ if base_env is None else base_env)
+    merged = airlock_sandbox.sanitize_environment(raw)[0]
     merged["AGENT_OS_ROLE"] = role
     merged["PYTHONDONTWRITEBYTECODE"] = "1"
     for key, value in (extra_env or {}).items():
@@ -342,12 +361,16 @@ def _parse_agy_output(
     return structured, conv_id, transcript_path, _normalize_usage(raw_usage, request_model=request_model, response_model=resp_model)
 
 
-def _is_valid_structured(structured: dict[str, Any] | None, *, is_coder: bool) -> bool:
+def is_valid_structured(structured: dict[str, Any] | None, *, is_coder: bool) -> bool:
+    """Validate minimum structured return fields for coder or verifier responses."""
     if not isinstance(structured, dict) or not structured:
         return False
     if is_coder:
         return str(structured.get("status") or "").lower() in ("done", "needs_human", "failed") and "summary" in structured
     return str(structured.get("verdict") or "").upper() in ("PASS", "REJECT") and "summary" in structured
+
+
+_is_valid_structured = is_valid_structured
 
 
 def _allowed_transcript_roots(conversations_dir: Path | str | None) -> list[Path]:
@@ -406,7 +429,7 @@ def ingest_attempt_transcript(
 def _default_subprocess(
     cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout_s, check=False)
+    return service_build_claude.run_subprocess_with_pg_cleanup(cmd, cwd, env, timeout_s)
 
 
 class AgyHeadlessRunner:
@@ -419,12 +442,14 @@ class AgyHeadlessRunner:
         schema_dir: Path | str | None = None,
         conversations_dir: Path | str | None = None,
         telemetry_dir: Path | str | None = None,
+        unsafe_no_sandbox: bool = False,
         subprocess_runner: SubprocessRunner | None = None,
     ) -> None:
         self.agy_bin = agy_bin
         self.schema_dir = Path(schema_dir).expanduser().resolve() if schema_dir is not None else None
         self.conversations_dir = Path(conversations_dir).expanduser() if conversations_dir is not None else None
         self.telemetry_dir = Path(telemetry_dir).expanduser() if telemetry_dir is not None else None
+        self.unsafe_no_sandbox = bool(unsafe_no_sandbox)
         self._subproc = subprocess_runner or _default_subprocess
 
     def _build_cmd(self, req: RunnerRequest, *, is_coder: bool) -> list[str]:
@@ -433,39 +458,53 @@ class AgyHeadlessRunner:
         opts = CommandOptions(
             agent=req.agent_name, timeout_s=req.timeout_s,
             permissions_allow=req.permissions_allow, agy_bin=self.agy_bin,
+            worktree=Path(req.cwd), service=req.service, gate_log_paths=req.gate_log_paths,
         )
         builder = build_coder_command if is_coder else build_verifier_command
         return builder(req.prompt, model=req.model, schema_path=schema_path, log_path=req.log_path, options=opts)
+
+    def _exec_cmd(
+        self, cmd: list[str], req: RunnerRequest, env: dict[str, str], *, is_coder: bool,
+    ) -> tuple[subprocess.CompletedProcess[str], tuple[str, ...]]:
+        timeout = float(max(1, req.timeout_s)) + 30.0
+        if self._subproc is not _default_subprocess:
+            unv = ("Agy runner executed unsandboxed (--unsafe-no-sandbox)",) if self.unsafe_no_sandbox else ()
+            return self._subproc(cmd, Path(req.cwd), env, timeout), unv
+        return service_build_claude.execute_sandboxed_runner_proc(
+            cmd, Path(req.cwd), env, timeout, label="Agy runner",
+            service=req.service, log_path=req.log_path, is_coder=is_coder,
+            gate_log_paths=req.gate_log_paths, unsafe_no_sandbox=self.unsafe_no_sandbox,
+        )
 
     def _run(self, req: RunnerRequest, *, is_coder: bool) -> RunnerResponse:
         req.log_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = self._build_cmd(req, is_coder=is_coder)
         env = build_runner_env(req.role, extra_env=req.env_extra)
         start = time.monotonic()
+        unverified: tuple[str, ...] = ()
         try:
-            proc = self._subproc(cmd, Path(req.cwd), env, float(max(1, req.timeout_s)) + 30.0)
+            proc, unverified = self._exec_cmd(cmd, req, env, is_coder=is_coder)
         except subprocess.TimeoutExpired as exc:
             ms = int((time.monotonic() - start) * 1000)
-            return RunnerResponse(False, 124, raw_stderr=str(exc), duration_ms=ms, timed_out=True, error=f"timeout after {req.timeout_s}s")
+            return RunnerResponse(False, 124, raw_stderr=str(exc), duration_ms=ms, timed_out=True, error=f"timeout after {req.timeout_s}s", unverified_surfaces=unverified)
         except OSError as exc:
-            return RunnerResponse(False, 1, raw_stderr=str(exc), duration_ms=int((time.monotonic() - start) * 1000), error=str(exc))
+            return RunnerResponse(False, 1, raw_stderr=str(exc), duration_ms=int((time.monotonic() - start) * 1000), error=str(exc), unverified_surfaces=unverified)
         structured, conv_id, tpath, usage = _parse_agy_output(proc.stdout, stream=is_coder, request_model=req.model)
-        valid_out = _is_valid_structured(structured, is_coder=is_coder)
+        valid_out = is_valid_structured(structured, is_coder=is_coder)
         ok = proc.returncode == 0 and valid_out
         err_msg = "" if ok else (proc.stderr.strip() or ("invalid structured_output" if structured is not None else "missing structured_output"))
         resp = RunnerResponse(
             ok=ok, returncode=proc.returncode, structured_output=structured if valid_out else None, raw_stdout=proc.stdout,
             raw_stderr=proc.stderr, conversation_id=conv_id, transcript_path=tpath, usage=usage,
-            duration_ms=int((time.monotonic() - start) * 1000),
-            error=err_msg,
+            duration_ms=int((time.monotonic() - start) * 1000), error=err_msg, unverified_surfaces=unverified,
         )
+        resolved_tr = _resolve_transcript_candidate(resp, self.conversations_dir)
+        if resolved_tr is not None and not resp.transcript_path:
+            resp = replace(resp, transcript_path=str(resolved_tr))
         run_attrs: dict[str, Any] = {"card_id": req.card_id, "service": req.service, "role": req.role, "attempt": req.attempt}
         if req.levers:
             run_attrs["levers"] = list(req.levers)
-        ingested = ingest_attempt_transcript(
-            resp, run_attrs=run_attrs,
-            conversations_dir=self.conversations_dir, telemetry_dir=self.telemetry_dir,
-        )
+        ingested = ingest_attempt_transcript(resp, run_attrs=run_attrs, conversations_dir=self.conversations_dir, telemetry_dir=self.telemetry_dir)
         if isinstance(ingested, Mapping):
             if ingested.get("initial_context_tokens") is not None:
                 usage["initial_context_tokens"] = ingested["initial_context_tokens"]
@@ -480,6 +519,26 @@ class AgyHeadlessRunner:
     def run_verifier(self, req: RunnerRequest) -> RunnerResponse:
         """Execute a transcript-isolated read-only `service-verifier` turn."""
         return self._run(req, is_coder=False)
+
+
+def resolve_runner(
+    choice: str = "auto",
+    *,
+    unsafe_no_sandbox: bool = False,
+    max_turns: int = 25,
+    max_budget_usd: float | None = None,
+) -> BuildRunner:
+    """Resolve headless runner (`auto` -> `agy` if present else `claude`, or explicit `agy`/`claude`)."""
+    norm = (choice or "auto").strip().lower()
+    if norm not in ("auto", "agy", "claude"):
+        raise ValueError(f"unsupported runner '{choice}' (expected auto, agy, or claude)")
+    if norm == "claude" or (norm == "auto" and not shutil.which("agy") and shutil.which("claude")):
+        return ClaudeHeadlessRunner(
+            max_turns=max_turns,
+            max_budget_usd=float(max_budget_usd if max_budget_usd is not None else 2.0),
+            unsafe_no_sandbox=unsafe_no_sandbox,
+        )
+    return AgyHeadlessRunner(unsafe_no_sandbox=unsafe_no_sandbox)
 
 
 def emit_run_workflow_script(

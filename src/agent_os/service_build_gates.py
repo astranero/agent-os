@@ -515,7 +515,8 @@ def _run_verifier_task(ctx: ReviewContext, runner: service_build_runner.BuildRun
         role="service-verifier", agent_name="service-verifier", model=ctx.verifier_model,
         model_family=ctx.verifier_family, prompt=build_verifier_prompt(ctx), cwd=ctx.worktree,
         log_path=ctx.log_dir / f"attempt{ctx.attempt}_verifier.log",
-        timeout_s=ctx.timeout_verifier_s, attempt=ctx.attempt, card_id=ctx.card_id, service=ctx.service, levers=ctx.levers,
+        timeout_s=ctx.timeout_verifier_s, attempt=ctx.attempt, card_id=ctx.card_id, service=ctx.service,
+        levers=ctx.levers, gate_log_paths=tuple(ctx.gate_result.raw_log_paths.values()),
     )
     with telemetry.span("verifier", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, role="service-verifier", model_family=ctx.verifier_family, levers=list(ctx.levers)) as sp:
         sp.set("gen_ai.request.model", ctx.verifier_model)

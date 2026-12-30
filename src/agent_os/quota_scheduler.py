@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import subprocess
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from agent_os import resources, telemetry, yaml_fast
@@ -404,6 +406,67 @@ def _evaluate_quota(
     return QuotaDecision(action, family, rem_5h, rem_wk, threshold, reset, reason, slots, snap), err_type, msg
 
 
+class QuotaProvider(Protocol):
+    """Pluggable quota/budget provider (`agy usage` subscription or USD API budget)."""
+
+    def snapshot(self) -> QuotaSnapshot: ...
+
+    def record_spend(self, cost_usd: float) -> None: ...
+
+
+class AgyQuotaProvider:
+    """Subscription quota provider backed by `agy usage`."""
+
+    def __init__(self, *, command: Sequence[str] = ("agy", "usage"), timeout_s: float = 15.0) -> None:
+        self.command = tuple(command)
+        self.timeout_s = float(timeout_s)
+
+    def snapshot(self) -> QuotaSnapshot:
+        return fetch_agy_usage(command=self.command, timeout_s=self.timeout_s)
+
+    def record_spend(self, cost_usd: float) -> None:
+        return None
+
+
+class UsdBudgetQuotaProvider:
+    """API / USD budget quota provider for non-`agy` runners (e.g. `claude -p`)."""
+
+    def __init__(
+        self, *, max_budget_usd: float = 10.0, spent_usd: float = 0.0,
+        families: Sequence[str] = ("claude", "gemini"),
+    ) -> None:
+        if isinstance(max_budget_usd, bool) or float(max_budget_usd) <= 0:
+            raise ValueError(f"max_budget_usd must be positive, got {max_budget_usd!r}")
+        self.max_budget_usd = float(max_budget_usd)
+        self._spent_usd = max(0.0, float(spent_usd))
+        self._families = tuple(str(f).lower() for f in families)
+        self._lock = threading.Lock()
+
+    def record_spend(self, cost_usd: float) -> None:
+        if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool) and cost_usd > 0:
+            with self._lock:
+                self._spent_usd += float(cost_usd)
+
+    def snapshot(self) -> QuotaSnapshot:
+        with self._lock:
+            rem_pct = max(0.0, min(100.0, ((self.max_budget_usd - self._spent_usd) / self.max_budget_usd) * 100.0))
+        buckets = {
+            (fam, win): QuotaBucket(family=fam, window=win, remaining_pct=round(rem_pct, 2))
+            for fam in self._families for win in ("five_hour", "weekly")
+        }
+        return QuotaSnapshot(buckets=buckets)
+
+
+def resolve_quota_provider(
+    runner: str = "auto", *, max_budget_usd: float | None = None,
+) -> QuotaProvider:
+    """Select `UsdBudgetQuotaProvider` for Claude/API runners or `AgyQuotaProvider` for `agy`."""
+    norm = (runner or "auto").strip().lower()
+    if norm == "claude" or (norm == "auto" and not shutil.which("agy") and shutil.which("claude")):
+        return UsdBudgetQuotaProvider(max_budget_usd=float(max_budget_usd if max_budget_usd is not None else 10.0))
+    return AgyQuotaProvider()
+
+
 def check_quota(
     family: str = "gemini",
     *,
@@ -411,6 +474,7 @@ def check_quota(
     snapshot: QuotaSnapshot | None = None,
     policy: Mapping[str, Any] | None = None,
     options: QuotaCheckOptions | None = None,
+    provider: QuotaProvider | None = None,
 ) -> QuotaDecision:
     """Check 5-hour/weekly quota for `family`, emit `quota.check` span, and return allow or pause."""
     opts = options or QuotaCheckOptions()
@@ -423,7 +487,7 @@ def check_quota(
     eff_max_par = int(opts.max_parallel if opts.max_parallel is not None else thresholds.get("max_parallel_default", 4))
     with telemetry.span("quota.check", card_id=opts.card_id, role=opts.role, model_family=family) as sp:
         try:
-            snap = snapshot if snapshot is not None else fetch_agy_usage()
+            snap = snapshot if snapshot is not None else (provider.snapshot() if provider is not None else fetch_agy_usage())
         except QuotaProbeError as exc:
             sp.fail("infra", error_type=type(exc).__name__, message=str(exc))
             return QuotaDecision("pause", family, None, None, eff_threshold, None, "probe_failed", 0, None)

@@ -12,7 +12,10 @@ from agent_os import __version__, ci_workflows
 AGENTS_START_MARKER = "<!-- agent-os:start -->"
 AGENTS_END_MARKER = "<!-- agent-os:end -->"
 
-CLAUDE_TOOL_MATCHER = "Bash|Write|Edit|MultiEdit"
+CLAUDE_TOOL_MATCHER = (
+    "Bash|Write|Edit|MultiEdit|NotebookEdit|"
+    "mcp__[^_]+__(?:write|edit|create|delete|update|patch|put|post|exec|run).*"
+)
 CODEX_TOOL_MATCHER = "Bash|shell_command|exec_command|apply_patch"
 GEMINI_TOOL_MATCHER = "run_shell_command|write_file|replace"
 DEFAULT_HOOK_PREFIX = "PYTHONDONTWRITEBYTECODE=1 agent-os hook"
@@ -91,7 +94,11 @@ def build_tool_hooks_payload(matcher: str, hook_prefix: str = DEFAULT_HOOK_PREFI
 
 def build_claude_hooks_payload(hook_prefix: str = DEFAULT_HOOK_PREFIX) -> dict[str, Any]:
     """Build the `hooks` payload dictionary for `.claude/settings.json`."""
-    return build_tool_hooks_payload(CLAUDE_TOOL_MATCHER, hook_prefix)
+    payload = build_tool_hooks_payload(CLAUDE_TOOL_MATCHER, hook_prefix)
+    payload["hooks"]["UserPromptSubmit"] = [
+        {"hooks": [_command_hook(f"{hook_prefix} pre-invocation --format claude", 5)]}
+    ]
+    return payload
 
 
 def render_claude_settings_json(hook_prefix: str = DEFAULT_HOOK_PREFIX) -> str:

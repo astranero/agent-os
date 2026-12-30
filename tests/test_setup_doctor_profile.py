@@ -354,6 +354,36 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(example_report["status"], "OK")
             self.assertEqual(list(dry_home.iterdir()), [])
 
+    def test_claude_hooks_include_notebook_mcp_user_prompt_and_compiled_subagents(self) -> None:
+        import re
+        import shutil
+
+        # CLAUDE_TOOL_MATCHER covers NotebookEdit and MCP write tools; payload includes UserPromptSubmit
+        self.assertIn("NotebookEdit", harness_templates.CLAUDE_TOOL_MATCHER)
+        self.assertTrue(re.search(harness_templates.CLAUDE_TOOL_MATCHER, "mcp__fs__write_file"))
+        payload = harness_templates.build_claude_hooks_payload()
+        self.assertIn("UserPromptSubmit", payload["hooks"])
+        self.assertIn("pre-invocation --format claude", payload["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
+
+        # User-level and repo-level Claude install compiles .ai/subagents/*.md with Claude tools frontmatter
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home = base / "home"
+            home.mkdir()
+            harness_adapters.get_adapter("claude").install_user(home)
+            coder_agent = (home / ".claude" / "agents" / "service-coder.md").read_text(encoding="utf-8")
+            verifier_agent = (home / ".claude" / "agents" / "service-verifier.md").read_text(encoding="utf-8")
+            self.assertIn("tools: Bash, Edit, Read, Write", coder_agent)
+            self.assertIn("tools: Read", verifier_agent)
+            self.assertNotIn("Bash", verifier_agent.split("---\n", 2)[1])
+
+            repo = base / "repo"
+            shutil.copytree(PROJECT_ROOT / ".ai", repo / ".ai")
+            harness_adapters.get_adapter("claude").install_repo(repo)
+            self.assertTrue((repo / ".claude" / "agents" / "service-coder.md").is_file())
+            self.assertTrue((repo / ".claude" / "agents" / "service-verifier.md").is_file())
+            self.assertTrue((repo / ".claude" / "agents" / "contract-retriever.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

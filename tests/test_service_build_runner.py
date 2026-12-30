@@ -90,7 +90,11 @@ class ServiceBuildRunnerTests(unittest.TestCase):
         self.assertEqual(verifier_cmd[verifier_cmd.index("--print-timeout") + 1], "300s")
         self.assertEqual(verifier_cmd[verifier_cmd.index("--log-file") + 1], str(verifier_log))
         verifier_settings = json.loads(verifier_cmd[verifier_cmd.index("--settings") + 1])
-        self.assertEqual(verifier_settings["permissions"]["allow"], ["read_file(*)"])
+        self.assertNotIn("read_file(*)", verifier_settings["permissions"]["allow"])
+        self.assertTrue(any(p.startswith("read_file(") for p in verifier_settings["permissions"]["allow"]))
+        self.assertIn("deny", verifier_settings["permissions"])
+        self.assertTrue(any("coder" in d for d in verifier_settings["permissions"]["deny"]))
+        self.assertTrue(any("holdout" in d for d in verifier_settings["permissions"]["deny"]))
 
     def test_runner_env_preserves_real_home_sets_role_and_propagates_traceparent(self) -> None:
         real_home = os.environ.get("HOME", str(Path.home()))
@@ -329,6 +333,142 @@ class ServiceBuildRunnerTests(unittest.TestCase):
         v_resp = brace_adapter.run_verifier(req)
         self.assertTrue(v_resp.ok)
         self.assertEqual(v_resp.structured_output["verdict"], "PASS")
+
+    def test_subagent_markdown_prompts_declare_every_required_schema_key(self) -> None:
+        import re
+
+        pairs = (
+            (runner_mod.CODER_RETURN_SCHEMA, "service-coder.md"),
+            (runner_mod.VERIFIER_RETURN_SCHEMA, "service-verifier.md"),
+        )
+        roots = (
+            PROJECT_ROOT / ".ai" / "subagents",
+            PROJECT_ROOT / "plugins" / "agent-os" / "agents",
+            PROJECT_ROOT / "src" / "agent_os" / "data" / "ai" / "subagents",
+        )
+        for schema, filename in pairs:
+            required = set(schema["required"])
+            allowed = set(schema["properties"])
+            for folder in roots:
+                md_path = folder / filename
+                self.assertTrue(md_path.is_file(), f"missing {md_path}")
+                text = md_path.read_text(encoding="utf-8")
+                blocks = re.findall(r"```json\s*\n(.*?)```", text, re.DOTALL)
+                self.assertTrue(blocks, f"no json block in {md_path}")
+                parsed = json.loads(blocks[-1])
+                self.assertTrue(required.issubset(parsed.keys()), f"{md_path} missing {required - set(parsed.keys())}")
+                self.assertTrue(set(parsed.keys()).issubset(allowed), f"{md_path} extra keys {set(parsed.keys()) - allowed}")
+
+    def test_verifier_command_scopes_read_file_and_runner_sanitizes_env_and_kills_timeout_tree(self) -> None:
+        wt = self.tmp / "wt"
+        (wt / "services" / "billing").mkdir(parents=True)
+        gate_log = self.tmp / "logs" / "attempt1_gate_tests.log"
+        coder_log = self.tmp / "logs" / "attempt1_coder.log"
+        holdout_log = self.tmp / "holdout" / "test_secret.py"
+        for p in (gate_log, coder_log, holdout_log):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n", encoding="utf-8")
+
+        v_cmd = runner_mod.build_verifier_command(
+            "Verify",
+            model="claude-sonnet-5-5-medium",
+            schema_path=self.tmp / "v.json",
+            log_path=self.tmp / "v.log",
+            options=runner_mod.CommandOptions(
+                timeout_s=120,
+                worktree=wt,
+                service="billing",
+                gate_log_paths=(str(gate_log), str(coder_log), str(holdout_log)),
+            ),
+        )
+        v_settings = json.loads(v_cmd[v_cmd.index("--settings") + 1])["permissions"]
+        allow_str = "\n".join(v_settings["allow"])
+        self.assertNotIn("read_file(*)", v_settings["allow"])
+        self.assertIn("services/billing/**", allow_str)
+        self.assertIn(str(gate_log.resolve()), allow_str)
+        self.assertNotIn("attempt1_coder.log", allow_str)
+        self.assertNotIn("holdout", allow_str)
+
+        # Runner env strips host secrets
+        env = runner_mod.build_runner_env(
+            "service-coder",
+            base_env={
+                "HOME": str(Path.home()),
+                "PATH": os.environ.get("PATH", ""),
+                "AWS_SECRET_ACCESS_KEY": "must-strip",
+                "GITHUB_TOKEN": "ghp_" + ("X" * 36),
+            },
+        )
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+
+        # _default_subprocess terminates child process group on timeout
+        marker = self.tmp / "timeout_orphan.txt"
+        child_script = self.tmp / "spawn_child.py"
+        child_script.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', \"import pathlib, time; time.sleep(0.4); pathlib.Path({str(marker)!r}).write_text('LEAK')\"])\n"
+            "time.sleep(2.0)\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runner_mod._default_subprocess([sys.executable, str(child_script)], wt, dict(os.environ), 0.15)
+        import time
+        time.sleep(0.5)
+        self.assertFalse(marker.exists(), "timed-out runner leaked child process")
+
+    def test_claude_headless_runner_flags_env_parsing_and_resolve_runner(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_claude(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            captured["cmd"] = cmd
+            captured["cwd"] = cwd
+            captured["env"] = env
+            payload = {
+                "session_id": "claude-sess-1",
+                "total_cost_usd": 0.42,
+                "usage": {
+                    "input_tokens": 2000,
+                    "cache_read_input_tokens": 6000,
+                    "cache_creation_input_tokens": 500,
+                    "output_tokens": 300,
+                },
+                "structured_output": {
+                    "status": "done",
+                    "diff_stat": "1 file changed",
+                    "tests": ["unittest: ok"],
+                    "receipt": "passed",
+                    "needs_human": False,
+                    "summary": "Claude implemented card.",
+                },
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+        wt = self.tmp / "claude-wt"
+        wt.mkdir()
+        runner = runner_mod.ClaudeHeadlessRunner(
+            max_turns=18, max_budget_usd=1.5, unsafe_no_sandbox=True, subprocess_runner=fake_claude,
+        )
+        req = runner_mod.RunnerRequest(
+            role="service-coder", agent_name="service-coder", model="claude-sonnet-5-5-medium",
+            model_family="claude", prompt="Implement card", cwd=wt, log_path=self.tmp / "claude_coder.log",
+            card_id="BILL-CL1", service="billing",
+        )
+        resp = runner.run_coder(req)
+        self.assertTrue(resp.ok)
+        self.assertEqual(resp.structured_output["summary"], "Claude implemented card.")
+        self.assertEqual(resp.usage["cache_read_tokens"], 6000)
+        self.assertEqual(resp.usage["cache_write_tokens"], 500)
+        self.assertEqual(resp.usage["cost_usd"], 0.42)
+        self.assertTrue(resp.unverified_surfaces)
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[:2], ["claude", "-p"])
+        for flag in ("--bare", "--strict-mcp-config", "--output-format", "json", "--json-schema", "--max-turns", "18", "--max-budget-usd", "1.5"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(captured["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"], "false")
+        self.assertEqual(captured["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "1")
+        self.assertIsInstance(runner_mod.resolve_runner("claude"), runner_mod.ClaudeHeadlessRunner)
+        self.assertIsInstance(runner_mod.resolve_runner("agy"), runner_mod.AgyHeadlessRunner)
 
 
 if __name__ == "__main__":

@@ -55,10 +55,13 @@ Suppress running narration and reasoning prose. Complete your turn by calling
 {
   "status": "done | needs_human | failed",
   "card_id": "<CARD-ID>",
-  "summary": "<1-2 concise sentences>",
+  "diff_stat": "<git diff --stat summary>",
+  "tests": [{"command": "...", "passed": true, "summary": "..."}],
   "files_changed": ["services/<svc>/..."],
-  "tests_run": [{"command": "...", "passed": true, "summary": "..."}],
+  "receipt": "<concise verification receipt summary>",
+  "needs_human": false,
   "progress_note": "<1-line append note for PROGRESS.md>",
-  "blockers": []
+  "blockers": [],
+  "summary": "<1-2 concise sentences>"
 }
 ```

@@ -50,6 +50,7 @@ Suppress filler narration. Call `finish` promptly with a compact JSON verdict:
   "verdict": "PASS | REJECT",
   "card_id": "<CARD-ID>",
   "confidence": "high | medium | low",
+  "issues": [],
   "findings": [
     {
       "severity": "CRITICAL | HIGH | MEDIUM | LOW",
@@ -59,6 +60,7 @@ Suppress filler narration. Call `finish` promptly with a compact JSON verdict:
       "message": "<concise defect description>"
     }
   ],
+  "tampering_checked": true,
   "test_tampering_detected": false,
   "unverified_surfaces": [],
   "summary": "<1-2 concise sentences>"
