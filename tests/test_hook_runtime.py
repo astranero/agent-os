@@ -352,7 +352,35 @@ class HookRuntimeLifecycleTests(unittest.TestCase):
             with self.subTest(safe_git=safe_git):
                 self.assertIsNone(shell_safety.evaluate_command(safe_git), f"unexpected deny: {safe_git}")
 
-        # READ_ONLY_ROLES blocked from shell mutations via SHELL_TOOLS, while read-only commands stay allowed
+        # NEW-P1-5: Block GIT_CONFIG_* / GIT_SSH_COMMAND / GIT_EXEC_PATH / GIT_DIR env-var prefixes
+        for bad_git_env in (
+            "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=id'\" git status",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor git status",
+            "GIT_CONFIG_GLOBAL=/tmp/evil.cfg git status",
+            "GIT_CONFIG_SYSTEM=/tmp/evil.cfg git status",
+            "GIT_CONFIG=/tmp/evil.cfg git status",
+            "GIT_SSH_COMMAND='sh -c id' git fetch",
+            "GIT_SSH=/tmp/evil.sh git fetch",
+            "GIT_EXEC_PATH=/tmp/evil git status",
+            "GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff",
+            "GIT_DIR=/tmp/evil.git git status",
+            "GIT_COMMON_DIR=/tmp/evil.git git status",
+            "env GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=id'\" git status",
+            'env -S "GIT_SSH_COMMAND=evil git status"',
+            "export GIT_EXEC_PATH=/tmp/evil; git status",
+        ):
+            with self.subTest(bad_git_env=bad_git_env):
+                self.assertIsNotNone(shell_safety.evaluate_command(bad_git_env), f"expected deny: {bad_git_env}")
+
+        for safe_env_mention in (
+            "echo GIT_CONFIG_PARAMETERS=foo",
+            "rg GIT_SSH_COMMAND src/",
+            "PYTHONDONTWRITEBYTECODE=1 git status",
+        ):
+            with self.subTest(safe_env_mention=safe_env_mention):
+                self.assertIsNone(shell_safety.evaluate_command(safe_env_mention), f"unexpected deny: {safe_env_mention}")
+
+        # READ_ONLY_ROLES blocked from shell mutations & subshell/inline-eval bypasses, while read-only commands stay allowed
         for ro_role in ("contract-retriever", "service-verifier"):
             for mut_cmd in (
                 "echo pwn > src/app.py",
@@ -363,6 +391,29 @@ class HookRuntimeLifecycleTests(unittest.TestCase):
                 "python3 -c \"open('x.py', 'w').write('pwn')\"",
                 "tee evil.txt",
                 "sed -i 's/a/b/' src/app.py",
+                'sh -c "echo pwned > evil.txt"',
+                'bash -c "rm -rf src"',
+                'eval "rm -rf src"',
+                "python3 -c \"import os; fd=os.open('out.txt', os.O_CREAT|os.O_WRONLY); os.write(fd, b'x')\"",
+                'zsh -lc "cat a > b"',
+                'dash -c "echo hi"',
+                'ksh -c "echo hi"',
+                'fish -c "echo hi"',
+                'cmd /c "del src"',
+                'powershell -Command "Set-Content a b"',
+                'pwsh -c "echo hi"',
+                "exec rm -rf src",
+                "source /tmp/evil.sh",
+                ". /tmp/evil.sh",
+                "node -e \"require('fs').writeFileSync('a','b')\"",
+                "ruby -e \"File.write('a','b')\"",
+                "perl -e \"system('id')\"",
+                "php -r \"file_put_contents('a','b');\"",
+                "lua -e \"io.open('a','w')\"",
+                "echo 'import os' | python3",
+                "python3 -",
+                "find . -exec touch x {} +",
+                "find . -delete",
             ):
                 with self.subTest(role=ro_role, cmd=mut_cmd):
                     proc = self._run_cli(
@@ -373,7 +424,21 @@ class HookRuntimeLifecycleTests(unittest.TestCase):
                     )
                     self.assertEqual(json.loads(proc.stdout)["decision"], "deny", f"{ro_role}: {mut_cmd}")
 
-            for ok_cmd in ("git status", "ls -la services/", "cat catalog-info.yaml 2>/dev/null"):
+            for ok_cmd in (
+                "git status",
+                "git diff",
+                "git log -n 5 --oneline",
+                "ls -la services/",
+                "cat catalog-info.yaml 2>/dev/null",
+                "head -n 20 README.md",
+                "tail -n 10 README.md",
+                "rg TODO src/",
+                "grep -rn foo src/",
+                "find services/ -maxdepth 2 -type f",
+                "wc -l README.md",
+                "stat README.md",
+                "agent-os catalog validate --fit",
+            ):
                 with self.subTest(role=ro_role, ok_cmd=ok_cmd):
                     proc = self._run_cli(
                         "pre-tool",

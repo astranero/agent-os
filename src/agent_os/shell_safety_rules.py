@@ -31,6 +31,11 @@ DESTRUCTIVE_SQL_RE = re.compile(
 
 GIT_GLOBAL_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
 GIT_PUSH_VALUE_OPTS = frozenset({"-o", "--push-option", "--receive-pack", "--exec", "--repo"})
+DANGEROUS_GIT_ENV_VARS = frozenset({
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF",
+    "GIT_DIR", "GIT_COMMON_DIR",
+})
 GH_PROTECTED_API_SEGMENTS = ("/rulesets", "/protection", "/branch-protection", "/code-scanning/alerts", "rulesets")
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -309,16 +314,98 @@ def check_sql_pipeline(stages: list[list[str]], heredocs: dict[str, str]) -> str
     return None
 
 
+_PREFIX_SIMPLE_WRAPPERS = frozenset({"command", "time", "nohup", "builtin", "exec"})
+_PREFIX_LEADING_REDIR_RE = re.compile(r"^(?:\d*)(?:>>?|<<-?|<<<|<&|>&|<>)$")
+_PREFIX_ATTACHED_REDIR_RE = re.compile(r"^(?:\d*)(?:>>?|<<-?|<<<|<&|>&)\S+")
+_PREFIX_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def check_dangerous_env_token(tok: str) -> str | None:
+    """Return denial reason if `tok` assigns a trust-handoff dangerous `GIT_*` env var."""
+    key, sep, _ = tok.partition("=")
+    if sep and key.upper() in DANGEROUS_GIT_ENV_VARS:
+        return f"Blocked trust-handoff env override: `{key}=...` is denied."
+    return None
+
+
+def _split_env_s(raw: str, tail: list[str]) -> list[str]:
+    import shlex
+    try:
+        return [*shlex.split(raw), *tail]
+    except ValueError:
+        return [raw, *tail]
+
+
+def _check_env_wrapper_args(rest: list[str]) -> str | None:
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--":
+            return None
+        if tok in ("-S", "--split-string") and idx + 1 < len(rest):
+            return check_stage_env_prefixes(_split_env_s(rest[idx + 1], rest[idx + 2 :]))
+        if tok.startswith("--split-string="):
+            return check_stage_env_prefixes(_split_env_s(tok.split("=", 1)[1], rest[idx + 1 :]))
+        if tok in ("-u", "-C"):
+            idx += 2
+            continue
+        if hit := check_dangerous_env_token(tok):
+            return hit
+        if not tok.startswith("-") and "=" not in tok:
+            return check_stage_env_prefixes(rest[idx:])
+        idx += 1
+    return None
+
+
+def _skip_leading_noise(tokens: list[str]) -> list[str]:
+    while tokens:
+        head = tokens[0]
+        if head in ("(", ")", "{", "}") or _PREFIX_ATTACHED_REDIR_RE.match(head):
+            tokens = tokens[1:]
+        elif _PREFIX_LEADING_REDIR_RE.match(head):
+            tokens = tokens[2:] if len(tokens) >= 2 else []
+        elif os.path.basename(head).lower() in _PREFIX_SIMPLE_WRAPPERS:
+            tokens = tokens[1:]
+        else:
+            break
+    return tokens
+
+
+def check_stage_env_prefixes(raw_stage: list[str]) -> str | None:
+    """Block dangerous `GIT_*` env assignments in command prefixes, `env`, or `export`."""
+    tokens = _skip_leading_noise(list(raw_stage))
+    while tokens and _PREFIX_ENV_ASSIGN_RE.match(tokens[0]):
+        if hit := check_dangerous_env_token(tokens[0]):
+            return hit
+        tokens = _skip_leading_noise(tokens[1:])
+    if not tokens:
+        return None
+    base = os.path.basename(tokens[0]).lower()
+    if base == "export":
+        return next((h for t in tokens[1:] if (h := check_dangerous_env_token(t))), None)
+    if base == "env":
+        return _check_env_wrapper_args(tokens[1:])
+    return None
+
+
 _RO_MUTATING_BINS = frozenset({
     "rm", "rmdir", "mv", "cp", "chmod", "chown", "chgrp", "touch", "mkdir",
     "ln", "unlink", "install", "truncate", "dd", "tee", "patch", "sponge", "mktemp",
 })
+_RO_SHELL_WRAPPERS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "pwsh",
+})
+_RO_EXEC_BUILTINS = frozenset({"eval", "exec", "source", "."})
+_RO_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl", "php", "lua"})
+_RO_PY_VERSIONED_RE = re.compile(r"^python3?(?:\.\d+)*$")
+_RO_FIND_MUTATE_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"})
+_RO_INTERP_EXEC_FLAGS = frozenset({"-c", "-e", "-r", "--eval", "--print", "-p", "-n", "-i", "-"})
 _RO_MUTATING_GIT = frozenset({
     "add", "am", "apply", "checkout", "cherry-pick", "clean", "clone", "commit",
     "config", "fetch", "init", "merge", "mv", "pull", "push", "rebase", "reset",
     "restore", "revert", "rm", "stash", "switch", "tag", "worktree",
 })
-_RO_REDIR_RE = re.compile(r"(?:^|[\s;|&(])(?:\d*)(?:>>?|>\||<>|&>>?)\s*(\S*)")
+_RO_REDIR_RE = re.compile(r"(?:\d*)(?:>>?|>\||<>|&>>?)\s*(\S*)")
 _RO_INLINE_WRITE_RE = re.compile(
     r"(?:\bopen\s*\([^)]*['\"][wax+]|write_text|write_bytes|os\.(?:remove|unlink|rename|replace|chmod|mkdir|makedirs)"
     r"|shutil\.(?:rmtree|move|copy|copy2|copytree)|fs\.(?:write|append|rm|unlink|rename|mkdir)|writeFile|appendFile|rmSync)",
@@ -355,11 +442,29 @@ def _has_file_redirection(command: str) -> bool:
     return False
 
 
+def _is_ro_interpreter(base: str) -> bool:
+    return base in _RO_INTERPRETERS or bool(_RO_PY_VERSIONED_RE.match(base))
+
+
+def _is_interp_exec_flag(tok: str) -> bool:
+    if tok in _RO_INTERP_EXEC_FLAGS:
+        return True
+    return tok.startswith("-") and not tok.startswith("--") and any(c in tok[1:] for c in ("c", "e", "r"))
+
+
+def _check_ro_interpreter(base: str, rest: list[str]) -> str | None:
+    if not rest:
+        return f"stdin/interactive execution via `{base}`"
+    if any(_is_interp_exec_flag(t) for t in rest):
+        return f"inline code execution via `{base}`"
+    if _RO_INLINE_WRITE_RE.search(" ".join(rest)):
+        return f"inline file write via `{base}`"
+    return None
+
+
 def _is_inplace_or_pkg_mutation(base: str, rest: list[str]) -> str | None:
     if base in ("sed", "perl", "ruby") and any(t == "-i" or t.startswith(("-i", "--in-place")) for t in rest):
         return f"in-place edit `{base} -i`"
-    if base in ("python", "python3", "node", "perl", "ruby") and _RO_INLINE_WRITE_RE.search(" ".join(rest)):
-        return f"inline file write via `{base}`"
     if base in ("npm", "pnpm", "yarn", "pip", "pip3", "uv", "cargo") and rest and rest[0] in ("install", "add", "remove", "uninstall", "ci"):
         return f"package mutation `{base} {rest[0]}`"
     return None
@@ -371,21 +476,32 @@ def _is_ro_mutating_stage(stage: list[str]) -> str | None:
     base, rest = os.path.basename(stage[0]).lower(), stage[1:]
     if base in _RO_MUTATING_BINS:
         return f"mutating command `{base}`"
+    if base in _RO_SHELL_WRAPPERS:
+        return f"subshell wrapper `{base}`"
+    if base in _RO_EXEC_BUILTINS:
+        return f"shell execution builtin `{base}`"
+    if base == "find" and any(t in _RO_FIND_MUTATE_FLAGS for t in rest):
+        return "mutating `find` action"
     if base == "git":
         sub, _ = _parse_git_subcommand(rest)
         return f"mutating `git {sub}`" if sub in _RO_MUTATING_GIT else None
+    if _is_ro_interpreter(base):
+        return _check_ro_interpreter(base, rest)
     return _is_inplace_or_pkg_mutation(base, rest)
 
 
 def _split_ro_segments(command: str) -> list[list[str]]:
     import shlex
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&()\n")
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
     try:
-        tokens = shlex.split(command)
+        tokens = list(lexer)
     except ValueError:
         tokens = command.split()
+    seps = frozenset({"|", "||", "|&", "&&", ";", "&", "\n", "(", ")", "{", "}"})
     segments: list[list[str]] = [[]]
     for tok in tokens:
-        if tok in ("|", "||", "&&", ";", "&"):
+        if tok in seps:
             if segments[-1]:
                 segments.append([])
         else:
@@ -394,10 +510,18 @@ def _split_ro_segments(command: str) -> list[list[str]]:
 
 
 def _strip_ro_wrappers(seg: list[str]) -> list[str]:
-    wrappers = ("env", "sudo", "command", "time", "nohup")
-    while seg and (os.path.basename(seg[0]).lower() in wrappers or "=" in seg[0]):
-        seg = seg[1:]
-    return seg
+    wrappers = frozenset({"env", "sudo", "command", "time", "nohup", "builtin", "xargs"})
+    idx = 0
+    while idx < len(seg):
+        tok = seg[idx]
+        base = os.path.basename(tok).lower()
+        if base in wrappers or ("=" in tok and not tok.startswith("-")):
+            idx += 1
+        elif idx > 0 and tok.startswith("-") and tok != "-":
+            idx += 1
+        else:
+            break
+    return seg[idx:]
 
 
 def check_read_only_shell_command(role: str, command: str) -> str | None:

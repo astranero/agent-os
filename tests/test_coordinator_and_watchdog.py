@@ -277,6 +277,40 @@ class CoordinatorAndWatchdogTests(unittest.TestCase):
         excl = (self.root / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
         self.assertEqual(excl.count("/node_modules"), 1)
 
+    def test_cleanup_orphaned_worktree_removes_unregistered_dir_under_root_and_refuses_outside(self) -> None:
+        # 1. Unregistered stale directory at expected worktree path (NOT in git worktree list)
+        stale_dir = coordinator.worktree_target_path(self.root, "card/unregistered-orphan", worktree_base=self.wt_base)
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "leftover.txt").write_text("stale\n", encoding="utf-8")
+        self.assertTrue(stale_dir.is_dir())
+        coordinator.cleanup_orphaned_worktree(self.root, stale_dir, worktree_base=self.wt_base)
+        self.assertFalse(stale_dir.exists())
+
+        # 2. Re-claiming a card whose worktree dir is an unregistered orphan succeeds cleanly
+        stale_claim = coordinator.worktree_target_path(self.root, "card/orphan-dir-claim", worktree_base=self.wt_base)
+        stale_claim.mkdir(parents=True)
+        (stale_claim / "junk.txt").write_text("junk\n", encoding="utf-8")
+        opts = coordinator.ClaimOptions(use_worktree=True, branch="card/orphan-dir-claim", worktree_base=self.wt_base)
+        run = coordinator.claim_card(self.root, str(self.card_path), "backend-developer", opts)
+        self.assertTrue(Path(run["worktree_path"]).is_dir())
+        self.assertFalse((Path(run["worktree_path"]) / "junk.txt").exists())
+        coordinator.abort_run(self.root, run["card_id"], "done")
+
+        # 3. Safety: refuses to remove directories outside worktree_base, worktree_base itself, or symlinks
+        outside = Path(self.tmp.name) / "precious_outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep\n", encoding="utf-8")
+        coordinator.cleanup_orphaned_worktree(self.root, outside, worktree_base=self.wt_base)
+        self.assertTrue((outside / "keep.txt").is_file())
+
+        coordinator.cleanup_orphaned_worktree(self.root, self.wt_base, worktree_base=self.wt_base)
+        self.assertTrue(self.wt_base.is_dir())
+
+        sym_target = self.wt_base / "sym-orphan"
+        sym_target.symlink_to(outside)
+        coordinator.cleanup_orphaned_worktree(self.root, sym_target, worktree_base=self.wt_base)
+        self.assertTrue((outside / "keep.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

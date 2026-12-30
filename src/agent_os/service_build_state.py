@@ -62,7 +62,7 @@ def _ensure_worktree_locked(
     branch = str(run.get("branch") or f"card/{run['card_id']}")
     cand = coordinator.worktree_target_path(repo_root, branch, worktree_base=worktree_base)
     if cand.exists():
-        coordinator.cleanup_orphaned_worktree(repo_root, cand, force=True)
+        coordinator.cleanup_orphaned_worktree(repo_root, cand, force=True, worktree_base=worktree_base)
     wt = coordinator.create_worktree(repo_root, branch, base_ref=base_branch, worktree_base=worktree_base)
     run["worktree_path"] = str(wt)
     run_ledger.save_run(repo_root, run)

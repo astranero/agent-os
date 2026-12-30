@@ -473,6 +473,9 @@ def _check_xargs_rm_pipeline(raw_pipeline: list[list[str]], unwrapped: list[list
 def _check_pipeline(pipeline: list[list[str]], heredocs: dict[str, str], depth: int) -> str | None:
     """Evaluate all safety rules across one parsed shell pipeline."""
     cleaned_pipe = [[t for t in st if t not in GROUP_TOKENS] for st in pipeline]
+    for raw_st in cleaned_pipe:
+        if env_err := shell_safety_rules.check_stage_env_prefixes(raw_st):
+            return env_err
     stages = [_unwrap_command(stage) for stage in cleaned_pipe]
     reason = _check_pipe_to_shell(stages) or _check_xargs_rm_pipeline(cleaned_pipe, stages)
     for stage in stages:

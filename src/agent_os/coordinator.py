@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_os import repo_guard_gates, resources, run_ledger, telemetry, validate_card
+from agent_os import paths, repo_guard_gates, resources, run_ledger, telemetry, validate_card
 from agent_os import validate_constitution as constitution
 from agent_os.paths import resolve_project_root
 
@@ -137,15 +138,24 @@ def worktree_target_path(root: Path, branch: str, *, worktree_base: Path | None 
     return resolved_base / f"{repo_root.name}-{safe_branch}"
 
 
-def cleanup_orphaned_worktree(root: Path, target: Path | str | None, *, force: bool = True) -> None:
-    """Remove a linked or orphaned worktree directory if present, suppressing non-fatal errors."""
+def cleanup_orphaned_worktree(
+    root: Path, target: Path | str | None, *, force: bool = True, worktree_base: Path | None = None,
+) -> None:
+    """Remove a linked or unregistered orphaned worktree directory if present, suppressing non-fatal errors."""
     if not target:
         return
-    repo_root = Path(root).resolve()
-    wt_str = str(target)
+    repo_root, wt_str = Path(root).resolve(), str(target)
     with contextlib.suppress(CoordinatorError, OSError):
         clean_worktree(repo_root, wt_str, force=force)
     _run_git(["worktree", "prune"], repo_root)
+    cand = Path(wt_str)
+    if not cand.exists() or cand.is_symlink():
+        return
+    wt_root = Path(worktree_base).resolve() if worktree_base is not None else run_ledger.default_worktree_root().resolve()
+    resolved = cand.resolve()
+    if resolved not in (repo_root, wt_root) and paths.is_within_root(resolved, wt_root):
+        with contextlib.suppress(OSError):
+            shutil.rmtree(resolved)
 
 
 def create_worktree(
@@ -306,11 +316,9 @@ def _claim_card_impl(
         if opts.use_worktree:
             cand_wt = worktree_target_path(repo_root, branch_name, worktree_base=opts.worktree_base)
             if cand_wt.exists():
-                cleanup_orphaned_worktree(repo_root, cand_wt, force=True)
+                cleanup_orphaned_worktree(repo_root, cand_wt, force=True, worktree_base=opts.worktree_base)
             existed = _run_git(["rev-parse", "--verify", f"refs/heads/{branch_name}"], repo_root).returncode == 0
-            worktree_path = str(
-                create_worktree(repo_root, branch_name, base_ref=opts.base_ref, worktree_base=opts.worktree_base)
-            )
+            worktree_path = str(create_worktree(repo_root, branch_name, base_ref=opts.base_ref, worktree_base=opts.worktree_base))
             created_branch = None if existed else branch_name
 
         now = run_ledger.utc_now()
@@ -466,8 +474,7 @@ def _add_worktree_subparser(subparsers: Any) -> None:
     wt_create.add_argument("--base", default="HEAD")
     wt_create.add_argument("--worktree-root", "--worktree-base", dest="worktree_base", type=Path, default=None)
     wt_create.add_argument("--root", type=Path, default=None)
-    wt_list = wt_cmds.add_parser("list", help="list attached worktrees")
-    wt_list.add_argument("--root", type=Path, default=None)
+    wt_cmds.add_parser("list", help="list attached worktrees").add_argument("--root", type=Path, default=None)
     wt_clean = wt_cmds.add_parser("clean", help="safely remove a worktree")
     wt_clean.add_argument("target")
     wt_clean.add_argument("--force", action="store_true")
@@ -520,15 +527,13 @@ def build_coordinator_parser() -> argparse.ArgumentParser:
 def _dispatch_worktree(options: argparse.Namespace) -> int:
     """Execute `worktree create|list|clean` CLI actions."""
     if options.wt_command == "create":
-        path = create_worktree(options.root, options.branch, base_ref=options.base, worktree_base=options.worktree_base)
-        print(f"OK: created worktree at {path}")
+        print(f"OK: created worktree at {create_worktree(options.root, options.branch, base_ref=options.base, worktree_base=options.worktree_base)}")
         return 0
     if options.wt_command == "list":
         for entry in list_worktrees(options.root):
             print(f"{entry.get('worktree')}  [{entry.get('branch', 'detached')}]")
         return 0
-    removed = clean_worktree(options.root, options.target, force=options.force)
-    print(f"OK: removed worktree {removed}")
+    print(f"OK: removed worktree {clean_worktree(options.root, options.target, force=options.force)}")
     return 0
 
 
@@ -550,10 +555,7 @@ def _dispatch_status(options: argparse.Namespace) -> int:
 def _dispatch_lifecycle(options: argparse.Namespace) -> int:
     """Execute claim, heartbeat, attempt, complete, or abort subcommands."""
     if options.command == "claim":
-        opts = ClaimOptions(
-            use_worktree=options.worktree, branch=options.branch, worktree_base=options.worktree_base,
-            max_attempts=options.max_attempts, claim_id=options.claim_id,
-        )
+        opts = ClaimOptions(use_worktree=options.worktree, branch=options.branch, worktree_base=options.worktree_base, max_attempts=options.max_attempts, claim_id=options.claim_id)
         run = claim_card(options.root, options.card, options.role, opts)
         print(f"OK: claimed '{run['card_id']}' as '{run['role']}' (branch={run['branch']})")
         return 0
@@ -562,12 +564,8 @@ def _dispatch_lifecycle(options: argparse.Namespace) -> int:
         print(f"OK: heartbeat recorded for '{run['card_id']}' at {run['last_heartbeat_at']}")
         return 0
     if options.command == "attempt":
-        keys = (
-            "initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens",
-            "request_model", "response_model", "levers", "failure_category",
-        )
-        metrics = run_ledger.coerce_attempt_telemetry({k: getattr(options, k) for k in keys})
-        run = record_attempt(options.root, options.card_id, options.hypothesis, options.outcome, options.error, metrics=metrics)
+        keys = ("initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens", "request_model", "response_model", "levers", "failure_category")
+        run = record_attempt(options.root, options.card_id, options.hypothesis, options.outcome, options.error, metrics=run_ledger.coerce_attempt_telemetry({k: getattr(options, k) for k in keys}))
         print(f"OK: recorded attempt #{len(run['attempts'])} ({options.outcome}) for '{run['card_id']}'")
         return 0
     if options.command == "complete":
