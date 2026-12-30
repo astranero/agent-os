@@ -298,9 +298,25 @@ class BridgeVerifyAndPacketTests(unittest.TestCase):
         self.assertEqual(res["status"], "PASS")
         self.assertEqual(len(calls), 2)
         self.assertIn("--diff", calls[0])
+        self.assertNotIn("--no-security", calls[0])
         self.assertIn("value-stream", calls[1])
         self.assertEqual(res["scores"]["flow"], 93.0)
         self.assertIn("Flow=93", res["summary"])
+
+        # Opt-in skip_security=True explicitly records unverified_surface instead of silent suppression
+        skip_calls: list[list[str]] = []
+
+        def fake_skip_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            skip_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(SAMPLE_RG_CHECK), "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch("shutil.which", return_value="/usr/local/bin/repo-guard"), mock.patch(
+                "subprocess.run", side_effect=fake_skip_run
+            ):
+                res_skip = repo_guard_bridge.run_repo_guard_check(Path(directory), skip_security=True)
+        self.assertIn("--no-security", skip_calls[0])
+        self.assertTrue(any("security" in s.lower() for s in (res_skip.get("unverified_surface") or [])))
 
     def test_verify_harness_json_out_and_receipt_render_repo_guard_section(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

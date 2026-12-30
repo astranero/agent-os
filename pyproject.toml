@@ -17,6 +17,12 @@ dependencies = [
 dev = [
     "jsonschema==4.26.0",
 ]
+tokenizer = [
+    "tiktoken>=0.8.0",
+]
+telemetry = [
+    "duckdb>=1.2.0",
+]
 
 [project.scripts]
 agent-os = "agent_os.cli:main"
