@@ -203,8 +203,8 @@ class ServiceBuildGatesTests(unittest.TestCase):
         self.assertIn("BILL-1", progress_path.read_text(encoding="utf-8"))
 
     def test_fail_fast_terminates_running_test_subprocess_before_returning(self) -> None:
-        marker = self.tmp / "should_not_exist.txt"
-        script = self.tmp / "slow_gate_test.py"
+        marker = self.repo / "should_not_exist.txt"
+        script = self.repo / "slow_gate_test.py"
         script.write_text(f"import pathlib, time\ntime.sleep(0.35)\npathlib.Path({str(marker)!r}).write_text('LEAKED')\n", encoding="utf-8")
 
         def fail_early(ctx: gates_mod.GateContext) -> gates_mod.GateOutcome:

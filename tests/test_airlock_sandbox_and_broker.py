@@ -267,6 +267,8 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
             self.assertEqual(nested_cmd.count("--bind"), 1)
             self.assertIn("--chdir", nested_cmd)
             self.assertEqual(nested_cmd[nested_cmd.index("--chdir") + 1], str(ws))
+            # Never emit symlink-traversing /var/run/docker.sock bind over /dev/null
+            self.assertNotIn("/var/run/docker.sock", nested_cmd)
 
             # Ubuntu 24.04 AppArmor unprivileged_userns=1: bwrap binary exists, probe returns False
             with (

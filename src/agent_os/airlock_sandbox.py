@@ -14,10 +14,12 @@ Enforces irrevocable OS-level containment outside the agent's address space:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -337,14 +339,24 @@ def _build_nono_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
     return [*cmd, "--", *command]
 
 
-def _append_bwrap_mask(cmd: list[str], pstr: str) -> None:
-    target = Path(pstr)
-    if not target.exists():
+def _append_bwrap_mask(cmd: list[str], pstr: str, seen: set[str]) -> None:
+    try:
+        target = Path(pstr)
+        if not target.exists():
+            return
+        resolved = target.resolve()
+        rstr = str(resolved)
+        if rstr in seen:
+            return
+        st = resolved.stat()
+    except OSError:
         return
-    if target.is_dir():
-        cmd.extend(["--tmpfs", pstr])
-    else:
-        cmd.extend(["--ro-bind", "/dev/null", pstr])
+    if stat.S_ISDIR(st.st_mode):
+        seen.add(rstr)
+        cmd.extend(["--tmpfs", rstr])
+    elif stat.S_ISREG(st.st_mode) and os.access(resolved, os.R_OK):
+        seen.add(rstr)
+        cmd.extend(["--ro-bind", "/dev/null", rstr])
 
 
 def _bwrap_rw_binds(ws_path: Path, td_path: Path) -> list[str]:
@@ -355,20 +367,39 @@ def _bwrap_rw_binds(ws_path: Path, td_path: Path) -> list[str]:
     return ["--bind", str(ws_path), str(ws_path), "--bind", str(td_path), str(td_path)]
 
 
-def _is_hidden_by_tmpfs(target: Path, exposed_roots: Sequence[Path]) -> bool:
-    tmp_root = Path("/tmp")
-    return target.is_relative_to(tmp_root) and not any(target == r or target.is_relative_to(r) for r in exposed_roots)
+def _is_hidden_by_tmpfs(target: Path, exposed_roots: Sequence[Path], masked_roots: Sequence[Path]) -> bool:
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    if not any(resolved == m or resolved.is_relative_to(m) for m in masked_roots):
+        return False
+    return not any(resolved == r or resolved.is_relative_to(r) for r in exposed_roots)
 
 
-def _append_bwrap_denies(cmd: list[str], extra_deny_reads: Sequence[Path], exposed: Sequence[Path]) -> None:
-    for mask_dir in ("/run/dbus", "/run/user"):
-        if Path(mask_dir).exists():
-            cmd.extend(["--tmpfs", mask_dir])
-    for sock in _linux_deny_unix_sockets():
-        _append_bwrap_mask(cmd, sock)
-    for pstr in _all_deny_paths(extra_deny_reads):
-        if not _is_hidden_by_tmpfs(Path(pstr), exposed):
-            _append_bwrap_mask(cmd, pstr)
+def _maybe_bind_resolv_conf(cmd: list[str]) -> None:
+    resolv = Path("/etc/resolv.conf")
+    if not resolv.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        r_target = resolv.resolve()
+        if r_target.is_relative_to(Path("/run")) and r_target.is_file() and os.access(r_target, os.R_OK):
+            cmd.extend(["--ro-bind", str(r_target), str(r_target)])
+
+
+def _append_bwrap_denies(
+    cmd: list[str], extra_deny_reads: Sequence[Path], exposed: Sequence[Path], *, no_network: bool,
+) -> None:
+    masked_roots: list[Path] = [Path("/tmp")]
+    if Path("/run").exists():
+        cmd.extend(["--tmpfs", "/run"])
+        masked_roots.append(Path("/run"))
+        if not no_network:
+            _maybe_bind_resolv_conf(cmd)
+    seen: set[str] = set()
+    for pstr in (*_linux_deny_unix_sockets(), *_all_deny_paths(extra_deny_reads)):
+        if not _is_hidden_by_tmpfs(Path(pstr), exposed, masked_roots):
+            _append_bwrap_mask(cmd, pstr, seen)
 
 
 def _append_bwrap_allows(cmd: list[str], flag: str, paths_in: Sequence[Path]) -> None:
@@ -385,7 +416,7 @@ def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
     ]
     allow_reads = [Path(r).expanduser().resolve() for r in opts.extra_allow_reads]
     allow_writes = [Path(w).expanduser().resolve() for w in opts.extra_allow_writes]
-    _append_bwrap_denies(cmd, opts.extra_deny_reads, (ws_path, td_path, *allow_reads, *allow_writes))
+    _append_bwrap_denies(cmd, opts.extra_deny_reads, (ws_path, td_path, *allow_reads, *allow_writes), no_network=opts.no_network)
     _append_bwrap_allows(cmd, "--ro-bind", allow_reads)
     _append_bwrap_allows(cmd, "--bind", allow_writes)
     if opts.broker_socket is not None and opts.broker_socket.exists():

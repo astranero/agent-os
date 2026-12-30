@@ -518,7 +518,7 @@ class ServiceIntegrateTests(unittest.TestCase):
         )
         self.assertEqual(pg_rec.teardown.status, "passed")
         child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-        # Verify grandchild process is no longer alive (reaped or ESRCH)
+        # Verify grandchild process is no longer alive (ESRCH or Linux zombie awaiting init reap)
         alive = True
         for _ in range(20):
             try:
@@ -526,6 +526,16 @@ class ServiceIntegrateTests(unittest.TestCase):
             except ProcessLookupError:
                 alive = False
                 break
+            stat_path = Path(f"/proc/{child_pid}/stat")
+            if stat_path.is_file():
+                try:
+                    stat_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+                    if ") Z " in stat_txt:
+                        alive = False
+                        break
+                except OSError:
+                    alive = False
+                    break
             time.sleep(0.05)
         self.assertFalse(alive, f"grandchild PID {child_pid} leaked as orphan after teardown!")
 
