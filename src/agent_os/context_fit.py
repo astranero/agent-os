@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, paths, resources, service_catalog, telemetry
+from agent_os import paths, resources, service_catalog, telemetry, yaml_fast
 
 POLICY_REL_PATH = ".ai/policies/context-budget.yaml"
 SUPPORTED_COUNTING_METHODS: tuple[str, ...] = ("weighted", "bpe")
@@ -123,7 +123,7 @@ def _parse_policy_mapping(raw: dict[str, Any], base: ContextBudgetPolicy) -> Con
 
 def _load_yaml_mapping(text: str, source: str) -> dict[str, Any]:
     try:
-        loaded = _yaml_fast.load_single(text)
+        loaded = yaml_fast.load_single(text)
     except yaml.YAMLError as err:
         raise ValueError(f"invalid YAML in {source}: {err}") from err
     if loaded is not None and not isinstance(loaded, dict):

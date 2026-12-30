@@ -166,7 +166,7 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertEqual(service_build_runner._resolve_transcript_candidate(resp_ok_tp, conv_dir), ok_file.resolve())
 
     def test_cwe377_private_tmp_dirs_enforce_uid_mode_and_reject_symlinks(self) -> None:
-        from agent_os import _telemetry_index
+        from agent_os import telemetry_index
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_tmp = Path(tmp)
@@ -198,7 +198,7 @@ class SecurityHardeningTests(unittest.TestCase):
                 mock.patch.object(Path, "mkdir", side_effect=OSError("ro")),
             ):
                 with self.assertRaises(PermissionError):
-                    _telemetry_index._index_root()
+                    telemetry_index._index_root()
 
     def test_telemetry_fail_redacts_secrets_and_validates_file_date(self) -> None:
         gh_tok = "ghp_" + ("A" * 36)

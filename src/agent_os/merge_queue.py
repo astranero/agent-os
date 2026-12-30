@@ -114,7 +114,7 @@ def _eval_reverify(reverify_fn: Callable[[Path], Any] | None, wt: Path) -> tuple
     try:
         res = reverify_fn(wt)
     except Exception as exc:  # noqa: BLE001 - worker gate callback may raise arbitrary errors
-        return False, str(exc)
+        res = (False, str(exc))
     if isinstance(res, tuple) and len(res) >= 2:
         return bool(res[0]), str(res[1])
     if isinstance(res, Mapping):

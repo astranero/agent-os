@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, path_leases, paths, telemetry
+from agent_os import path_leases, paths, telemetry, yaml_fast
 from agent_os.service_catalog_schema import (
     API_VERSION, DEFAULT_CATALOG_FILE, DEFAULT_TOPOLOGY, MAX_NAME_LENGTH,
     NAME_PATTERN, SUPPORTED_TOPOLOGIES, TOPOLOGY_ANNOTATION,
@@ -200,7 +200,7 @@ def _register_location_target(docs: list[dict[str, Any]], rel_target: str, syste
 
 def _load_existing_docs(catalog_path: Path) -> list[dict[str, Any]]:
     try:
-        docs = [d for d in _yaml_fast.load_all(catalog_path.read_text(encoding="utf-8")) if d is not None]
+        docs = [d for d in yaml_fast.load_all(catalog_path.read_text(encoding="utf-8")) if d is not None]
     except yaml.YAMLError as err:
         raise ValueError(f"existing {DEFAULT_CATALOG_FILE} contains invalid YAML: {err}") from err
     if not all(isinstance(d, dict) for d in docs):
@@ -329,7 +329,7 @@ def _load_compose_dict(compose_path: Path) -> dict[str, Any]:
     if not compose_path.is_file():
         return {}
     try:
-        loaded = _yaml_fast.load_single(compose_path.read_text(encoding="utf-8"))
+        loaded = yaml_fast.load_single(compose_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as err:
         raise ValueError(f"existing compose.yaml contains invalid YAML: {err}") from err
     if loaded is not None and not isinstance(loaded, dict):

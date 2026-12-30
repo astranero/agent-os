@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import _yaml_fast
+from agent_os import yaml_fast
 from agent_os.paths import resolve_project_root
 
 RULESET_PATH = ".ai/policies/main-branch-ruleset.json"
@@ -178,7 +178,7 @@ def find_status_check_problems(
 
 def workflow_job_names(root: Path | str) -> set[str]:
     """Read required GitHub status check names from `.github/workflows/quality-gates.yml`."""
-    workflow = _yaml_fast.load_single((Path(root) / WORKFLOW_PATH).read_text(encoding="utf-8"))
+    workflow = yaml_fast.load_single((Path(root) / WORKFLOW_PATH).read_text(encoding="utf-8"))
     # GitHub reports a job's check under its `name`, or its key if unnamed.
     return {job.get("name", key) for key, job in workflow["jobs"].items()}
 
@@ -278,7 +278,7 @@ def validate_repository(root: Path | str) -> list[str]:
         problems.extend(find_codeowners_problems(codeowners_text))
     if dependabot_text is not None:
         problems.extend(
-            find_dependabot_problems(_yaml_fast.load_single(dependabot_text) or {})
+            find_dependabot_problems(yaml_fast.load_single(dependabot_text) or {})
         )
     return problems
 

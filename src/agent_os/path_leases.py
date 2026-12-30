@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -86,27 +86,36 @@ def _char_matches(tok: tuple[str, Any], ch: str) -> bool:
     return not hit if neg else hit
 
 
+def _wildcard_match(
+    pattern: Sequence[Any],
+    items: Sequence[Any],
+    is_star: Callable[[Any], bool],
+    elem_matches: Callable[[Any, Any], bool],
+) -> bool:
+    pi = ci = 0
+    star_pi, match_ci = -1, 0
+    p_len, c_len = len(pattern), len(items)
+    while ci < c_len:
+        if pi < p_len and is_star(pattern[pi]):
+            star_pi, match_ci = pi, ci
+            pi += 1
+        elif pi < p_len and elem_matches(pattern[pi], items[ci]):
+            pi += 1
+            ci += 1
+        elif star_pi != -1:
+            match_ci += 1
+            ci, pi = match_ci, star_pi + 1
+        else:
+            return False
+    while pi < p_len and is_star(pattern[pi]):
+        pi += 1
+    return pi == p_len
+
+
 def _seg_matches(p_seg: str, c_seg: str) -> bool:
     if not _is_glob(p_seg):
         return p_seg == c_seg
-    tokens = _compile_segment(p_seg)
-    ti = si = 0
-    star_ti, match_si = -1, 0
-    while si < len(c_seg):
-        if ti < len(tokens) and tokens[ti] is None:
-            star_ti, match_si = ti, si
-            ti += 1
-        elif ti < len(tokens) and _char_matches(tokens[ti], c_seg[si]):  # type: ignore[arg-type]
-            ti += 1
-            si += 1
-        elif star_ti != -1:
-            match_si += 1
-            si, ti = match_si, star_ti + 1
-        else:
-            return False
-    while ti < len(tokens) and tokens[ti] is None:
-        ti += 1
-    return ti == len(tokens)
+    return _wildcard_match(_compile_segment(p_seg), c_seg, lambda tok: tok is None, _char_matches)
 
 
 def _collapse_double_stars(segs: Sequence[str]) -> tuple[str, ...]:
@@ -123,23 +132,7 @@ def glob_matches(path: str, pattern: str) -> bool:
     p_segs = _collapse_double_stars(pattern.split("/"))
     if not c_segs or not p_segs:
         return False
-    pi = ci = 0
-    star_pi, match_ci = -1, 0
-    while ci < len(c_segs):
-        if pi < len(p_segs) and p_segs[pi] == "**":
-            star_pi, match_ci = pi, ci
-            pi += 1
-        elif pi < len(p_segs) and _seg_matches(p_segs[pi], c_segs[ci]):
-            pi += 1
-            ci += 1
-        elif star_pi != -1:
-            match_ci += 1
-            ci, pi = match_ci, star_pi + 1
-        else:
-            return False
-    while pi < len(p_segs) and p_segs[pi] == "**":
-        pi += 1
-    return pi == len(p_segs)
+    return _wildcard_match(p_segs, c_segs, lambda seg: seg == "**", _seg_matches)
 
 
 def _step_descend_states(p_segs: Sequence[str], states: set[int], c_seg: str) -> set[int]:

@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, paths
+from agent_os import paths, yaml_fast
 from agent_os.service_catalog_schema import (
     API_TYPES, API_VERSION, BASE_URL_ENV_ANNOTATION, DEFAULT_CATALOG_FILE, DEFAULT_TOPOLOGY,
     ENV_VAR_PATTERN, H2_HEADING_PATTERN, MAX_NAME_LENGTH, NAME_PATTERN, README_REQUIRED_SECTIONS,
@@ -209,7 +209,7 @@ def _resolve_entry_file(root_or_file: Path | str) -> tuple[Path, Path]:
 def _load_single_file(file_path: Path, root: Path) -> tuple[list[Entity], list[Path], list[CatalogIssue]]:
     rel = _rel_source(file_path, root)
     try:
-        docs = _yaml_fast.load_all(file_path.read_text(encoding="utf-8"))
+        docs = yaml_fast.load_all(file_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as err:
         return [], [], [CatalogIssue("yaml-error", f"invalid YAML: {err}", rel)]
     except (OSError, UnicodeDecodeError) as err:

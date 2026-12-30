@@ -518,13 +518,13 @@ def read_spans(directory: Path | None = None, *, since_ns: int | None = None) ->
     store = directory or telemetry_dir()
     if not store.is_dir():
         return []
-    from agent_os import _telemetry_index
+    from agent_os import telemetry_index
 
-    indexed = _telemetry_index.read_spans_indexed(store, _parse_flat_line, since_ns=since_ns)
+    indexed = telemetry_index.read_spans_indexed(store, _parse_flat_line, since_ns=since_ns)
     if indexed is not None:
         return indexed
     spans: list[dict[str, Any]] = []
-    for path in _telemetry_index.eligible_span_files(store, since_ns):
+    for path in telemetry_index.eligible_span_files(store, since_ns):
         _append_flat_span_file(path, since_ns, spans)
     return sorted(spans, key=lambda item: item["start_ns"])
 
@@ -534,17 +534,17 @@ _ORIG_READ_SPANS = read_spans
 
 def find_trace_spans_fast(directory: Path | None, query: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Resolve one trace directly via incremental index, falling back to `read_spans`."""
-    from agent_os import _telemetry_index
+    from agent_os import telemetry_index
 
     if read_spans is not _ORIG_READ_SPANS:
-        return _telemetry_index.resolve_trace_spans_from_list(read_spans(directory), query)
+        return telemetry_index.resolve_trace_spans_from_list(read_spans(directory), query)
     store = directory or telemetry_dir()
     if not store.is_dir():
         return None, []
-    indexed = _telemetry_index.query_trace_spans_indexed(store, query, _parse_flat_line)
+    indexed = telemetry_index.query_trace_spans_indexed(store, query, _parse_flat_line)
     if indexed is not None:
         return indexed
-    return _telemetry_index.resolve_trace_spans_from_list(read_spans(store), query)
+    return telemetry_index.resolve_trace_spans_from_list(read_spans(store), query)
 
 
 def existing_span_keys(directory: Path | None, trace_id: str) -> set[tuple[str, str]]:
@@ -552,9 +552,9 @@ def existing_span_keys(directory: Path | None, trace_id: str) -> set[tuple[str, 
     store = directory or telemetry_dir()
     if not store.is_dir():
         return set()
-    from agent_os import _telemetry_index
+    from agent_os import telemetry_index
 
-    indexed = _telemetry_index.existing_span_keys_indexed(store, trace_id, _parse_flat_line)
+    indexed = telemetry_index.existing_span_keys_indexed(store, trace_id, _parse_flat_line)
     if indexed is not None:
         return indexed
     return {(str(s.get("traceId") or ""), str(s.get("spanId") or "")) for s in read_raw_otlp_spans(store, trace_id=trace_id)}

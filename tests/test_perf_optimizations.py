@@ -21,8 +21,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from agent_os import (  # noqa: E402
-    _telemetry_index,
-    _yaml_fast,
+    telemetry_index,
+    yaml_fast,
     catalog_extract,
     catalog_query,
     context_fit,
@@ -98,16 +98,16 @@ def _make_otlp_line(trace_id: str, span_id: str, name: str, start_ns: int, card_
 class TestYamlFast(unittest.TestCase):
     def test_single_and_multi_doc_parity_and_errors(self) -> None:
         raw = "a: 1\nb:\n  - x\n  - y\n"
-        self.assertEqual(_yaml_fast.load_single(raw), yaml.safe_load(raw))
-        self.assertIsNone(_yaml_fast.load_single(""))
+        self.assertEqual(yaml_fast.load_single(raw), yaml.safe_load(raw))
+        self.assertIsNone(yaml_fast.load_single(""))
         multi = "kind: A\n---\nkind: B\n"
-        self.assertEqual(_yaml_fast.load_all(multi), list(yaml.safe_load_all(multi)))
+        self.assertEqual(yaml_fast.load_all(multi), list(yaml.safe_load_all(multi)))
         with self.assertRaises(yaml.YAMLError):
-            _yaml_fast.load_single("bad: [unclosed")
+            yaml_fast.load_single("bad: [unclosed")
 
     def test_compose_and_load_preserves_doc_and_line_marks(self) -> None:
         text = "openapi: 3.1.0\ninfo:\n  title: Demo\npaths:\n  /ping:\n    get:\n      operationId: ping\n"
-        doc, node = _yaml_fast.compose_and_load(text)
+        doc, node = yaml_fast.compose_and_load(text)
         self.assertEqual(doc, yaml.safe_load(text))
         ref_node = yaml.compose(text)
         self.assertIsNotNone(node)
@@ -116,15 +116,15 @@ class TestYamlFast(unittest.TestCase):
         got_lines = {k.value: k.start_mark.line for k, _ in node.value}
         ref_lines = {k.value: k.start_mark.line for k, _ in ref_node.value}
         self.assertEqual(got_lines, ref_lines)
-        self.assertEqual(_yaml_fast.compose_and_load("   \n# comment\n"), (None, None))
+        self.assertEqual(yaml_fast.compose_and_load("   \n# comment\n"), (None, None))
 
     def test_load_file_cached_invalidates_on_same_size_rewrite(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aos-yaml-") as tmp:
             fp = Path(tmp) / "doc.yaml"
             fp.write_text("value: alpha\n", encoding="utf-8")
-            self.assertEqual(_yaml_fast.load_file_cached(fp), {"value": "alpha"})
+            self.assertEqual(yaml_fast.load_file_cached(fp), {"value": "alpha"})
             fp.write_text("value: bravo\n", encoding="utf-8")
-            self.assertEqual(_yaml_fast.load_file_cached(fp), {"value": "bravo"})
+            self.assertEqual(yaml_fast.load_file_cached(fp), {"value": "bravo"})
 
 
 class TestScopedQueryAndContextFit(unittest.TestCase):
@@ -219,8 +219,8 @@ class TestTelemetryIndexAndIngest(unittest.TestCase):
                     recent = telemetry.read_spans(tel_dir, since_ns=5_000)
                     self.assertEqual([s["name"] for s in recent], ["new"])
                 with mock.patch.dict(os.environ, {"AGENT_OS_TELEMETRY_NO_INDEX": "1"}):
-                    self.assertFalse(_telemetry_index.index_enabled())
-                    self.assertIsNone(_telemetry_index.read_spans_indexed(tel_dir, telemetry._parse_flat_line))
+                    self.assertFalse(telemetry_index.index_enabled())
+                    self.assertIsNone(telemetry_index.read_spans_indexed(tel_dir, telemetry._parse_flat_line))
                     fallback = telemetry.find_trace_spans_fast(tel_dir, t1)[1]
                     self.assertEqual([s["name"] for s in fallback], ["old", "new"])
             finally:
@@ -280,16 +280,16 @@ class TestTelemetryIndexAndIngest(unittest.TestCase):
                 tid_idx, _ = telemetry.find_trace_spans_fast(tel_dir, "CARD-1")
                 recent_idx = telemetry.read_spans(tel_dir, since_ns=now_ns - 3600 * 10**9)
                 # Verify prefix lookup uses idx_spans_trace_low B-tree range scan (not SCAN spans)
-                conn = _telemetry_index._open_db(tel_dir)
+                conn = telemetry_index._open_db(tel_dir)
                 self.assertIsNotNone(conn)
                 assert conn is not None
                 try:
-                    upper = _telemetry_index._prefix_upper_bound("aaaa")
+                    upper = telemetry_index._prefix_upper_bound("aaaa")
                     expected_sql = (
                         "SELECT trace_id FROM spans WHERE LOWER(trace_id) >= ? AND LOWER(trace_id) < ? "
                         "ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
                     )
-                    self.assertEqual(_telemetry_index._SQL_PREFIX_RANGE, expected_sql)
+                    self.assertEqual(telemetry_index._SQL_PREFIX_RANGE, expected_sql)
                     plan = str(
                         conn.execute(
                             "EXPLAIN QUERY PLAN "

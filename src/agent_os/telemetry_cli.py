@@ -86,9 +86,9 @@ def find_first_failure(trace_spans: list[dict[str, Any]]) -> dict[str, Any] | No
 
 def find_trace_spans(spans: list[dict[str, Any]], query: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Resolve `latest`, a trace ID (or prefix), or a `card_id` into `(trace_id, spans)`."""
-    from agent_os import _telemetry_index
+    from agent_os import telemetry_index
 
-    return _telemetry_index.resolve_trace_spans_from_list(spans, query)
+    return telemetry_index.resolve_trace_spans_from_list(spans, query)
 
 
 def _format_span_meta(span: dict[str, Any]) -> str:

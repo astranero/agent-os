@@ -27,7 +27,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast
+from agent_os import yaml_fast
 from agent_os.paths import resolve_project_root
 
 REQUIRED_PRINCIPLE_FILES = (
@@ -263,7 +263,7 @@ def read_front_matter(path: Path) -> dict[str, Any]:
     match = FRONT_MATTER_PATTERN.match(path.read_text(encoding="utf-8"))
     if not match:
         return {}
-    parsed = _yaml_fast.load_single(match.group(1))
+    parsed = yaml_fast.load_single(match.group(1))
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -274,7 +274,7 @@ def load_manifest(
     if not manifest_path.is_file():
         return None, [f"{MANIFEST_RELATIVE_PATH} is missing"]
     try:
-        manifest = _yaml_fast.load_single(manifest_path.read_text(encoding="utf-8"))
+        manifest = yaml_fast.load_single(manifest_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as parse_error:
         return None, [f"{MANIFEST_RELATIVE_PATH}: cannot parse YAML: {parse_error}"]
     if not isinstance(manifest, dict):

@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, context_fit, paths, service_catalog
+from agent_os import context_fit, paths, service_catalog, yaml_fast
 from agent_os.service_catalog_schema import H2_HEADING_PATTERN
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
@@ -146,7 +146,7 @@ def _resolve_schema_ref(raw: Any, ctx: _ContractCtx, depth: int = 0) -> Any:
         if not paths.is_within_root(candidate, ctx.root) or not candidate.is_file():
             return raw
         try:
-            target_doc = _yaml_fast.load_file_cached(candidate)
+            target_doc = yaml_fast.load_file_cached(candidate)
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             return raw
         next_base = candidate.parent
@@ -367,7 +367,7 @@ def parse_api_contract(api: service_catalog.ApiRecord, root: Path) -> tuple[list
         ops, schemas = _extract_proto(api.name, text, source)
         return ops, schemas, [], []
     try:
-        doc, node = _yaml_fast.compose_and_load(text)
+        doc, node = yaml_fast.compose_and_load(text)
     except yaml.YAMLError as err:
         return [], [], [], [f"API '{api.name}' contract '{source}' has invalid YAML ({err}); route to `service-contracts`."]
     if not isinstance(doc, dict):

@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, telemetry, telemetry_cli
+from agent_os import telemetry, telemetry_cli, yaml_fast
 
 DEFAULT_MIN_WARN, DEFAULT_MIN_RECALIBRATE = 30, 80
 _BUCKET_ORDER = ("0-25k", "25k-50k", "50k-75k", ">75k", "unknown")
@@ -69,7 +69,7 @@ def _bucket_cx(loc: float | None, fc: float | None) -> str:
 def _load_sample_floors(policy_root: Path | str | None) -> tuple[int, int]:
     pol = Path(policy_root).expanduser().resolve() / ".ai" / "policies" / "context-budget.yaml" if policy_root else None
     try:
-        data = _yaml_fast.load_single(pol.read_text(encoding="utf-8")) if pol and pol.is_file() else None
+        data = yaml_fast.load_single(pol.read_text(encoding="utf-8")) if pol and pol.is_file() else None
     except (OSError, yaml.YAMLError):
         data = None
     cal = data.get("calibration") if isinstance(data, dict) and isinstance(data.get("calibration"), dict) else {}

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from agent_os import _yaml_fast, resources, telemetry
+from agent_os import resources, telemetry, yaml_fast
 
 POLICY_REL_PATH = ".ai/policies/model-routing.yaml"
 ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|\([A-Za-z0-9])")
@@ -236,7 +236,7 @@ def load_routing_policy(policy_path: Path | None = None, *, repo_root: Path | No
         raw = (Path(repo_root) / POLICY_REL_PATH).read_text(encoding="utf-8")
     else:
         raw = resources.read_bundled_text(POLICY_REL_PATH)
-    data = _yaml_fast.load_single(raw)
+    data = yaml_fast.load_single(raw)
     if not isinstance(data, dict) or not isinstance(data.get("roles"), dict):
         raise ValueError("invalid model-routing.yaml: missing 'roles' mapping")
     return data

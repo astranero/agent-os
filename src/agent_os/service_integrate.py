@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from agent_os import _yaml_fast, paths, service_catalog, telemetry
+from agent_os import paths, service_catalog, telemetry, yaml_fast
 
 OTEL_LGTM_OVERLAY = {
     "services": {
@@ -208,7 +208,7 @@ def _compose_urls(compose_path: Path | None) -> dict[str, str]:
     if compose_path is None or not compose_path.is_file():
         return {}
     try:
-        data = _yaml_fast.load_single(compose_path.read_text(encoding="utf-8"))
+        data = yaml_fast.load_single(compose_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         return {}
     svcs = data.get("services") if isinstance(data, dict) else None

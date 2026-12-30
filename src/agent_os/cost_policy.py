@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -13,7 +14,7 @@ from typing import Any
 
 import yaml
 
-from agent_os import _yaml_fast, resources, telemetry
+from agent_os import resources, telemetry, yaml_fast
 
 POLICY_REL_PATH = ".ai/policies/cost-levers.yaml"
 CACHE_BREAKPOINT = "--- [CACHE BREAKPOINT] ---"
@@ -71,7 +72,7 @@ def load_cost_policy(policy_path: Path | None = None, *, repo_root: Path | None 
     """Load and validate `.ai/policies/cost-levers.yaml` from path, repo, or bundled data."""
     source = Path(policy_path) if policy_path is not None else ((Path(repo_root) / POLICY_REL_PATH) if repo_root is not None else None)
     raw = source.read_text(encoding="utf-8") if source is not None and source.is_file() else resources.read_bundled_text(POLICY_REL_PATH)
-    data = _yaml_fast.load_single(raw)
+    data = yaml_fast.load_single(raw)
     if not isinstance(data, dict) or not isinstance(data.get("levers"), dict):
         raise CostPolicyError("invalid cost-levers.yaml: missing 'levers' mapping")
     mode = str(data.get("mode") or "strict").strip().lower()
@@ -167,10 +168,9 @@ def _extract_json_findings(raw_output: str) -> tuple[list[str], list[str]]:
     text = raw_output.strip()
     if not text.startswith("{"):
         return [], []
-    try:
+    parsed: Any = None
+    with contextlib.suppress(json.JSONDecodeError):
         parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return [], []
     if not isinstance(parsed, dict):
         return [], []
     findings = next((parsed[k] for k in ("findings", "issues", "violations") if isinstance(parsed.get(k), list)), None)

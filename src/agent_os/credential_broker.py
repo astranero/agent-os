@@ -13,6 +13,7 @@ Runs strictly outside the sandboxed child process on `127.0.0.1:<ephemeral_port>
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import http.client
 import http.server
@@ -218,16 +219,14 @@ class _BrokerRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _read_json_dict(self) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length") or "0"
-        try:
+        length: int | None = None
+        with contextlib.suppress(ValueError):
             length = int(raw_len)
-        except ValueError:
+        if length is None or length < 0 or length > MAX_BROKER_BODY:
             return None
-        if length < 0 or length > MAX_BROKER_BODY:
-            return None
-        try:
+        payload: Any = None
+        with contextlib.suppress(ValueError, UnicodeDecodeError):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return None
         return payload if isinstance(payload, dict) else None
 
     def do_POST(self) -> None:
@@ -363,7 +362,7 @@ def query_broker_ifc(
     parsed = urllib.parse.urlparse(ifc_url)
     host = parsed.hostname or "127.0.0.1"
     if host not in ("127.0.0.1", "localhost"):
-        return False, "Blocked: Airlock IFC broker URL must target localhost."
+        raise BrokerPolicyError("Blocked: Airlock IFC broker URL must target localhost.")
     port = parsed.port or 80
     body = json.dumps(dict(request_payload)).encode("utf-8")
     conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
@@ -377,7 +376,7 @@ def query_broker_ifc(
         resp = conn.getresponse()
         data = json.loads(resp.read(MAX_BROKER_BODY).decode("utf-8"))
         if resp.status != 200 or not isinstance(data, dict):
-            return False, f"Blocked: Airlock IFC broker returned HTTP {resp.status}."
+            raise BrokerPolicyError(f"Blocked: Airlock IFC broker returned HTTP {resp.status}.")
         return bool(data.get("allowed", False)), str(data.get("reason") or "")
     finally:
         conn.close()
