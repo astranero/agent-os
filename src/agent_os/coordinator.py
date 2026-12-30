@@ -92,7 +92,7 @@ def _resolve_card_path(root: Path, card_ref: str) -> Path:
 def _verify_role_can_claim(root: Path, role: str) -> None:
     """Verify `role` exists in `role-permissions.yaml` and holds `claim_ready_card`."""
     manifest_path = Path(root) / ".ai" / constitution.MANIFEST_RELATIVE_PATH
-    if not manifest_path.is_file() and not (Path(root) / ".ai").is_dir() and (Path(root) / "catalog-info.yaml").is_file():
+    if not manifest_path.is_file() and (Path(root) / "catalog-info.yaml").is_file():
         manifest_path = resources.bundled_data_root() / "ai" / constitution.MANIFEST_RELATIVE_PATH
     manifest, errors = constitution.load_manifest(manifest_path)
     if manifest is None:
@@ -132,6 +132,11 @@ def create_worktree(
     proc = _run_git(cmd, repo_root)
     if proc.returncode != 0:
         raise CoordinatorError(f"git worktree add failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    src_node_modules = repo_root / "node_modules"
+    dst_node_modules = target / "node_modules"
+    if src_node_modules.is_dir() and not dst_node_modules.exists() and not dst_node_modules.is_symlink():
+        with contextlib.suppress(OSError):
+            dst_node_modules.symlink_to(src_node_modules.resolve(), target_is_directory=True)
     return target
 
 

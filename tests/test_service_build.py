@@ -514,6 +514,72 @@ class ServiceBuildTests(unittest.TestCase):
         self.assertEqual(wt_sha, main_sha)
         self.assertFalse((wt / "feature_only.txt").exists())
 
+    def test_pilot_p1_worktree_node_modules_symlink_bundled_policy_and_failed_propagation(self) -> None:
+        # 1. Bundled role-permissions fallback works when .ai/cards exists alongside catalog-info.yaml
+        (self.repo / ".ai" / "policies" / "role-permissions.yaml").unlink(missing_ok=True)
+        (self.repo / ".ai" / "cards").mkdir(parents=True, exist_ok=True)
+        (self.repo / "node_modules" / "vitest").mkdir(parents=True)
+        card_file = self.repo / ".ai" / "cards" / "BILL-P1.md"
+        card_file.write_text(_make_ready_card("BILL-P1", "billing", ["services/billing/app.py"]), encoding="utf-8")
+        subprocess.run(["git", "add", ".ai/cards/BILL-P1.md"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add BILL-P1"], cwd=str(self.repo), check=True)
+
+        spec = service_build.load_cards(self.repo, self.repo / ".ai" / "cards")[0]
+        cfg = service_build.BuildConfig(
+            cards_dir=self.repo / ".ai" / "cards", base_branch="main", state_root=self.tmp / "state",
+            worktree_base=self.tmp / "wts-p1", quota_checker=self._healthy_quota,
+        )
+        _run, wt = service_build._claim_or_resume(self.repo, spec, "main", cfg)
+        self.assertTrue((wt / "node_modules").is_dir())
+        self.assertTrue((wt / "node_modules" / "vitest").is_dir())
+
+        # 2. Scheduler-level exceptions propagate into BuildRunResult.failed (never status='completed')
+        from agent_os import parallel_scheduler
+
+        sched_res = parallel_scheduler.ScheduleRunResult(
+            status="failed", completed=(), failed=("BILL-BOOM",), paused=(), blocked=(),
+            results={}, critical_path=(), max_concurrency_observed=1, concurrency_history=(1,),
+            total_queue_wait_ms=0, total_lock_wait_ms=0, total_quota_wait_ms=0,
+        )
+        built = service_build._make_build_run_result({}, sched_res, ())
+        self.assertEqual(built.status, "failed")
+        self.assertEqual(built.failed, ("BILL-BOOM",))
+
+    def test_agy_runner_replaces_cumulative_context_with_per_turn_transcript_metrics(self) -> None:
+        conv_dir = self.tmp / "convs"
+        tpath = conv_dir / "conv-p1" / "transcript_full.jsonl"
+        tpath.parent.mkdir(parents=True)
+        tpath.write_text(
+            "\n".join([
+                json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-helium-low",
+                            "input_tokens": 22000, "cache_read_tokens": 0, "output_tokens": 300}),
+                json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "model": "gemini-helium-low",
+                            "input_tokens": 12000, "cache_read_tokens": 28000, "output_tokens": 400}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        fake_stdout = json.dumps({
+            "conversation_id": "conv-p1",
+            "model": "gemini-helium-low",
+            "usage": {"input_tokens": 34000, "cache_read_tokens": 28000, "output_tokens": 700},
+            "structured_output": {"status": "done", "diff_stat": "1 file", "tests": ["ok"], "receipt": "ok", "needs_human": False, "summary": "done"},
+        })
+        def _fake_sub(_cmd, _cwd, _env, _timeout):
+            return subprocess.CompletedProcess(["agy"], 0, stdout=fake_stdout, stderr="")
+
+        runner = service_build_runner.AgyHeadlessRunner(
+            schema_dir=self.tmp / "schemas", conversations_dir=conv_dir,
+            telemetry_dir=self.tmp / "tel-p1", subprocess_runner=_fake_sub,
+        )
+        req = service_build_runner.RunnerRequest(
+            role="service-coder", agent_name="service-coder", model="gemini-helium-low", model_family="gemini",
+            prompt="test", cwd=self.repo, log_path=self.tmp / "coder.log", card_id="GT-P1-01", service="adapters",
+        )
+        resp = runner.run_coder(req)
+        self.assertTrue(resp.ok)
+        self.assertEqual(resp.usage["initial_context_tokens"], 22000)
+        self.assertEqual(resp.usage["peak_context_tokens"], 40000)
+
 
 if __name__ == "__main__":
     unittest.main()

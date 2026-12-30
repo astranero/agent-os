@@ -175,7 +175,7 @@ def _collect_new_spans(
     base_attrs: dict[str, Any],
     existing_keys: set[tuple[str, str]],
     default_ns: int,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, int | None, int | None]:
     initial_ctx: int | None = None
     peak_ctx: int | None = None
     last_ns = default_ns
@@ -194,7 +194,7 @@ def _collect_new_spans(
             continue
         existing_keys.add(key)
         new_otlp.append(sp.to_otlp())
-    return new_otlp, skipped
+    return new_otlp, skipped, initial_ctx, peak_ctx
 
 
 def ingest_transcript(
@@ -212,7 +212,9 @@ def ingest_transcript(
     steps = parse_planner_steps(transcript_path)
     existing_keys = telemetry.existing_span_keys(directory, parent[0])
     base_attrs = _normalize_run_attrs(run_attrs, transcript_path)
-    new_otlp, skipped = _collect_new_spans(steps, parent, base_attrs, existing_keys, _file_fallback_ns(transcript_path))
+    new_otlp, skipped, initial_ctx, peak_ctx = _collect_new_spans(
+        steps, parent, base_attrs, existing_keys, _file_fallback_ns(transcript_path)
+    )
     wrote = telemetry.write_otlp_spans(new_otlp, endpoint=endpoint, directory=directory) if new_otlp else True
     return {
         "trace_id": parent[0],
@@ -220,4 +222,6 @@ def ingest_transcript(
         "skipped": skipped,
         "written": wrote,
         "path": str(transcript_path),
+        "initial_context_tokens": initial_ctx,
+        "peak_context_tokens": peak_ctx,
     }

@@ -512,8 +512,8 @@ def _make_build_run_result(
     outcomes: dict[str, CardBuildOutcome], sched_res: parallel_scheduler.ScheduleRunResult, warnings: tuple[str, ...],
 ) -> BuildRunResult:
     by_status = lambda s: tuple(sorted(cid for cid, o in outcomes.items() if o.status == s))
-    completed, escalated, failed = by_status("completed"), by_status("escalated"), by_status("failed")
-    paused = tuple(sorted({*by_status("quota_pause"), *sched_res.paused}))
+    completed, escalated, paused = by_status("completed"), by_status("escalated"), tuple(sorted({*by_status("quota_pause"), *sched_res.paused}))
+    failed = tuple(sorted({*by_status("failed"), *(c for c in sched_res.failed if c not in escalated and c not in paused)}))
     blocked = tuple(sorted(sched_res.blocked))
     needs_human = bool(escalated) or any(o.needs_human for o in outcomes.values())
     return BuildRunResult(_derive_run_status(paused, escalated, failed), completed, escalated, paused, failed, blocked, needs_human, outcomes, sched_res, warnings)

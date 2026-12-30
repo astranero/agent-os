@@ -20,6 +20,10 @@ _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 DEFAULT_CODER_PERMISSIONS: tuple[str, ...] = (
     "command(pytest)",
     "command(python3)",
+    "command(node)",
+    "command(npm)",
+    "command(npx)",
+    "command(vitest)",
     "command(git)",
     "command(repo-guard)",
     "command(agent-os)",
@@ -455,10 +459,15 @@ class AgyHeadlessRunner:
         run_attrs: dict[str, Any] = {"card_id": req.card_id, "service": req.service, "role": req.role, "attempt": req.attempt}
         if req.levers:
             run_attrs["levers"] = list(req.levers)
-        ingest_attempt_transcript(
+        ingested = ingest_attempt_transcript(
             resp, run_attrs=run_attrs,
             conversations_dir=self.conversations_dir, telemetry_dir=self.telemetry_dir,
         )
+        if isinstance(ingested, Mapping):
+            if ingested.get("initial_context_tokens") is not None:
+                usage["initial_context_tokens"] = ingested["initial_context_tokens"]
+            if ingested.get("peak_context_tokens") is not None:
+                usage["peak_context_tokens"] = ingested["peak_context_tokens"]
         return resp
 
     def run_coder(self, req: RunnerRequest) -> RunnerResponse:
