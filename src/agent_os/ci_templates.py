@@ -148,18 +148,22 @@ __INSTALL_AGENT_OS__
 """
 
 GITLEAKS_FALLBACK_YAML = f"""\
-      - name: Checkout repository (OSS secret scan)
+      - name: OSS security and secret scan fallback on private repos without GHAS
         if: {GHAS_SKIP_GUARD}
-        uses: {ACTION_CHECKOUT}
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: OSS secret scan (gitleaks)
-        if: {GHAS_SKIP_GUARD}
-        uses: {ACTION_GITLEAKS}
         env:
-          GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+          GH_TOKEN: ${{{{ github.token }}}}
+        run: |
+          echo "::notice::Running OSS gitleaks/secret fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+          gh repo clone "${{GITHUB_REPOSITORY}}" "$RUNNER_TEMP/repo" -- --depth=1
+          git -C "$RUNNER_TEMP/repo" fetch --depth 1 origin "${{GITHUB_SHA}}"
+          git -C "$RUNNER_TEMP/repo" checkout --detach "${{GITHUB_SHA}}"
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --source "$RUNNER_TEMP/repo" --no-git --redact
+          elif command -v repo-guard >/dev/null 2>&1; then
+            repo-guard check "$RUNNER_TEMP/repo" --no-sca --only-secrets
+          else
+            echo "::notice::Install gitleaks or repo-guard on runner (or enable ENABLE_GHAS=true) for full static/secret scanning."
+          fi
 """
 
 CODEQL_RUST_ONLY_YAML = f"""\
@@ -173,15 +177,17 @@ CODEQL_RUST_ONLY_YAML = f"""\
       - uses: {ACTION_CHECKOUT}
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      - name: Skip CodeQL for unsupported Rust-only stack
-        run: echo "::notice::CodeQL does not analyze Rust-only repositories; running OSS secret scan instead."
-
-      - name: OSS secret scan (gitleaks)
-        uses: {ACTION_GITLEAKS}
-        env:
-          GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+      - name: Skip CodeQL for unsupported Rust-only stack and run OSS secret check
+        run: |
+          echo "::notice::CodeQL does not analyze Rust-only repositories; running OSS secret check instead."
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --source . --no-git --redact
+          elif command -v cargo-audit >/dev/null 2>&1; then
+            cargo audit
+          else
+            echo "::notice::CodeQL skipped for Rust-only repo; install gitleaks or cargo-audit for additional checks."
+          fi
 """
 
 

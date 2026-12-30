@@ -176,40 +176,40 @@ def _dep_audit_cmd_for_node(pkg_mgr: str | None) -> str:
     return "npm audit --audit-level=high"
 
 
-def _private_node_audit_steps(stack: RepoCiStack) -> list[str]:
-    node_targets: list[tuple[str, str | None, str | None]] = []
+def _private_node_audit_cmds(stack: RepoCiStack) -> list[str]:
+    cmds: list[str] = []
     if stack.has_node:
-        node_targets.append(("OSS Node dependency audit", stack.node_pkg_manager, None))
-    node_targets.extend((f"[{s.name}] OSS Node dependency audit", s.node_pkg_manager, s.rel_dir) for s in stack.services if s.has_node)
-    if not node_targets:
-        return []
-    steps = [
-        f"      - name: Set up Node (OSS audit)\n        if: {GHAS_SKIP_GUARD}\n        uses: {ACTION_SETUP_NODE}\n        with:\n          node-version: \"22\"\n"
-    ]
-    for label, mgr, workdir in node_targets:
-        steps.append(_step_yaml(label, _dep_audit_cmd_for_node(mgr), workdir=workdir, cond=GHAS_SKIP_GUARD))
-    return steps
-
-
-def _private_py_audit_steps(stack: RepoCiStack) -> list[str]:
-    if not (stack.has_python or any(s.has_python for s in stack.services)):
-        return []
-    req_flag = "-r requirements.txt" if stack.has_requirements else ""
-    return [
-        f"      - name: Set up Python (OSS pip-audit)\n        if: {GHAS_SKIP_GUARD}\n        uses: {ACTION_SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n",
-        _step_yaml("OSS Python dependency audit (pip-audit)", f"python -m pip install --no-cache-dir {tpl.PINNED_PIP_AUDIT}\npip-audit {req_flag}".strip(), cond=GHAS_SKIP_GUARD),
-    ]
+        cmds.append(f'(cd "$RUNNER_TEMP/repo" && {_dep_audit_cmd_for_node(stack.node_pkg_manager)})')
+    for svc in stack.services:
+        if svc.has_node:
+            cmds.append(f'(cd "$RUNNER_TEMP/repo/{svc.rel_dir}" && {_dep_audit_cmd_for_node(svc.node_pkg_manager)})')
+    return cmds
 
 
 def _private_dep_fallback_steps(stack: RepoCiStack) -> list[str]:
-    steps = [
-        f"      - name: Checkout repository (private-repo OSS dependency audit)\n        if: {GHAS_SKIP_GUARD}\n        uses: {ACTION_CHECKOUT}\n        with:\n          persist-credentials: false\n",
-        *_private_py_audit_steps(stack),
-        *_private_node_audit_steps(stack),
+    any_py = stack.has_python or any(s.has_python for s in stack.services)
+    node_cmds = _private_node_audit_cmds(stack)
+    cmds = [
+        'echo "::notice::Running OSS dependency audit fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."',
+        'gh repo clone "${GITHUB_REPOSITORY}" "$RUNNER_TEMP/repo" -- --depth=1',
+        'git -C "$RUNNER_TEMP/repo" fetch --depth 1 origin "${GITHUB_SHA}"',
+        'git -C "$RUNNER_TEMP/repo" checkout --detach "${GITHUB_SHA}"',
     ]
-    if len(steps) == 1:
-        steps.append(_step_yaml("OSS dependency audit fallback", 'echo "::notice::No Python or Node lockfiles detected for OSS dependency audit; enable GHAS or add stack-specific audit."', cond=GHAS_SKIP_GUARD))
-    return steps
+    if any_py:
+        req_flag = '-r "$RUNNER_TEMP/repo/requirements.txt"' if stack.has_requirements else ""
+        cmds.extend((f"python3 -m pip install --no-cache-dir {tpl.PINNED_PIP_AUDIT}", f"pip-audit {req_flag}".strip()))
+    cmds.extend(node_cmds)
+    if not any_py and not node_cmds:
+        cmds.append('echo "::notice::No Python or Node lockfiles detected for OSS dependency audit; enable GHAS or add stack-specific audit."')
+    body = "\n".join(f"          {line}" for line in cmds)
+    return [
+        "      - name: OSS dependency audit fallback on private repos without GHAS\n"
+        f"        if: {GHAS_SKIP_GUARD}\n"
+        "        env:\n"
+        "          GH_TOKEN: ${{ github.token }}\n"
+        "        run: |\n"
+        f"{body}\n"
+    ]
 
 
 def _render_dep_review_job(stack: RepoCiStack) -> str:

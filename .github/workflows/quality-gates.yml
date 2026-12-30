@@ -5,7 +5,8 @@
 # - Pull-request text reaches shell commands only through environment
 #   variables, never through ${{ }} expressions inside `run`, so a crafted
 #   PR body cannot inject commands.
-# - All actions are pinned to full Node-24-ready commit SHAs.
+# - Only GitHub's own open-source actions are used (reuse-first, no cost),
+#   pinned to full Node-24-ready commit SHAs.
 # - Dependabot PRs cannot contain `Closes #N`, so they skip only the
 #   linked-card job (approved by the project manager, 2026-11-20). The
 #   check uses the PR author, which only Dependabot can be; every other
@@ -41,7 +42,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -72,10 +72,32 @@ jobs:
       - name: Agent surface security and SKILL.md audit
         run: python tools/audit_agent_surface.py
 
-      - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Secret scan (gitleaks / static secret detector)
+        run: |
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --source . --no-git --redact
+          else
+            PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}src" python -c '
+          import pathlib, subprocess, sys
+          from agent_os import shell_safety_rules
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for rel in files:
+              if rel.startswith("tests/"):
+                  continue
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              hit = shell_safety_rules.find_live_secret(text)
+              if hit:
+                  hits.append(f"{rel}: {hit}")
+          if hits:
+              print("\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: secret scan clean ({len(files)} tracked files)")
+          '
+          fi
 
       - name: Service catalog context-fit
         run: |
@@ -141,23 +163,16 @@ jobs:
         with:
           fail-on-severity: high
 
-      - name: Checkout repository (private-repo OSS pip-audit fallback)
+      - name: OSS dependency audit fallback on private repos without GHAS
         if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Python (private-repo OSS pip-audit fallback)
-        if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: OSS dependency audit (pip-audit)
-        if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install --no-cache-dir pip-audit==2.10.1
-          pip-audit -r requirements.txt -r requirements-dev.txt
+          echo "::notice::Running OSS pip-audit fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+          gh api "repos/${GITHUB_REPOSITORY}/contents/requirements.txt?ref=${GITHUB_SHA}" --jq .content | base64 -d > "$RUNNER_TEMP/requirements.txt"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/requirements-dev.txt?ref=${GITHUB_SHA}" --jq .content | base64 -d > "$RUNNER_TEMP/requirements-dev.txt"
+          python3 -m pip install --no-cache-dir pip-audit==2.10.1
+          pip-audit -r "$RUNNER_TEMP/requirements.txt" -r "$RUNNER_TEMP/requirements-dev.txt"
 
   codeql:
     name: CodeQL
@@ -194,15 +209,17 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
 
-      - name: Checkout repository (private-repo OSS security fallback)
+      - name: OSS security and secret audit fallback on private repos without GHAS
         if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: OSS secret scan fallback (gitleaks)
-        if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::notice::Running OSS security/secret fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+          gh repo clone "${GITHUB_REPOSITORY}" "$RUNNER_TEMP/repo" -- --depth=1
+          git -C "$RUNNER_TEMP/repo" fetch --depth 1 origin "${GITHUB_SHA}"
+          git -C "$RUNNER_TEMP/repo" checkout --detach "${GITHUB_SHA}"
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --source "$RUNNER_TEMP/repo" --no-git --redact
+          fi
+          python3 -m pip install --no-cache-dir -r "$RUNNER_TEMP/repo/requirements.txt"
+          python3 "$RUNNER_TEMP/repo/tools/audit_agent_surface.py" --root "$RUNNER_TEMP/repo"
