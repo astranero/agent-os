@@ -53,6 +53,11 @@ REQUIRED_REVIEW_SETTINGS = {
     "dismiss_stale_reviews_on_push": True,
     "require_last_push_approval": False,
 }
+SMALL_TEAM_REVIEW_SETTINGS = {
+    "require_code_owner_review": True,
+    "dismiss_stale_reviews_on_push": True,
+    "require_last_push_approval": True,
+}
 
 CODE_OWNED_PATHS = ("/.ai/", "/.agents/", "/tools/", "/.github/")
 
@@ -90,9 +95,9 @@ def required_check_names(ruleset: dict[str, Any]) -> set[str]:
 
 
 def find_ruleset_problems(
-    ruleset: dict[str, Any], workflow_job_names_set: set[str]
+    ruleset: dict[str, Any], workflow_job_names_set: set[str], *, profile: str = "solo"
 ) -> list[str]:
-    """Validate ruleset targeting, enforcement, bypasses, reviews, and checks."""
+    """Validate ruleset targeting, enforcement, bypasses, reviews (`solo` or `small-team`), and checks."""
     problems: list[str] = []
 
     if ruleset.get("target") != "branch":
@@ -115,7 +120,7 @@ def find_ruleset_problems(
         if rule_type not in rules:
             problems.append(f"ruleset: missing rule '{rule_type}'")
 
-    problems.extend(find_review_problems(rules.get("pull_request")))
+    problems.extend(find_review_problems(rules.get("pull_request"), profile=profile))
     problems.extend(
         find_status_check_problems(
             rules.get("required_status_checks"), workflow_job_names_set
@@ -124,21 +129,28 @@ def find_ruleset_problems(
     return problems
 
 
-def find_review_problems(pull_request_rule: dict[str, Any] | None) -> list[str]:
-    """Validate single-maintainer pull request review parameters."""
+def find_review_problems(
+    pull_request_rule: dict[str, Any] | None, *, profile: str = "solo"
+) -> list[str]:
+    """Validate pull request review parameters for `'solo'` (default) or `'small-team'` profile."""
     if pull_request_rule is None:
         return []
+    if profile not in ("solo", "small-team"):
+        return [f"ruleset: unsupported profile '{profile}' (expected 'solo' or 'small-team')"]
     parameters = pull_request_rule.get("parameters", {})
     problems: list[str] = []
-    if parameters.get("required_approving_review_count") != 0:
-        problems.append(
-            "ruleset: required_approving_review_count must be 0 in single-maintainer mode"
-        )
-    for setting, required_value in REQUIRED_REVIEW_SETTINGS.items():
+    count = parameters.get("required_approving_review_count")
+    if profile == "solo":
+        if count != 0:
+            problems.append("ruleset: required_approving_review_count must be 0 in single-maintainer mode")
+        expected = REQUIRED_REVIEW_SETTINGS
+    else:
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            problems.append("ruleset: required_approving_review_count must be >= 1 in small-team mode")
+        expected = SMALL_TEAM_REVIEW_SETTINGS
+    for setting, required_value in expected.items():
         if parameters.get(setting) is not required_value:
-            problems.append(
-                f"ruleset: {setting} must be {str(required_value).lower()}"
-            )
+            problems.append(f"ruleset: {setting} must be {str(required_value).lower()}")
     return problems
 
 
@@ -290,7 +302,7 @@ def read_required_file(
     return path.read_text(encoding="utf-8")
 
 
-def validate_repository(root: Path | str) -> list[str]:
+def validate_repository(root: Path | str, *, profile: str = "solo") -> list[str]:
     """Run all offline ruleset, CODEOWNERS, and Dependabot checks under `root`."""
     problems: list[str] = []
     ruleset_text = read_required_file(root, RULESET_PATH, problems)
@@ -300,7 +312,7 @@ def validate_repository(root: Path | str) -> list[str]:
 
     if ruleset_text is not None and workflow_text is not None:
         problems.extend(
-            find_ruleset_problems(json.loads(ruleset_text), workflow_job_names(root))
+            find_ruleset_problems(json.loads(ruleset_text), workflow_job_names(root), profile=profile)
         )
     if codeowners_text is not None:
         problems.extend(find_codeowners_problems(codeowners_text))
@@ -315,10 +327,11 @@ def main(arguments: Sequence[str]) -> int:
     """CLI entrypoint for offline repository protection checks."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=None)
+    parser.add_argument("--profile", choices=("solo", "small-team"), default="solo")
     options = parser.parse_args(list(arguments))
     root = resolve_project_root(options.root)
 
-    problems = validate_repository(root)
+    problems = validate_repository(root, profile=options.profile)
     for problem in problems:
         print(f"ERROR: {problem}")
     if not problems:

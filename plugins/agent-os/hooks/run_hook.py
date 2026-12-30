@@ -20,22 +20,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-_SHELL_TOOLS = frozenset(
-    {
-        "run_command",
-        "bash",
-        "shell",
-        "execute_command",
-        "shell_command",
-        "exec_command",
-        "run_shell_command",
-        "run_terminal_cmd",
-        "beforeshellexecution",
-    }
-)
-_SQL_CLIS = frozenset(
-    {"psql", "mysql", "mariadb", "sqlite", "sqlite3", "duckdb", "sqlcmd", "pgcli", "mycli", "turso"}
-)
+_SHELL_TOOLS = frozenset({
+    "run_command", "bash", "shell", "execute_command", "shell_command",
+    "exec_command", "run_shell_command", "run_terminal_cmd", "beforeshellexecution",
+})
+_SQL_CLIS = frozenset({"psql", "mysql", "mariadb", "sqlite", "sqlite3", "duckdb", "sqlcmd", "pgcli", "mycli", "turso"})
 _WRAPPERS = frozenset({"env", "sudo", "nice", "command", "time", "nohup", "exec"})
 _WRAPPER_VAL_OPTS = frozenset({"-u", "-g", "-p", "-C", "-S", "-n", "-k", "-s"})
 _SECRET_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -88,11 +77,18 @@ def _try_installed_package(argv: list[str]) -> int | None:
     return int(pkg_hook.main(argv))
 
 
-def _resolve_venv_python() -> str | None:
-    """Inspect `agent-os` shebang to locate its venv Python for single-hop execv."""
-    binary = shutil.which("agent-os")
-    if not binary:
-        return None
+def _find_agent_os_bin() -> str | None:
+    """Locate `agent-os` on PATH or common user install locations (`~/.local/bin`, uv tools)."""
+    if (found := shutil.which("agent-os")):
+        return found
+    home = Path.home()
+    for cand in (home / ".local" / "bin" / "agent-os", home / ".local" / "share" / "uv" / "tools" / "agent-os" / "bin" / "agent-os"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _shebang_python(binary: str) -> str | None:
     try:
         first_line = Path(binary).read_bytes()[:256].splitlines()[0].decode("utf-8", errors="ignore")
     except (OSError, IndexError):
@@ -103,6 +99,19 @@ def _resolve_venv_python() -> str | None:
     interp = parts[0] if parts else ""
     if interp and "python" in Path(interp).name.lower() and os.path.isfile(interp) and os.access(interp, os.X_OK):
         return interp
+    return None
+
+
+def _resolve_venv_python() -> str | None:
+    """Locate `agent-os` venv Python via binary shebang or `~/.local/share/uv/tools/agent-os/bin/python`."""
+    binary = _find_agent_os_bin()
+    if binary and (interp := _shebang_python(binary)):
+        return interp
+    uv_bin = Path.home() / ".local" / "share" / "uv" / "tools" / "agent-os" / "bin"
+    for name in ("python", "python3"):
+        cand = uv_bin / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
     return None
 
 
@@ -121,8 +130,8 @@ def _try_exec_venv_hook(argv: list[str]) -> None:
 
 
 def _try_cli_binary(argv: list[str], raw_stdin: str) -> int | None:
-    """Invoke `agent-os hook ...` when the CLI executable is installed on PATH."""
-    binary = shutil.which("agent-os")
+    """Invoke `agent-os hook ...` when the CLI executable is installed on PATH or user bin."""
+    binary = _find_agent_os_bin()
     if not binary:
         return None
     try:
@@ -271,14 +280,11 @@ def _deny_gh_tokens(tokens: list[str], segment: str) -> str | None:
     return None
 
 
-_CATASTROPHIC_TARGETS = frozenset(
-    {
-        "/", "/*", "/.", "/..", "/Users", "/home", "/etc", "/usr", "/var",
-        "/System", "/Library", "/Applications", ".", "./", "./*", "*",
-        "..", "../", "../*", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/*",
-        "$PWD", "${PWD}", "$PWD/*",
-    }
-)
+_CATASTROPHIC_TARGETS = frozenset({
+    "/", "/*", "/.", "/..", "/Users", "/home", "/etc", "/usr", "/var",
+    "/System", "/Library", "/Applications", ".", "./", "./*", "*",
+    "..", "../", "../*", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/*", "$PWD", "${PWD}", "$PWD/*",
+})
 
 
 def _norm_rm_path(tok: str) -> str:

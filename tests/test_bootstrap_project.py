@@ -100,11 +100,27 @@ class BootstrapProjectTests(unittest.TestCase):
             sentinel = target / "keep.txt"
             sentinel.write_text("keep", encoding="utf-8")
 
-            with self.assertRaisesRegex(bootstrap_project.BootstrapError, "must be empty"):
+            with self.assertRaisesRegex(
+                bootstrap_project.BootstrapError,
+                r"must be empty; use 'agent-os adopt \.' for existing repositories",
+            ):
                 bootstrap_project.bootstrap_project(
                     PROJECT_ROOT, target, "Existing", "demo/existing", bootstrap_project.BootstrapOptions(owner="@demo")
                 )
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+            # Thin governance test template must NOT have unused `import sys`; vendored template needs it
+            thin_gov = bootstrap_project.render_governance_test("@demo", vendor_tools=False)
+            self.assertNotIn("import sys", thin_gov)
+            vend_gov = bootstrap_project.render_governance_test("@demo", vendor_tools=True)
+            self.assertIn("import sys", vend_gov)
+
+            # pyproject.toml declares optional tokenizer and telemetry extras
+            import tomllib
+            pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+            opt_deps = pyproject["project"]["optional-dependencies"]
+            self.assertIn("tiktoken>=0.8.0", opt_deps.get("tokenizer", []))
+            self.assertIn("duckdb>=1.2.0", opt_deps.get("telemetry", []))
 
             fresh = Path(directory) / "bad-owner"
             with self.assertRaisesRegex(bootstrap_project.BootstrapError, "placeholder"):
@@ -188,7 +204,8 @@ class BootstrapProjectTests(unittest.TestCase):
             self.assertIn("npm ci", wf_text)
             self.assertIn("npm run typecheck", wf_text)
             self.assertIn("npm test", wf_text)
-            self.assertIn("agent-os.git@main", wf_text)
+            self.assertIn("agent-os.git@v", wf_text)
+            self.assertNotIn("agent-os.git@main", wf_text)
             self.assertIn("github.event.repository.private == false || vars.ENABLE_GHAS == 'true'", wf_text)
             self.assertIn("PR_LABELS_JSON", wf_text)
             wf = yaml.safe_load(wf_text)

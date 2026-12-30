@@ -12,8 +12,9 @@
 #   check uses the PR author, which only Dependabot can be; every other
 #   check and the code-owner review still apply.
 # - Dependency review and CodeQL run in full on public repositories and on
-#   private repositories that set repository variable ENABLE_GHAS=true,
-#   while succeeding cleanly with a notice on private repos without GHAS.
+#   private repositories that set repository variable ENABLE_GHAS=true;
+#   on private repos without GHAS, free OSS fallbacks (`pip-audit`, `gitleaks`,
+#   and `audit_agent_surface`) run instead of silent no-op skips.
 
 name: Quality gates
 
@@ -51,7 +52,7 @@ jobs:
             requirements-dev.txt
 
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+        run: python -m pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v
@@ -70,6 +71,33 @@ jobs:
 
       - name: Agent surface security and SKILL.md audit
         run: python tools/audit_agent_surface.py
+
+      - name: Secret scan (gitleaks / static secret detector)
+        run: |
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --source . --no-git --redact
+          else
+            PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}src" python -c '
+          import pathlib, subprocess, sys
+          from agent_os import shell_safety_rules
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for rel in files:
+              if rel.startswith("tests/"):
+                  continue
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              hit = shell_safety_rules.find_live_secret(text)
+              if hit:
+                  hits.append(f"{rel}: {hit}")
+          if hits:
+              print("\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: secret scan clean ({len(files)} tracked files)")
+          '
+          fi
 
       - name: Service catalog context-fit
         run: |
@@ -94,7 +122,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install --no-cache-dir -r requirements.txt
 
       - name: Check pull request and linked card
         env:
@@ -124,7 +152,7 @@ jobs:
     name: Dependency review
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -135,9 +163,16 @@ jobs:
         with:
           fail-on-severity: high
 
-      - name: Skip notice on private repos without GHAS
+      - name: OSS dependency audit fallback on private repos without GHAS
         if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
-        run: echo "::notice::Skipping Dependency review on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::notice::Running OSS pip-audit fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+          gh api "repos/${GITHUB_REPOSITORY}/contents/requirements.txt?ref=${GITHUB_SHA}" --jq .content | base64 -d > "$RUNNER_TEMP/requirements.txt"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/requirements-dev.txt?ref=${GITHUB_SHA}" --jq .content | base64 -d > "$RUNNER_TEMP/requirements-dev.txt"
+          python3 -m pip install --no-cache-dir pip-audit==2.10.1
+          pip-audit -r "$RUNNER_TEMP/requirements.txt" -r "$RUNNER_TEMP/requirements-dev.txt"
 
   codeql:
     name: CodeQL
@@ -174,6 +209,17 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
 
-      - name: Skip notice on private repos without GHAS
+      - name: OSS security and secret audit fallback on private repos without GHAS
         if: github.event.repository.private == true && vars.ENABLE_GHAS != 'true'
-        run: echo "::notice::Skipping CodeQL on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::notice::Running OSS security/secret fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."
+          gh repo clone "${GITHUB_REPOSITORY}" "$RUNNER_TEMP/repo" -- --depth=1
+          git -C "$RUNNER_TEMP/repo" fetch --depth 1 origin "${GITHUB_SHA}"
+          git -C "$RUNNER_TEMP/repo" checkout --detach "${GITHUB_SHA}"
+          if command -v gitleaks >/dev/null 2>&1; then
+            gitleaks detect --source "$RUNNER_TEMP/repo" --no-git --redact
+          fi
+          python3 -m pip install --no-cache-dir -r "$RUNNER_TEMP/repo/requirements.txt"
+          python3 "$RUNNER_TEMP/repo/tools/audit_agent_surface.py" --root "$RUNNER_TEMP/repo"

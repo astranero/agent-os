@@ -293,13 +293,18 @@ def _leaf_llm_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _span_token_counts(attrs: dict[str, Any]) -> tuple[int, int, int, int, int]:
-    in_raw = attrs.get("gen_ai.usage.input_tokens")
-    if in_raw is None:
-        in_raw = attrs.get("gen_ai.usage.non_cached_input_tokens")
+    cr_t = _safe_int(attrs.get("gen_ai.usage.cache_read_input_tokens"))
+    cw_t = _safe_int(attrs.get("gen_ai.usage.cache_write_input_tokens"))
+    nc_raw = attrs.get("gen_ai.usage.non_cached_input_tokens")
+    if nc_raw is not None:
+        in_t = max(0, _safe_int(nc_raw))
+    else:
+        in_raw = max(0, _safe_int(attrs.get("gen_ai.usage.input_tokens")))
+        in_t = max(0, in_raw - cr_t - cw_t) if (cr_t + cw_t > 0 and in_raw >= cr_t + cw_t) else in_raw
     return (
-        _safe_int(in_raw),
-        _safe_int(attrs.get("gen_ai.usage.cache_read_input_tokens")),
-        _safe_int(attrs.get("gen_ai.usage.cache_write_input_tokens")),
+        in_t,
+        cr_t,
+        cw_t,
         _safe_int(attrs.get("gen_ai.usage.output_tokens")),
         _safe_int(attrs.get("gen_ai.usage.reasoning_output_tokens")),
     )
@@ -329,10 +334,11 @@ def _summarize_tokens(spans: list[dict[str, Any]], top: int) -> dict[str, Any]:
         [{"label": k, **v, "total": v["input"] + v["cache_read"] + v["cache_write"] + v["output"]} for k, v in by_label.items()],
         key=lambda r: (-r["total"], r["label"]),
     )
+    eff_in = round(tot_in + 1.25 * tot_cw + 0.10 * tot_cr, 1)
     return {
         "leaf_calls": len(leaves), "total_input_tokens": tot_in, "total_cache_read_tokens": tot_cr,
         "total_cache_write_tokens": tot_cw, "total_output_tokens": tot_out, "total_reasoning_tokens": tot_reason,
-        "top": ranked[:top],
+        "effective_input_tokens": eff_in, "top": ranked[:top],
     }
 
 
@@ -510,6 +516,23 @@ def _cmd_context_lazy(options: argparse.Namespace) -> int:
     return int(telemetry_analytics.run_context_cli(options))
 
 
+def _cmd_prune(options: argparse.Namespace) -> int:
+    from agent_os import telemetry_index
+
+    store = options.directory or telemetry.telemetry_dir()
+    try:
+        result = telemetry_index.prune_span_files(store, keep_days=options.keep_days, dry_run=bool(options.dry_run))
+    except ValueError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    if options.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        verb = "Would prune" if result["dry_run"] else "Pruned"
+        print(f"OK: {verb} {len(result['pruned_files'])} file(s), kept {result['kept_files']}, freed {result['freed_bytes']} byte(s)")
+    return 0
+
+
 def build_telemetry_parser() -> argparse.ArgumentParser:
     """Build the `agent-os telemetry` CLI parser."""
     parser = argparse.ArgumentParser(prog="agent-os telemetry", description="Inspect and export Agent OS step-level telemetry.")
@@ -551,6 +574,12 @@ def build_telemetry_parser() -> argparse.ArgumentParser:
     for flag, kw in (("--since", {"default": "30d"}), ("--dir", {"dest": "directory", "type": Path, "default": None}), ("--runs-dir", {"dest": "runs_dir", "type": Path, "default": None}), ("--json", {"action": "store_true", "dest": "as_json"})):
         p_ctx.add_argument(flag, **kw)
     p_ctx.set_defaults(func=_cmd_context_lazy)
+    p_pr = sub.add_parser("prune", help="Delete telemetry JSONL files older than --keep-days")
+    p_pr.add_argument("--keep-days", type=int, default=30)
+    p_pr.add_argument("--dir", dest="directory", type=Path, default=None)
+    p_pr.add_argument("--dry-run", action="store_true")
+    p_pr.add_argument("--json", action="store_true", dest="as_json")
+    p_pr.set_defaults(func=_cmd_prune)
     return parser
 
 

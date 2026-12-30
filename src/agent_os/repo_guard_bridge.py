@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bridge between Agent OS verification/packets and the `repo-guard` engine.
 
-Executes `repo-guard check --no-sca --no-security --format json` (and fallback
+Executes `repo-guard check --no-sca --format json` (and fallback
 `repo-guard value-stream --json` for `--diff` runs) via list-form subprocesses,
 normalizes compact deterministic summaries, and renders Markdown sections for
 Verification Receipts and PR Review Packets.
@@ -342,57 +342,61 @@ def _rg_failure_category(result: dict[str, Any]) -> str:
     return repo_guard_gates.classify_repo_guard_failure(result)
 
 
-def _execute_repo_guard_check(
-    root: Path | str,
-    *,
-    disabled: bool = False,
-    diff_range: str | None = None,
-    diff_base: str | None = None,
-    include_value_stream: bool = True,
-    timeout_s: int = 120,
+def _build_rg_check_cmd(
+    binary: str, repo_root: Path, diff_range: str | None, skip_security: bool
+) -> tuple[list[str], str]:
+    sec_flags = ["--no-security"] if skip_security else []
+    extra = ["--diff", diff_range] if diff_range else []
+    cmd = [binary, "check", str(repo_root), "--no-sca", *sec_flags, "--format", "json", *extra]
+    sec_disp = " --no-security" if skip_security else ""
+    display = f"repo-guard check . --no-sca{sec_disp} --format json" + (f" --diff {diff_range}" if diff_range else "")
+    return cmd, display
+
+
+def _rg_parse_error_result(
+    code: int, stderr: str, elapsed_ms: int, display_cmd: str, diff_range: str | None
 ) -> dict[str, Any]:
-    if disabled:
+    detail = stderr.splitlines()[-1] if stderr else f"repo-guard exited {code} without valid JSON"
+    return {
+        "status": "FAIL",
+        "returncode": code or 1,
+        "duration_ms": elapsed_ms,
+        "command": display_cmd,
+        "diff_range": diff_range,
+        "summary": detail,
+        "error": detail,
+    }
+
+
+def _execute_repo_guard_check(root: Path | str, cfg: dict[str, Any]) -> dict[str, Any]:
+    if cfg["disabled"]:
         return {"status": "skipped", "reason": "disabled via --no-repo-guard"}
-    diff_base = repo_guard_gates.validate_diff_base(diff_base)
-    diff_range = repo_guard_gates.validate_diff_base(diff_range)
+    diff_base = repo_guard_gates.validate_diff_base(cfg["diff_base"])
+    diff_range = repo_guard_gates.validate_diff_base(cfg["diff_range"])
     binary = shutil.which("repo-guard")
     if not binary:
         return {"status": "skipped", "reason": "repo-guard not installed on PATH"}
 
     repo_root = Path(root).resolve()
-    extra = ["--diff", diff_range] if diff_range else []
-    cmd = [binary, "check", str(repo_root), "--no-sca", "--no-security", "--format", "json", *extra]
-    display_cmd = "repo-guard check . --no-sca --no-security --format json" + (f" --diff {diff_range}" if diff_range else "")
-
+    timeout_s, skip_security = int(cfg["timeout_s"]), bool(cfg["skip_security"])
+    cmd, display_cmd = _build_rg_check_cmd(binary, repo_root, diff_range, skip_security)
     code, stdout, stderr, elapsed_ms = _run_rg_command(cmd, repo_root, timeout_s)
     normalized = normalize_repo_guard_payload(_parse_json_output(stdout))
     if normalized is None:
-        detail = stderr.splitlines()[-1] if stderr else f"repo-guard exited {code} without valid JSON"
-        return {
-            "status": "FAIL",
-            "returncode": code or 1,
-            "duration_ms": elapsed_ms,
-            "command": display_cmd,
-            "diff_range": diff_range,
-            "summary": detail,
-            "error": detail,
-        }
+        return _rg_parse_error_result(code, stderr, elapsed_ms, display_cmd, diff_range)
 
-    if include_value_stream and not normalized.get("value_stream"):
+    if cfg["include_value_stream"] and not normalized.get("value_stream"):
         elapsed_ms += _attach_fallback_value_stream(binary, repo_root, normalized, timeout_s)
 
     overall_pass = code == 0 and bool(normalized["passed"])
-    normalized["status"] = "PASS" if overall_pass else "FAIL"
-    normalized["passed"] = overall_pass
+    normalized["status"], normalized["passed"] = ("PASS" if overall_pass else "FAIL"), overall_pass
     result: dict[str, Any] = {
-        **normalized,
-        "returncode": code,
-        "duration_ms": elapsed_ms,
-        "command": display_cmd,
-        "diff_range": diff_range,
-        "summary": format_repo_guard_summary(normalized),
+        **normalized, "returncode": code, "duration_ms": elapsed_ms,
+        "command": display_cmd, "diff_range": diff_range, "summary": format_repo_guard_summary(normalized),
     }
     repo_guard_gates.attach_extra_gates(binary, repo_root, result, diff_base, timeout_s, format_repo_guard_summary)
+    if skip_security:
+        result["unverified_surface"] = [*list(result.get("unverified_surface") or ()), "Semgrep/Opengrep SAST security scan (skipped via --no-security)"]
     return result
 
 
@@ -403,13 +407,19 @@ def run_repo_guard_check(
     diff_range: str | None = None,
     diff_base: str | None = None,
     include_value_stream: bool = True,
-    timeout_s: int = 120,
+    **opts: Any,
 ) -> dict[str, Any]:
     """Run `repo-guard check` (with value-stream fallback on `--diff`) and emit a telemetry span."""
+    timeout_s = opts.pop("timeout_s", 120)
+    skip_security = opts.pop("skip_security", False)
+    if opts:
+        raise TypeError(f"run_repo_guard_check() got unexpected keyword argument(s): {', '.join(sorted(opts))}")
+    cfg = {
+        "disabled": disabled, "diff_range": diff_range, "diff_base": diff_base,
+        "include_value_stream": include_value_stream, "timeout_s": timeout_s, "skip_security": skip_security,
+    }
     with telemetry.span("gate.repo_guard") as sp:
-        result = _execute_repo_guard_check(
-            root, disabled=disabled, diff_range=diff_range, diff_base=diff_base, include_value_stream=include_value_stream, timeout_s=timeout_s
-        )
+        result = _execute_repo_guard_check(root, cfg)
         if result.get("status") == "skipped":
             sp.set("agent_os.skipped_reason", result.get("reason"))
         elif result.get("status") == "FAIL":

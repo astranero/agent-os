@@ -375,6 +375,160 @@ class ServiceIntegrateTests(unittest.TestCase):
         self.assertEqual((rg_stage.status, rg_stage.failure_category), ("failed", "infra"))
         self.assertEqual(len(rg_stage.details), 2)
 
+    def test_pinned_uvx_lgtm_absolute_compose_escape_and_asyncapi_grpc_unverified(self) -> None:
+        from agent_os import service_integrate as si
+
+        # 1) Pinned OTEL_LGTM_OVERLAY image tag (no :latest) and pinned uvx versions
+        lgtm_img = si.OTEL_LGTM_OVERLAY["services"]["otel-lgtm"]["image"]
+        self.assertIn("grafana/docker-otel-lgtm:", lgtm_img)
+        self.assertNotIn(":latest", lgtm_img)
+        self.assertIn("==", si.PINNED_SCHEMATHESIS)
+        self.assertIn("==", si.PINNED_ARAZZO_RUNNER)
+
+        # 2) Absolute --compose-file outside repo root MUST be rejected
+        _make_repo(self.root, "microservices", with_flow=True)
+        outside_compose = Path(self._tmp.name) / "outside-compose.yaml"
+        outside_compose.write_text("services:\n  accounts:\n    ports: ['8000:8000']\n", encoding="utf-8")
+        with self.assertRaises(si.IntegrationError):
+            si.run_integration(self.root, compose_file=str(outside_compose.resolve()), which={}.get)
+
+        # 3) uvx commands use pinned versions and default safe schemathesis args
+        seen_cmds: list[list[str]] = []
+
+        def capture_uvx(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> si.CommandResult:
+            seen_cmds.append(list(cmd))
+            return si.CommandResult(0, json.dumps({"passed": True, "findings": []}), "")
+
+        # Add an asyncapi service and a grpc API to catalog
+        service_scaffold.scaffold_service(
+            self.root, service_scaffold.ServiceSpec("events", "events", "py", topology="microservices")
+        )
+        ledger_dir = self.root / "services" / "ledger"
+        (ledger_dir / "contracts").mkdir(parents=True, exist_ok=True)
+        (ledger_dir / "contracts" / "ledger.proto").write_text('syntax = "proto3";\npackage ledger.v1;\n', encoding="utf-8")
+        (ledger_dir / "README.md").write_text(
+            "# ledger\n" + "".join(f"## {h}\nOk.\n" for h in ("Purpose", "Owns data", "Provides", "Consumes", "Invariants", "Failure modes", "Run/Test")),
+            encoding="utf-8",
+        )
+        (ledger_dir / "catalog-info.yaml").write_text(
+            "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata: {name: ledger}\n"
+            "spec: {type: service, lifecycle: experimental, owner: platform-team, system: repo, providesApis: [ledger-grpc]}\n---\n"
+            "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata: {name: ledger-grpc}\n"
+            "spec: {type: grpc, lifecycle: experimental, owner: platform-team, system: repo, definition: {$text: ./contracts/ledger.proto}}\n",
+            encoding="utf-8",
+        )
+        root_cat = self.root / "catalog-info.yaml"
+        root_cat.write_text(
+            root_cat.read_text(encoding="utf-8").replace(
+                "  - ./services/events/catalog-info.yaml",
+                "  - ./services/events/catalog-info.yaml\n  - ./services/ledger/catalog-info.yaml",
+            ),
+            encoding="utf-8",
+        )
+        uvx_tools = {"docker": "/usr/bin/docker", "uvx": "/usr/bin/uvx", "repo-guard": "/usr/bin/repo-guard"}
+        rec = si.run_integration(
+            self.root,
+            options=si.IntegrationOptions(runner=capture_uvx, which=uvx_tools.get),
+        )
+        st_cmd = next(c for c in seen_cmds if si.PINNED_SCHEMATHESIS in c)
+        ar_cmd = next(c for c in seen_cmds if si.PINNED_ARAZZO_RUNNER in c)
+        self.assertIn("--max-examples", st_cmd)
+        self.assertIn("50", st_cmd)
+        self.assertIn("--workers", st_cmd)
+        self.assertIn("2", st_cmd)
+        self.assertIn("run", ar_cmd)
+        # AsyncAPI and gRPC APIs MUST appear explicitly in unverified_surfaces
+        joined_uv = "\n".join(rec.unverified_surfaces).lower()
+        self.assertEqual(rec.status, "UNVERIFIED")
+        self.assertIn("asyncapi", joined_uv)
+        self.assertIn("grpc", joined_uv)
+
+    def test_auth_header_redaction_state_reset_order_feature_detection_and_pgroup_kill(self) -> None:
+        from agent_os import service_integrate as si
+
+        mono_root = Path(self._tmp.name) / "mono_hardened"
+        mono_root.mkdir()
+        _make_repo(mono_root, "modular-monolith", with_flow=True)
+
+        # 1) Auth header env + custom schemathesis_args + state_reset_cmd between Arazzo and Schemathesis + feature detection
+        exec_order: list[str] = []
+        captured_cmds: list[list[str]] = []
+
+        def ordered_runner(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> si.CommandResult:
+            captured_cmds.append(list(cmd))
+            if cmd[0].endswith("arazzo-cli"):
+                exec_order.append("arazzo")
+            elif cmd[0] == "reset-db":
+                exec_order.append("state_reset")
+            elif cmd[0].endswith("schemathesis"):
+                exec_order.append("schemathesis")
+            return si.CommandResult(0, json.dumps({"passed": True, "findings": []}), "")
+
+        tools = {k: f"/usr/bin/{k}" for k in ("schemathesis", "arazzo-cli", "repo-guard")}
+        secret_tok = "tok_secret_integration_999888777"
+        with mock.patch.dict(os.environ, {"ACCOUNTS_API_TOKEN": secret_tok}):
+            rec = si.run_integration(
+                mono_root,
+                health_url="http://127.0.0.1:8080/health",
+                health_probe=lambda url, t: True,
+                auth_header_env={"accounts": "ACCOUNTS_API_TOKEN"},
+                schemathesis_args=("--max-examples", "25", "--workers", "1"),
+                state_reset_cmd=["reset-db", "--clean"],
+                detect_features=lambda binary, cwd: {"contracts_catalog": False, "test_tampering": True},
+                runner=ordered_runner,
+                which=tools.get,
+            )
+        self.assertEqual(exec_order, ["arazzo", "state_reset", "schemathesis"])
+        st_raw = next(c for c in captured_cmds if c[0].endswith("schemathesis"))
+        self.assertIn("-H", st_raw)
+        self.assertIn(f"Authorization: Bearer {secret_tok}", st_raw)
+        self.assertIn("25", st_raw)
+        # Receipt stage command MUST redact the secret token
+        st_stage = next(s for s in rec.stages if s.name == "schemathesis")
+        self.assertNotIn(secret_tok, " ".join(st_stage.command))
+        # Feature detection skipped `contracts --catalog` and recorded unverified surface
+        self.assertFalse(any("contracts" in c for c in captured_cmds))
+        self.assertTrue(any("contracts --catalog" in u for u in rec.unverified_surfaces))
+
+        # 2) Real process-group teardown kills BOTH parent and grandchild processes (no orphans!)
+        child_pid_file = Path(self._tmp.name) / "grandchild.pid"
+        parent_code = (
+            "import subprocess, sys, time\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+            "time.sleep(60)\n"
+        )
+
+        def wait_for_pid(_url: str, _t: float) -> bool:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if child_pid_file.is_file() and child_pid_file.read_text(encoding="utf-8").strip().isdigit():
+                    return True
+                time.sleep(0.05)
+            return False
+
+        import time
+        pg_rec = si.run_integration(
+            mono_root,
+            inprocess_cmd=[sys.executable, "-c", parent_code],
+            health_url="http://127.0.0.1:19995/health",
+            health_probe=wait_for_pid,
+            runner=lambda *a: si.CommandResult(0, json.dumps({"passed": True, "findings": []}), ""),
+            which={"repo-guard": "/usr/bin/repo-guard"}.get,
+        )
+        self.assertEqual(pg_rec.teardown.status, "passed")
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Verify grandchild process is no longer alive (reaped or ESRCH)
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"grandchild PID {child_pid} leaked as orphan after teardown!")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,6 +118,100 @@ class TelemetryAnalyticsTests(unittest.TestCase):
         self.assertNotIn("n/ax", txt)
         self.assertIn("tokens/card=0.0", txt)
 
+    def test_inclusive_input_tokens_cache_weighted_cost_and_ttl_pricing(self) -> None:
+        now = telemetry.time.time_ns()
+        spans = [
+            {
+                "trace_id": "t-otel",
+                "span_id": "s-otel",
+                "parent_span_id": "",
+                "start_ns": now - 200,
+                "end_ns": now - 100,
+                "status": "ok",
+                "attributes": {
+                    "agent_os.stage": "chat",
+                    "agent_os.card_id": "OTEL-1",
+                    "agent_os.attempt": 1,
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.provider.name": "anthropic",
+                    "gen_ai.request.model": "claude-sonnet-4-6",
+                    "gen_ai.response.model": "claude-sonnet-4-6",
+                    # OTel inclusive input_tokens (non_cached_input_tokens absent)
+                    "gen_ai.usage.input_tokens": 10000,
+                    "gen_ai.usage.cache_read_input_tokens": 7000,
+                    "gen_ai.usage.cache_write_input_tokens": 1000,
+                    "gen_ai.usage.output_tokens": 500,
+                },
+            }
+        ]
+        ledgers = [{"card_id": "OTEL-1", "status": "completed", "net_loc": 50, "files_touched": 1, "attempts": [{"number": 1, "outcome": "pass"}]}]
+        rep_5m = telemetry_analytics.build_calibration_report(spans, ledgers, since="all", use_duckdb=False)
+        self.assertEqual(rep_5m["overall"]["cache_hit_rate"], 0.7)
+        self.assertEqual(rep_5m["overall"]["tokens_per_finished_card"], 10500.0)
+        self.assertEqual(rep_5m["overall"]["effective_input_tokens"], 3950.0)
+        self.assertEqual(rep_5m["buckets"][0]["median_initial_tokens"], 10000.0)
+        self.assertEqual(rep_5m["buckets"][0]["cache_hit_rate"], 0.7)
+        self.assertEqual(rep_5m["buckets"][0]["effective_input_tokens"], 3950.0)
+
+        rep_1h = telemetry_analytics.build_calibration_report(spans, ledgers, since="all", use_duckdb=False, cache_ttl="1h")
+        self.assertEqual(rep_1h["overall"]["effective_input_tokens"], 4700.0)
+
+        rep_custom = telemetry_analytics.build_calibration_report(
+            spans,
+            ledgers,
+            since="all",
+            use_duckdb=False,
+            cache_pricing={"anthropic": {"write_5m": 1.0, "write_1h": 1.5, "read": 0.25}},
+        )
+        self.assertEqual(rep_custom["overall"]["effective_input_tokens"], 4750.0)
+
+    def test_model_drift_alerts_and_duckdb_runtime_error_fallback(self) -> None:
+        now = telemetry.time.time_ns()
+        spans = [
+            {
+                "trace_id": "t-drift",
+                "span_id": "s-drift",
+                "parent_span_id": "",
+                "start_ns": now - 200,
+                "end_ns": now - 100,
+                "status": "ok",
+                "attributes": {
+                    "agent_os.stage": "chat",
+                    "agent_os.card_id": "DRIFT-1",
+                    "agent_os.attempt": 1,
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.request.model": "claude-sonnet-4-6",
+                    "gen_ai.response.model": "claude-haiku-4-5",
+                    "gen_ai.usage.non_cached_input_tokens": 1000,
+                    "gen_ai.usage.output_tokens": 200,
+                },
+            }
+        ]
+        class FakeDuckError(Exception):
+            pass
+
+        fake_duck = mock.MagicMock()
+        fake_duck.Error = FakeDuckError
+        fake_duck.connect.side_effect = FakeDuckError("duckdb runtime failure")
+        with mock.patch.dict(sys.modules, {"duckdb": fake_duck}):
+            rep = telemetry_analytics.build_calibration_report(spans, [], since="all", use_duckdb=True)
+        self.assertEqual(rep["engine"], "stdlib")
+        self.assertEqual(rep["attempts_count"], 1)
+        self.assertEqual(len(rep["model_drift"]), 1)
+        self.assertEqual(rep["model_drift"][0]["request_model"], "claude-sonnet-4-6")
+        self.assertEqual(rep["model_drift"][0]["response_model"], "claude-haiku-4-5")
+        self.assertEqual(rep["model_drift"][0]["count"], 1)
+        rendered = telemetry_analytics.render_calibration_report(rep)
+        self.assertIn("model_drift", rendered)
+        self.assertIn("claude-haiku-4-5", rendered)
+
+        fake_duck_os = mock.MagicMock()
+        fake_duck_os.Error = FakeDuckError
+        fake_duck_os.connect.side_effect = OSError("shared lib load failed")
+        with mock.patch.dict(sys.modules, {"duckdb": fake_duck_os}):
+            rep_os = telemetry_analytics.build_calibration_report(spans, [], since="all", use_duckdb=True)
+        self.assertEqual(rep_os["engine"], "stdlib")
+
 
 if __name__ == "__main__":
     unittest.main()

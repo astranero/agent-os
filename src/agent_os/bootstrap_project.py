@@ -186,6 +186,7 @@ a deterministic Verification Receipt before pull-request review.
 def render_governance_test(owner: str, *, vendor_tools: bool = False) -> str:
     """Render a governance test module using vendored `tools/` or installed `agent_os`."""
     if vendor_tools:
+        sys_import = "import sys\n"
         imports_block = (
             'sys.path.insert(0, str(PROJECT_ROOT / "tools"))\n\n'
             "import audit_agent_surface  # noqa: E402\n"
@@ -194,6 +195,7 @@ def render_governance_test(owner: str, *, vendor_tools: bool = False) -> str:
             "import validate_repository_rules  # noqa: E402"
         )
     else:
+        sys_import = ""
         imports_block = (
             "from agent_os import (  # noqa: E402\n"
             "    audit_agent_surface,\n"
@@ -206,8 +208,7 @@ def render_governance_test(owner: str, *, vendor_tools: bool = False) -> str:
 
 from __future__ import annotations
 
-import sys
-import unittest
+{sys_import}import unittest
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -344,7 +345,7 @@ def _validate_bootstrap_paths(
     if target.exists() and not target.is_dir():
         raise BootstrapError("target exists and is not a directory")
     if not adopt and target.exists() and any(target.iterdir()):
-        raise BootstrapError("target must be empty; use --adopt for existing repositories")
+        raise BootstrapError("target must be empty; use 'agent-os adopt .' for existing repositories")
     if source_root is not None:
         _validate_source_root(source_root, target, vendor_tools=vendor_tools)
 
