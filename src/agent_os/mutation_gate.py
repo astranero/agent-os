@@ -17,9 +17,11 @@ from typing import Any
 
 import yaml
 
-from agent_os import telemetry, yaml_fast
+from agent_os import service_build_sandbox, telemetry, yaml_fast
 
 DEFAULT_MIN_SCORE, DEFAULT_TIMEOUT_S = 0.70, 120
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SHADOW_IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "dist", "build")
 _PY_EXTS, _JS_EXTS = frozenset({".py"}), frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
 _SKIP_DIRS = frozenset({"tests", "test", "__tests__", "node_modules", ".venv", "venv"})
 _TEST_SUFFIXES = (
@@ -86,6 +88,17 @@ def load_mutation_threshold(repo_root: Path | str) -> float:
     gates = data.get("gates") if isinstance(data, dict) and isinstance(data.get("gates"), dict) else {}
     raw = mut.get("min_score", mut.get("threshold", gates.get("mutation_min_score")))
     return _normalize_threshold(raw, strict=False)
+
+
+def is_mutation_required(repo_root: Path | str) -> bool:
+    """Return True if `.ai/policies/context-budget.yaml` explicitly marks mutation testing required."""
+    policy = Path(repo_root).expanduser().resolve() / ".ai" / "policies" / "context-budget.yaml"
+    try:
+        data = yaml_fast.load_single(policy.read_text(encoding="utf-8")) if policy.is_file() else None
+    except (OSError, yaml.YAMLError):
+        return False
+    mut = data.get("mutation") if isinstance(data, dict) and isinstance(data.get("mutation"), dict) else {}
+    return bool(mut.get("required", False))
 
 
 def _is_prod_file(rel: str) -> bool:
@@ -267,11 +280,35 @@ def _parse_mutmut_show(mutant_id: str, diff_text: str) -> tuple[str, str, int, s
     return (mutant_id, fpath, line, "survived", f"{old_ln} -> {new_ln}".strip(" ->") or "mutant survived")
 
 
+class _MutationCancelled(RuntimeError):
+    """Internal signal when `cancel_token` cancels a running mutation subprocess."""
+
+
+def _run_mut_cmd(
+    cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float,
+    cancel_token: Any | None, *, unsafe_no_sandbox: bool,
+) -> tuple[subprocess.CompletedProcess[str], str | None]:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN and cancel_token is None:
+        return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout_s, check=False), None
+    deny = service_build_sandbox.build_default_deny_reads(cwd)
+    with service_build_sandbox.sandboxed_command(
+        cmd, workspace=cwd, env=env, label="Mutation gate",
+        no_network=True, unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
+    ) as (eff_cmd, clean_env, surf):
+        rc, out, timed_out = service_build_sandbox.run_cancellable_argv(eff_cmd, cwd, clean_env, timeout_s, cancel_token)
+    if cancel_token is not None and cancel_token.is_cancelled() and rc == 130:
+        raise _MutationCancelled("mutation cancelled")
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout_s)
+    return subprocess.CompletedProcess(cmd, rc, out, ""), surf
+
+
 def _query_mutmut_survivors(
     repo: Path, binary: str, env: dict[str, str], scoped: dict[str, set[int]], deadline: float,
+    cancel_token: Any | None = None, *, unsafe_no_sandbox: bool = False,
 ) -> list[SurvivingMutant] | None:
     rem = max(1.0, deadline - time.monotonic())
-    res_proc = subprocess.run([binary, "results"], cwd=str(repo), env=env, capture_output=True, text=True, timeout=rem, check=False)
+    res_proc, _ = _run_mut_cmd([binary, "results"], repo, env, rem, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
     ids = _parse_mutmut_results_ids(res_proc.stdout)
     if not ids:
         return None
@@ -280,7 +317,7 @@ def _query_mutmut_survivors(
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise subprocess.TimeoutExpired([binary, "show", mid], 0)
-        show = subprocess.run([binary, "show", mid], cwd=str(repo), env=env, capture_output=True, text=True, timeout=rem, check=False)
+        show, _ = _run_mut_cmd([binary, "show", mid], repo, env, rem, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
         if parsed := _parse_mutmut_show(mid, show.stdout):
             rows.append(parsed)
     return _collect_mutants(rows, "mutmut", scoped, repo)[1] if rows else None
@@ -314,31 +351,50 @@ def format_mutation_digest(result: MutationResult) -> str:
     return "\n".join([head, *(f"- {m.file}:{m.line} [id={m.mutant_id}]: {m.description}" for m in result.surviving_mutants[:20])])
 
 
-def _exec_mutation_tool(repo: Path, tool: str, binary: str, scoped: dict[str, set[int]], deadline: float) -> tuple[int, list[SurvivingMutant]] | None:
+def _make_shadow_worktree(repo: Path, tmp_dir: Path) -> Path:
+    shadow = tmp_dir / "shadow"
+    shutil.copytree(repo, shadow, symlinks=True, ignore=_SHADOW_IGNORE)
+    for link_name in ("node_modules", ".venv", "venv"):
+        src_dep = repo / link_name
+        dst_dep = shadow / link_name
+        if (src_dep.exists() or src_dep.is_symlink()) and not dst_dep.exists():
+            try:
+                dst_dep.symlink_to(src_dep.resolve(), target_is_directory=True)
+            except OSError:
+                pass
+    return shadow
+
+
+def _exec_mutation_tool(
+    repo: Path, tool: str, binary: str, scoped: dict[str, set[int]], deadline: float,
+    cancel_token: Any | None = None, *, unsafe_no_sandbox: bool = False,
+) -> tuple[tuple[int, list[SurvivingMutant]] | None, str | None]:
     env = telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     rem = max(1.0, deadline - time.monotonic())
     with tempfile.TemporaryDirectory(prefix="agent-os-mut-") as tmp:
-        rep = Path(tmp) / "mutation.json"
+        tmp_dir = Path(tmp).resolve()
+        shadow = _make_shadow_worktree(repo, tmp_dir)
+        rep = tmp_dir / "mutation.json"
         cmd = (
             [binary, "run", "--paths-to-mutate", ",".join(sorted(scoped))]
             if tool == "mutmut"
             else [binary, "run", "--mutate", _stryker_mutate_arg(scoped), "--reporters", "json", "--jsonReporter.fileName", str(rep)]
         )
-        proc = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, timeout=rem, check=False)
+        proc, sb_surf = _run_mut_cmd(cmd, shadow, env, rem, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
         if tool == "stryker":
-            return _parse_stryker_json(rep.read_text(encoding="utf-8") if rep.is_file() else proc.stdout, scoped, repo)
-        structured = _parse_mutmut_structured(proc.stdout, scoped, repo)
+            return _parse_stryker_json(rep.read_text(encoding="utf-8") if rep.is_file() else proc.stdout, scoped, shadow), sb_surf
+        structured = _parse_mutmut_structured(proc.stdout, scoped, shadow)
         if structured is not None:
-            return structured
+            return structured, sb_surf
         counts = _parse_mutmut_summary_counts(proc.stdout)
         if counts is None:
-            return None
+            return None, sb_surf
         killed, survived = counts
         if survived > 0:
-            queried = _query_mutmut_survivors(repo, binary, env, scoped, deadline)
+            queried = _query_mutmut_survivors(shadow, binary, env, scoped, deadline, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
             if queried is not None:
-                return killed, queried
-        return killed, [SurvivingMutant(f"mutmut-{i + 1}", next(iter(scoped), ""), 0, "mutant survived", "mutmut") for i in range(survived)]
+                return (killed, queried), sb_surf
+        return (killed, [SurvivingMutant(f"mutmut-{i + 1}", next(iter(scoped), ""), 0, "mutant survived", "mutmut") for i in range(survived)]), sb_surf
 
 
 def _tool_binary(repo: Path, chosen: str) -> str | None:
@@ -378,37 +434,56 @@ def _score_result(sp: telemetry.Span, chosen: str, min_score: float, parsed: tup
     return res
 
 
+def _error_result(
+    sp: telemetry.Span, label: str, min_score: float, surf: str, elapsed: int, files: tuple[str, ...], *, required: bool,
+) -> MutationResult:
+    sp.set("agent_os.unverified_surface", surf)
+    status = "failed" if required else "unverified"
+    return MutationResult(status, label, None, min_score, 0, 0, (), surf, surf, elapsed, files)
+
+
 def _run_targets(
     sp: telemetry.Span, repo: Path, targets: list[tuple[str, dict[str, set[int]], str | None]],
     min_score: float, timeout_s: int, start: float,
+    *, cancel_token: Any | None = None, required: bool = False, unsafe_no_sandbox: bool = False,
 ) -> MutationResult:
     ms = lambda: int((time.monotonic() - start) * 1000)
     label = "+".join(t[0] for t in targets)
     all_files = tuple(sorted({f for _, sc, _ in targets for f in sc}))
     missing = [t[0] for t in targets if not t[2]]
     if missing:
-        return _unverified(sp, label, min_score, f"Mutation testing ({', '.join(missing)} not installed)", ms(), all_files)
-    deadline, killed, survivors = start + max(1, int(timeout_s)), 0, []
+        surf = f"Mutation testing ({', '.join(missing)} not installed)"
+        return _error_result(sp, label, min_score, surf, ms(), all_files, required=required) if required else _unverified(sp, label, min_score, surf, ms(), all_files)
+    deadline, killed, survivors, sb_surf = start + max(1, int(timeout_s)), 0, [], None
     for chosen, scoped, binary in targets:
         try:
-            parsed = _exec_mutation_tool(repo, chosen, str(binary), scoped, deadline)
+            parsed, tool_surf = _exec_mutation_tool(repo, chosen, str(binary), scoped, deadline, cancel_token, unsafe_no_sandbox=unsafe_no_sandbox)
+            sb_surf = sb_surf or tool_surf
+        except _MutationCancelled:
+            return MutationResult("cancelled", label, None, min_score, 0, 0, (), None, "", ms(), all_files)
         except subprocess.TimeoutExpired:
             surf = f"Mutation testing ({chosen} timed out after {timeout_s}s)"
             sp.fail("timeout", error_type="TimeoutExpired", message=surf)
-            return replace(_unverified(sp, label, min_score, surf, ms(), all_files), failure_digest=surf)
+            return _error_result(sp, label, min_score, surf, ms(), all_files, required=required)
         if parsed is None:
             surf = f"Mutation testing ({chosen} produced no parseable results)"
             sp.fail("infra", error_type="MutationParseError", message=surf)
-            return replace(_unverified(sp, label, min_score, surf, ms(), all_files), failure_digest=surf)
+            return _error_result(sp, label, min_score, surf, ms(), all_files, required=required)
         killed += parsed[0]
         survivors.extend(parsed[1])
-    return _score_result(sp, label, min_score, (killed, survivors), ms(), all_files)
+    res = _score_result(sp, label, min_score, (killed, survivors), ms(), all_files)
+    return replace(res, unverified_surface=sb_surf) if sb_surf else res
 
 
-def run_mutation_gate(repo_root: Path | str, *, base_ref: str = "HEAD", tool: str = "auto", timeout_s: int = DEFAULT_TIMEOUT_S, threshold: float | None = None, **span_attrs: Any) -> MutationResult:
-    """Run diff-scoped mutation testing on changed production lines and emit `gate.mutation` span."""
+def run_mutation_gate(
+    repo_root: Path | str, *, base_ref: str = "HEAD", tool: str = "auto", timeout_s: int = DEFAULT_TIMEOUT_S,
+    threshold: float | None = None, cancel_token: Any | None = None, required: bool | None = None,
+    unsafe_no_sandbox: bool = False, **span_attrs: Any,
+) -> MutationResult:
+    """Run diff-scoped mutation testing in a shadow worktree and emit `gate.mutation` span."""
     repo, start = Path(repo_root).expanduser().resolve(), time.monotonic()
     min_score = load_mutation_threshold(repo) if threshold is None else _normalize_threshold(threshold, strict=True)
+    eff_required = is_mutation_required(repo) if required is None else bool(required)
     if tool not in ("auto", "mutmut", "stryker"):
         raise ValueError(f"unsupported mutation tool: {tool!r} (expected 'auto', 'mutmut', or 'stryker')")
     with telemetry.span("gate.mutation", **span_attrs) as sp:
@@ -419,4 +494,4 @@ def run_mutation_gate(repo_root: Path | str, *, base_ref: str = "HEAD", tool: st
         targets = _resolve_targets(repo, changed, tool)
         if not targets:
             return MutationResult("passed", tool if tool != "auto" else "none", 1.0, min_score, 0, 0, (), None, "", int((time.monotonic() - start) * 1000))
-        return _run_targets(sp, repo, targets, min_score, timeout_s, start)
+        return _run_targets(sp, repo, targets, min_score, timeout_s, start, cancel_token=cancel_token, required=eff_required, unsafe_no_sandbox=unsafe_no_sandbox)

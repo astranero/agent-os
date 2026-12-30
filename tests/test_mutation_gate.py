@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -145,6 +146,62 @@ class MutationGateTests(unittest.TestCase):
             partial = mutation_gate.run_mutation_gate(repo, base_ref="HEAD")
         self.assertEqual(partial.status, "unverified")
         self.assertIn("stryker not installed", partial.unverified_surface or "")
+
+    def test_shadow_copy_isolation_cancel_token_and_required_timeout_or_parse_failure(self) -> None:
+        from agent_os import service_build_prep
+
+        repo = self._git_repo("src/calc.py", "def f(x):\n    return x\n", "def f(x):\n    if x < 0:\n        return 0\n    return x\n")
+        orig_content = (repo / "src" / "calc.py").read_text(encoding="utf-8")
+
+        # 1. Fake mutmut script that mutates cwd/src/calc.py -> live repo MUST remain untouched!
+        fake_bin = self.root / "fake_mutmut.py"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "pathlib.Path('src/calc.py').write_text('CORRUPTED_BY_MUTMUT\\n')\n"
+            "print(json.dumps({'mutants': [{'id': '1', 'file': 'src/calc.py', 'line': 2, 'status': 'killed', 'description': 'ok'}]}))\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        with mock.patch("shutil.which", return_value=str(fake_bin)):
+            ok = mutation_gate.run_mutation_gate(repo, base_ref="HEAD", tool="mutmut", unsafe_no_sandbox=True)
+        self.assertEqual(ok.status, "passed")
+        self.assertEqual((repo / "src" / "calc.py").read_text(encoding="utf-8"), orig_content)
+        self.assertIsNotNone(ok.unverified_surface)
+
+        # 2. cancel_token terminates a slow mutation child process cleanly
+        marker = self.root / "mut_leaked.txt"
+        slow_bin = self.root / "slow_mutmut.py"
+        slow_bin.write_text(
+            f"#!/usr/bin/env python3\nimport pathlib, time\ntime.sleep(3.0)\npathlib.Path({str(marker)!r}).write_text('LEAK')\n",
+            encoding="utf-8",
+        )
+        slow_bin.chmod(0o755)
+        token = service_build_prep.GateCancelToken()
+        import threading
+        threading.Timer(0.08, token.cancel).start()
+        with mock.patch("shutil.which", return_value=str(slow_bin)):
+            cancelled = mutation_gate.run_mutation_gate(repo, base_ref="HEAD", tool="mutmut", cancel_token=token, unsafe_no_sandbox=True)
+        self.assertEqual(cancelled.status, "cancelled")
+        time.sleep(0.5)
+        self.assertFalse(marker.exists(), "cancelled mutation child survived")
+
+        # 3. When mutation is explicitly required (arg or policy), timeout/parse errors FAIL with unverified_surface
+        bad_bin = self.root / "bad_mutmut.py"
+        bad_bin.write_text("#!/usr/bin/env python3\nprint('unparseable garbage')\n", encoding="utf-8")
+        bad_bin.chmod(0o755)
+        with mock.patch("shutil.which", return_value=str(bad_bin)):
+            req_parse = mutation_gate.run_mutation_gate(repo, base_ref="HEAD", tool="mutmut", required=True, unsafe_no_sandbox=True)
+        self.assertEqual(req_parse.status, "failed")
+        self.assertIn("no parseable results", req_parse.unverified_surface or "")
+
+        pol = repo / ".ai" / "policies" / "context-budget.yaml"
+        pol.parent.mkdir(parents=True, exist_ok=True)
+        pol.write_text("mutation:\n  min_score: 70\n  required: true\n", encoding="utf-8")
+        with mock.patch("shutil.which", return_value=str(slow_bin)):
+            req_to = mutation_gate.run_mutation_gate(repo, base_ref="HEAD", tool="mutmut", timeout_s=1, unsafe_no_sandbox=True)
+        self.assertEqual(req_to.status, "failed")
+        self.assertIn("timed out", req_to.unverified_surface or "")
 
 
 if __name__ == "__main__":

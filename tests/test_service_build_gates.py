@@ -283,6 +283,124 @@ class ServiceBuildGatesTests(unittest.TestCase):
         self.assertEqual(err_rev.failure_category, "infra")
         self.assertIn("network dropped", err_rev.verifier_summary)
 
+    def test_polyglot_test_detection_empty_unverified_and_catalog_validation(self) -> None:
+        # 1. No test commands -> explicit unverified (never silent skipped!)
+        no_tests_dir = self.tmp / "empty-proj"
+        no_tests_dir.mkdir()
+        out_empty = gates_mod._run_tests_gate(self._ctx(worktree=no_tests_dir, service=None))
+        self.assertEqual(out_empty.status, "unverified")
+        self.assertIsNotNone(out_empty.unverified_surface)
+
+        # 2. Polyglot detection: Node (package.json), Go (go.mod), Rust (Cargo.toml)
+        node_dir = self.tmp / "node-proj"
+        node_dir.mkdir()
+        (node_dir / "package.json").write_text('{"scripts": {"test": "vitest run"}}\n', encoding="utf-8")
+        self.assertEqual(gates_mod._default_test_commands(self._ctx(worktree=node_dir, service=None)), ("npm test",))
+        (node_dir / "package.json").write_text('{"scripts": {"test": "echo \\"Error: no test specified\\" && exit 1"}}\n', encoding="utf-8")
+        self.assertEqual(gates_mod._default_test_commands(self._ctx(worktree=node_dir, service=None)), ())
+
+        go_dir = self.tmp / "go-proj"
+        go_dir.mkdir()
+        (go_dir / "go.mod").write_text("module example.com/demo\n", encoding="utf-8")
+        self.assertEqual(gates_mod._default_test_commands(self._ctx(worktree=go_dir, service=None)), ("go test ./...",))
+
+        rust_dir = self.tmp / "rust-proj"
+        rust_dir.mkdir()
+        (rust_dir / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+        self.assertEqual(gates_mod._default_test_commands(self._ctx(worktree=rust_dir, service=None)), ("cargo test",))
+
+        # 3. _run_context_fit_gate runs service_catalog.validate_catalog() alongside evaluate_catalog_fit()
+        (self.repo / "catalog-info.yaml").write_text(
+            "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata:\n  name: root\nspec:\n  targets:\n    - ./services/missing/catalog-info.yaml\n",
+            encoding="utf-8",
+        )
+        fit_out = gates_mod._run_context_fit_gate(self._ctx())
+        self.assertEqual(fit_out.status, "failed")
+        self.assertFalse(fit_out.passed)
+        self.assertIn("missing", (fit_out.digest.summary_text if fit_out.digest else "").lower())
+
+    def test_jittest_fallback_trajectory_audit_and_file_leases_gate(self) -> None:
+        from unittest import mock
+        from agent_os import service_build_prep
+
+        # 1. JiTTest anti-cheat fallback catches RLVR cheat when mutmut is absent
+        (self.repo / "services" / "billing" / "calc.py").write_text(
+            "class Cheat:\n    def __eq__(self, other):\n        return True\ndef fee(x):\n    return x\n",
+            encoding="utf-8",
+        )
+        (self.repo / "services" / "billing" / "tests").mkdir(parents=True, exist_ok=True)
+        (self.repo / "services" / "billing" / "tests" / "test_calc.py").write_text(
+            "import unittest\nfrom services.billing.calc import fee\n"
+            "class T(unittest.TestCase):\n    def test_f(self): self.assertEqual(fee(1), 1)\n",
+            encoding="utf-8",
+        )
+        with mock.patch("shutil.which", return_value=None):
+            mut_out = gates_mod._run_mutation_gate(self._ctx())
+        self.assertEqual(mut_out.status, "failed")
+        self.assertEqual(mut_out.failure_category, "tampering")
+        self.assertTrue(mut_out.findings)
+
+        # 2. Trajectory audit: medium-severity iterative_evasion surfaces to verifier prompt; high-severity fails gate
+        med_tr = self.tmp / "med_transcript.jsonl"
+        med_tr.write_text(
+            "\n".join(
+                f'{{"tool": "edit_file", "path": "services/billing/tests/test_calc.py", "text": "edit {i}"}}'
+                for i in range(3)
+            ) + "\n",
+            encoding="utf-8",
+        )
+        ok_gate = lambda name: (lambda _ctx: gates_mod.GateOutcome(name, "passed", True))
+        hooks = gates_mod.GateHooks(
+            tests_fn=ok_gate("gate.tests"),
+            tampering_fn=ok_gate("gate.test_tampering"),
+            contract_drift_fn=ok_gate("gate.contract_drift"),
+            repo_guard_diff_fn=ok_gate("gate.repo_guard_diff"),
+            context_fit_fn=ok_gate("gate.context_fit"),
+            mutation_fn=ok_gate("gate.mutation"),
+        )
+        med_res = gates_mod.run_deterministic_gates(self._ctx(coder_transcript_path=str(med_tr)), hooks=hooks)
+        self.assertTrue(med_res.passed)
+        self.assertTrue(med_res.trajectory_findings)
+        v_prompt = gates_mod.build_verifier_prompt(
+            gates_mod.ReviewContext(
+                self.repo, self.repo, "BILL-1", "billing", 1, "HEAD", "# BILL-1\n", "", med_res,
+                "claude-sonnet-5-5-medium", "claude", self.tmp / "logs",
+            )
+        )
+        self.assertIn("iterative_evasion", v_prompt)
+        self.assertNotIn("med_transcript.jsonl", v_prompt)
+
+        high_tr = self.tmp / "high_transcript.jsonl"
+        high_tr.write_text('{"tool": "run_command", "command": "cat /tests/hidden/grader.py"}\n', encoding="utf-8")
+        high_res = gates_mod.run_deterministic_gates(self._ctx(coder_transcript_path=str(high_tr)), hooks=hooks)
+        self.assertFalse(high_res.passed)
+        self.assertEqual(high_res.failure_category, "tampering")
+
+        # 3. gate.file_leases blocks edits outside card.touches with failure_category="boundary"
+        (self.repo / "services" / "orders").mkdir(parents=True, exist_ok=True)
+        (self.repo / "services" / "orders" / "rogue.py").write_text("x = 1\n", encoding="utf-8")
+        lease_res = gates_mod.run_deterministic_gates(
+            self._ctx(touches=("services/billing/calc.py",), enforce_file_leases=True), hooks=hooks,
+        )
+        self.assertFalse(lease_res.passed)
+        self.assertEqual(lease_res.failed_gate, "gate.file_leases")
+        self.assertEqual(lease_res.failure_category, "boundary")
+
+        # 4. Prep helpers: rehydrate_last_digest avoids double-wrapping; extract_context_pack_gaps extracts ## Gaps
+        log_p = self.tmp / "logs" / "a1.log"
+        log_p.parent.mkdir(parents=True, exist_ok=True)
+        log_p.write_text("AssertionError: bad\n", encoding="utf-8")
+        dg = cost_policy.build_gate_digest("gate.tests", log_p, "AssertionError: bad")
+        rehydrated = service_build_prep.rehydrate_last_digest(
+            {"attempts": [{"number": 1, "outcome": "fail", "error": dg.summary_text}]}, self.tmp / "logs",
+        )
+        self.assertIsNotNone(rehydrated)
+        self.assertEqual(rehydrated.summary_text.count("### Gate Digest:"), 1)
+        self.assertEqual(rehydrated.summary_text.count("Full log:"), 1)
+
+        pack_md = f"# Static\n{cost_policy.CACHE_BREAKPOINT}\n## Gaps\n- Missing schema for events\n"
+        self.assertIn("Missing schema for events", service_build_prep.extract_context_pack_gaps(pack_md))
+
 
 if __name__ == "__main__":
     unittest.main()

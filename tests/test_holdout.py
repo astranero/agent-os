@@ -129,6 +129,29 @@ class HoldoutTests(unittest.TestCase):
         with self.assertRaises(holdout.HoldoutError):
             holdout.promote_holdout_tests(nested, wt, "safe_dest")
 
+    def test_holdout_overlay_sanitizes_env_sandboxes_and_records_unverified_when_unsafe(self) -> None:
+        wt = self._wt("def total(x): return x\n")
+        hdir = holdout.register_holdout_tests(
+            "billing",
+            "C-SB",
+            {
+                "test_env_clean.py": (
+                    "import os, unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_no_host_secret(self):\n"
+                    "        self.assertIsNone(os.environ.get('AWS_SECRET_ACCESS_KEY'))\n"
+                )
+            },
+            worktree_root=wt,
+        )
+        with mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "super-secret-host-key"}):
+            res = holdout.run_holdout_tests(wt, hdir, card_id="C-SB")
+        self.assertTrue(res.passed, res.failure_digest)
+        unsafe_res = holdout.run_holdout_tests(wt, hdir, card_id="C-SB", unsafe_no_sandbox=True)
+        self.assertTrue(unsafe_res.passed)
+        self.assertIsNotNone(unsafe_res.unverified_surface)
+        self.assertIn("unsandboxed", unsafe_res.unverified_surface or "")
+
 
 if __name__ == "__main__":
     unittest.main()

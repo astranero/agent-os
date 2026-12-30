@@ -9,12 +9,10 @@ import contextvars
 import os
 import re
 import shlex
-import signal
 import subprocess
-import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +26,14 @@ from agent_os import (
     quota_scheduler,
     repo_guard_gates,
     run_ledger,
+    service_build_sandbox,
     service_catalog,
     service_catalog_schema,
     telemetry,
     validate_card,
 )
+
+terminate_process_tree = service_build_sandbox.terminate_process_tree
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _FORBIDDEN_SHELL_TOKENS = frozenset({"|", ";", "||", ">", ">>", "<", "<<", "&"})
@@ -46,8 +47,10 @@ STATIC_CODER_RULES = (
 
 
 def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run a list-form git command safely in `cwd`."""
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+    """Run a trust-handoff-safe list-form git command in `cwd`."""
+    return subprocess.run(
+        [*service_build_sandbox.SAFE_GIT_PREFIX, *args], cwd=str(cwd), capture_output=True, text=True, check=False,
+    )
 
 
 def detect_base_branch(repo_root: Path, explicit: str | None) -> str:
@@ -208,12 +211,31 @@ def run_concurrent_prep(
     return pack_md, static_sec, q_dec
 
 
+def extract_context_pack_gaps(pack_md: str) -> str:
+    """Extract the dynamic `## Gaps` tail below `CACHE_BREAKPOINT` from a Context Pack."""
+    if not pack_md:
+        return ""
+    if catalog_query.CACHE_BREAKPOINT in pack_md:
+        return pack_md.split(catalog_query.CACHE_BREAKPOINT, 1)[1].strip()
+    idx = pack_md.find("## Gaps")
+    return pack_md[idx:].strip() if idx != -1 else ""
+
+
+def _require_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    proc = git(cwd, *args)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"git {' '.join(args[:2])} failed: {detail}")
+    return proc
+
+
 def reset_worktree_for_retry(repo_root: Path, wt: Path, base_branch: str, run: dict[str, Any]) -> None:
     """Reset card worktree to latest `base_branch` before a retry while preserving `.agent-os/run.json`."""
     safe_branch = repo_guard_gates.validate_diff_base(base_branch) or "main"
-    base_sha = git(repo_root, "rev-parse", f"refs/heads/{safe_branch}").stdout.strip() or "HEAD"
-    git(wt, "reset", "--hard", base_sha)
-    git(wt, "clean", "-fd", "-e", ".agent-os")
+    rev = _require_git(repo_root, "rev-parse", f"refs/heads/{safe_branch}")
+    base_sha = rev.stdout.strip() or "HEAD"
+    _require_git(wt, "reset", "--hard", base_sha)
+    _require_git(wt, "clean", "-fd", "-e", ".agent-os")
     run_ledger.write_run_pointer(repo_root, run)
 
 
@@ -228,9 +250,10 @@ def progress_tail(wt: Path, service: str | None) -> str:
 
 def commit_worktree_changes(wt: Path, card_id: str, service: str | None) -> None:
     """Stage and commit worktree changes (excluding `.agent-os/`) ahead of serial MergeQueue."""
-    git(wt, "add", "-A", "--", ".", ":!.agent-os")
-    if git(wt, "diff", "--cached", "--name-only").stdout.strip():
-        git(wt, "commit", "-m", f"feat({service or 'repo'}): complete {card_id}")
+    _require_git(wt, "add", "-A", "--", ".", ":!.agent-os")
+    diff = _require_git(wt, "diff", "--cached", "--name-only")
+    if diff.stdout.strip():
+        _require_git(wt, "commit", "-m", f"feat({service or 'repo'}): complete {card_id}")
 
 
 def merge_with_progress(
@@ -239,6 +262,7 @@ def merge_with_progress(
     card_meta: tuple[str, str | None, str | None, str],
     progress_fn: Callable[[Path, str | None, str, str], Any],
     *,
+    touches: tuple[str, ...] = (),
     holdout_promote: tuple[Path, str] | None = None,
     reverify_fn: Callable[[Path], Any] | None = None,
 ) -> parallel_scheduler.MergeResult:
@@ -258,31 +282,10 @@ def merge_with_progress(
 
     eff_reverify = merge_queue.reverify_fn if merge_queue.reverify_fn is not None else reverify_fn
     opts = parallel_scheduler.MergeOptions(
-        base_branch=merge_queue.base_branch, branch=branch, service=service,
+        base_branch=merge_queue.base_branch, branch=branch, service=service, touches=touches,
         reverify_fn=eff_reverify, regenerate_fn=_regen,
     )
     return parallel_scheduler.merge_completed_worktree(merge_queue.repo_root, wt, card_id=card_id, options=opts)
-
-
-def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Terminate a process group cleanly (`SIGTERM`, then `SIGKILL`) without raising."""
-    if proc.poll() is not None:
-        return
-    if hasattr(os, "killpg"):
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGTERM)
-    with contextlib.suppress(OSError):
-        proc.terminate()
-    try:
-        proc.wait(timeout=0.4)
-    except subprocess.TimeoutExpired:
-        if hasattr(os, "killpg"):
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=0.2)
 
 
 class GateCancelToken:
@@ -291,10 +294,34 @@ class GateCancelToken:
     def __init__(self) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._procs: set[subprocess.Popen[str]] = set()
+        self._managed_active = 0
 
     def is_cancelled(self) -> bool:
         return self._event.is_set()
+
+    @contextlib.contextmanager
+    def track_gate(self) -> Iterator[None]:
+        with self._cond:
+            self._managed_active += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._managed_active = max(0, self._managed_active - 1)
+                if self._managed_active == 0:
+                    self._cond.notify_all()
+
+    def wait_managed_gates(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        with self._cond:
+            while self._managed_active > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._cond.wait(timeout=rem)
+            return True
 
     def register(self, proc: subprocess.Popen[str]) -> bool:
         """Track `proc`; if already cancelled, terminate it immediately and return False."""
@@ -369,50 +396,27 @@ def _test_cmd_env(cwd: Path, env_ov: dict[str, str]) -> dict[str, str]:
     return telemetry.child_env(merged)
 
 
-def _run_cancellable_step(
-    argv: list[str], cwd: Path, env: dict[str, str], timeout_s: int, token: GateCancelToken | None,
-) -> tuple[int, str, bool]:
-    if token is not None and token.is_cancelled():
-        return 130, "cancelled by fail-fast", False
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f:
-        try:
-            proc = subprocess.Popen(
-                argv, cwd=str(cwd), env=env, stdout=out_f, stderr=subprocess.STDOUT, text=True, start_new_session=True,
-            )
-        except OSError as exc:
-            return 1, f"OSERROR: {exc}", False
-        if token is not None and not token.register(proc):
-            return 130, "cancelled by fail-fast", False
-        deadline = time.monotonic() + max(1, timeout_s)
-        try:
-            while proc.poll() is None:
-                if token is not None and token.is_cancelled():
-                    terminate_process_tree(proc)
-                    return 130, "cancelled by fail-fast", False
-                if time.monotonic() >= deadline:
-                    terminate_process_tree(proc)
-                    out_f.seek(0)
-                    return 124, f"{out_f.read()}\nTIMEOUT after {timeout_s}s".strip(), True
-                time.sleep(0.02)
-            out_f.seek(0)
-            return int(proc.returncode or 0), out_f.read(), False
-        finally:
-            if token is not None:
-                token.unregister(proc)
-
-
 def exec_test_command(
     cmd_line: str, cwd: Path, timeout_s: int, token: GateCancelToken | None = None,
+    *, service: str | None = None, unsafe_no_sandbox: bool = False, unverified_out: list[str] | None = None,
 ) -> tuple[int, str, bool]:
-    """Execute one shell-free chained test command with fail-fast process-group cancellation."""
+    """Execute one shell-free chained test command inside Airlock sandbox with fail-fast cancellation."""
     try:
         tokens = shlex.split(cmd_line)
         steps = [_parse_segment_env(seg, cmd_line) for seg in _split_segments(tokens)] if tokens else []
     except ValueError as exc:
         return 2, str(exc), False
     chunks: list[str] = []
+    deny = service_build_sandbox.build_default_deny_reads(cwd, service)
     for env_ov, argv in steps:
-        rc, out, timed_out = _run_cancellable_step(argv, cwd, _test_cmd_env(cwd, env_ov), timeout_s, token)
+        raw_env = _test_cmd_env(cwd, env_ov)
+        with service_build_sandbox.sandboxed_command(
+            argv, workspace=cwd, env=raw_env, label="Test gate", no_network=True,
+            unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
+        ) as (eff_argv, clean_env, surf):
+            if surf and unverified_out is not None and surf not in unverified_out:
+                unverified_out.append(surf)
+            rc, out, timed_out = service_build_sandbox.run_cancellable_argv(eff_argv, cwd, clean_env, timeout_s, token)
         chunks.append(f"$ {' '.join(argv)}\n{out}".rstrip())
         if rc != 0:
             return rc, "\n".join(chunks), timed_out
@@ -476,7 +480,7 @@ def family_reset_at(snap: quota_scheduler.QuotaSnapshot | None, family: str) -> 
 
 
 def rehydrate_last_digest(run: Mapping[str, Any], log_dir: Path) -> cost_policy.GateDigest | None:
-    """Reconstruct the last failed attempt's `GateDigest` when resuming from local-disk ledger."""
+    """Reconstruct the last failed attempt's `GateDigest` without double-wrapping formatted digests."""
     attempts = [a for a in (run.get("attempts") or ()) if isinstance(a, Mapping) and a.get("outcome") == "fail"]
     if not attempts:
         return None
@@ -489,6 +493,13 @@ def rehydrate_last_digest(run: Mapping[str, Any], log_dir: Path) -> cost_policy.
         if line.strip().startswith("Full log:"):
             log_path_str = line.split("Full log:", 1)[1].strip()
             break
+    if err_text.startswith("### Gate Digest:") and log_path_str:
+        gate_name = err_text.splitlines()[0].split(":", 1)[1].strip() or "previous_attempt"
+        return cost_policy.GateDigest(
+            gate_name=gate_name, full_log_path=log_path_str, failing_tests=(), assertion_messages=(),
+            top_stack_frames=(), violated_rules=(), summary_text=err_text, truncated=False,
+            raw_line_count=len(err_text.splitlines()),
+        )
     if not log_path_str:
         fallback_log = log_dir / f"attempt{last.get('number', len(attempts))}_resume.log"
         fallback_log.parent.mkdir(parents=True, exist_ok=True)

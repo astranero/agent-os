@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 if __name__ != "__main__":
-    from agent_os import telemetry
+    from agent_os import airlock_sandbox, telemetry
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _COPY_IGNORE = shutil.ignore_patterns(".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build")
@@ -44,6 +44,7 @@ class HoldoutResult:
     failure_digest: str
     failed_behaviors: tuple[str, ...] = ()
     returncode: int = 0
+    unverified_surface: str | None = None
 
 
 def default_state_root() -> Path:
@@ -167,7 +168,7 @@ def _parse_runner_output(rc: int, payload_text: str, elapsed_ms: int, literals: 
     return HoldoutResult(False, "failed", ran, fails, errs, elapsed_ms, "\n".join(["Holdout acceptance behavior failure(s):", *(ln for _, ln in formatted)]), tuple(b for b, _ in formatted), rc or 1)
 
 
-def _execute_overlay(worktree: Path, holdout_root: Path, timeout_s: int) -> HoldoutResult:
+def _execute_overlay(worktree: Path, holdout_root: Path, timeout_s: int, *, unsafe_no_sandbox: bool = False) -> HoldoutResult:
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="agent-os-holdout-") as tmp:
         tmp_dir = Path(tmp).resolve()
@@ -176,26 +177,45 @@ def _execute_overlay(worktree: Path, holdout_root: Path, timeout_s: int) -> Hold
         ho.mkdir(parents=True, mode=0o700)
         _copy_safe_tree(holdout_root, ho)
         literals, patterns = _forbidden_specs(holdout_root, ho)
-        env = telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        raw_env = telemetry.child_env(dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         pp = [str(p) for p in (ws / "src", ws) if p.is_dir()]
-        env["PYTHONPATH"] = os.pathsep.join([*pp, env["PYTHONPATH"]] if env.get("PYTHONPATH") else pp)
-        runner = str(Path(__file__).resolve())
+        raw_env["PYTHONPATH"] = os.pathsep.join([*pp, raw_env["PYTHONPATH"]] if raw_env.get("PYTHONPATH") else pp)
+        clean_env = airlock_sandbox.sanitize_environment(raw_env)[0]
+        state_base = default_state_root()
+        deny_reads = (holdout_root, state_base / "holdout", state_base / "runs")
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--_run", str(ho), str(report_file)]
+        unverified_surf: str | None = None
         try:
-            proc = subprocess.run([sys.executable, runner, "--_run", str(ho), str(report_file)], cwd=str(ws), env=env, capture_output=True, text=True, timeout=max(1, int(timeout_s)), check=False)
+            if unsafe_no_sandbox:
+                unverified_surf = "Holdout tests ran unsandboxed (--unsafe-no-sandbox)"
+                proc = subprocess.run(cmd, cwd=str(ws), env=clean_env, capture_output=True, text=True, timeout=max(1, int(timeout_s)), check=False)
+            else:
+                if airlock_sandbox.resolve_backend("auto") is None:
+                    unverified_surf = "Holdout tests ran unsandboxed (no OS sandbox backend available)"
+                proc = airlock_sandbox.run_in_sandbox(
+                    cmd, workspace=ws, tmp_dir=tmp_dir, env=clean_env, pre_sanitized=True,
+                    no_network=True, extra_deny_reads=deny_reads, allow_unsafe_fallback=True,
+                    timeout=max(1, int(timeout_s)),
+                )
         except subprocess.TimeoutExpired:
-            return HoldoutResult(False, "timeout", 0, 0, 1, int((time.monotonic() - start) * 1000), f"Holdout tests timed out after {timeout_s}s.", (), 124)
+            return HoldoutResult(False, "timeout", 0, 0, 1, int((time.monotonic() - start) * 1000), f"Holdout tests timed out after {timeout_s}s.", (), 124, unverified_surf)
         payload = report_file.read_text(encoding="utf-8") if report_file.is_file() else ""
-        return _parse_runner_output(proc.returncode, payload, int((time.monotonic() - start) * 1000), literals, patterns)
+        res = _parse_runner_output(proc.returncode, payload, int((time.monotonic() - start) * 1000), literals, patterns)
+        if unverified_surf is not None:
+            return HoldoutResult(res.passed, res.status, res.tests_run, res.failures, res.errors, res.duration_ms, res.failure_digest, res.failed_behaviors, res.returncode, unverified_surf)
+        return res
 
 
-def run_holdout_tests(worktree_root: Path | str, holdout_path: Path | str, timeout_s: int = 120, *, card_id: str | None = None, service: str | None = None, attempt: int | None = None) -> HoldoutResult:
-    """Run hidden holdout tests in an isolated overlay against `worktree_root` and emit `gate.holdout`."""
+def run_holdout_tests(worktree_root: Path | str, holdout_path: Path | str, timeout_s: int = 120, *, card_id: str | None = None, service: str | None = None, attempt: int | None = None, unsafe_no_sandbox: bool = False) -> HoldoutResult:
+    """Run hidden holdout tests in an isolated sandboxed overlay against `worktree_root` and emit `gate.holdout`."""
     wt, ho = Path(worktree_root).expanduser().resolve(), Path(holdout_path).expanduser().resolve()
     if not wt.is_dir() or not ho.is_dir() or ho.is_relative_to(wt) or wt.is_relative_to(ho):
         raise HoldoutError("worktree_root and holdout_path must be disjoint existing directories")
     with telemetry.span("gate.holdout", card_id=card_id, service=service, attempt=attempt) as sp:
-        res = _execute_overlay(wt, ho, timeout_s)
+        res = _execute_overlay(wt, ho, timeout_s, unsafe_no_sandbox=unsafe_no_sandbox)
         sp.update({"agent_os.holdout.tests_run": res.tests_run, "agent_os.holdout.failures": res.failures + res.errors})
+        if res.unverified_surface:
+            sp.set("agent_os.unverified_surface", res.unverified_surface)
         if not res.passed:
             is_to = res.status == "timeout"
             sp.fail("timeout" if is_to else "holdout_fail", error_type="TimeoutExpired" if is_to else "HoldoutFailed", message=res.failure_digest.splitlines()[0])

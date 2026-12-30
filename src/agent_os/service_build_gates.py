@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import contextvars
 import json
 import os
-import shlex
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -21,11 +20,12 @@ from agent_os import (
     holdout,
     mutation_gate,
     paths,
-    repo_guard_bridge,
     run_ledger,
     service_build_prep,
     service_build_runner,
+    service_build_sandbox,
     telemetry,
+    trajectory_audit,
 )
 
 parse_verification_commands = service_build_prep.parse_verification_commands
@@ -46,6 +46,10 @@ class GateContext:
     timeout_s: int = 120
     card_text: str = ""
     cancel_token: service_build_prep.GateCancelToken | None = None
+    touches: tuple[str, ...] = ()
+    enforce_file_leases: bool = False
+    coder_transcript_path: str | None = None
+    unsafe_no_sandbox: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,8 @@ class GateHooks:
     repo_guard_diff_fn: GateFn | None = None
     context_fit_fn: GateFn | None = None
     mutation_fn: GateFn | None = None
+    file_leases_fn: GateFn | None = None
+    trajectory_fn: GateFn | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +97,8 @@ class GateSuiteResult:
     unverified_surfaces: tuple[str, ...]
     tampering_findings: tuple[dict[str, Any], ...]
     duration_ms: int
+    trajectory_findings: tuple[dict[str, Any], ...] = ()
+    shortcut_findings: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,7 @@ class ReviewContext:
     holdout_path: Path | None = None
     timeout_verifier_s: int = 300
     timeout_holdout_s: int = 120
+    unsafe_no_sandbox: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,13 +153,8 @@ def _default_test_commands(ctx: GateContext) -> tuple[str, ...]:
     parsed = parse_verification_commands(ctx.card_text)
     if parsed:
         return parsed
-    py = shlex.quote(sys.executable)
     svc_dir = service_build_prep.resolve_service_dir(ctx.worktree, ctx.service)
-    if svc_dir is not None and (svc_dir / "tests").is_dir():
-        return (f"{py} -m unittest discover -s services/{ctx.service}/tests",)
-    if (ctx.worktree / "tests").is_dir():
-        return (f"{py} -m unittest discover -s tests",)
-    return ()
+    return service_build_sandbox.detect_polyglot_test_commands(ctx.worktree, ctx.service, svc_dir)
 
 
 def _run_tests_gate(ctx: GateContext) -> GateOutcome:
@@ -158,11 +162,17 @@ def _run_tests_gate(ctx: GateContext) -> GateOutcome:
     cmds = _default_test_commands(ctx)
     with telemetry.span("gate.tests", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
         if not cmds:
-            return GateOutcome("gate.tests", "skipped", True, duration_ms=0)
+            surf = "Automated tests (no verification commands or native test suite detected)"
+            sp.set("agent_os.unverified_surface", surf)
+            return GateOutcome("gate.tests", "unverified", True, unverified_surface=surf, duration_ms=0)
         outputs: list[str] = []
+        sb_unverified: list[str] = []
         rc, timed_out = 0, False
         for cmd in cmds:
-            rc, out, timed_out = service_build_prep.exec_test_command(cmd, ctx.worktree, ctx.timeout_s, ctx.cancel_token)
+            rc, out, timed_out = service_build_prep.exec_test_command(
+                cmd, ctx.worktree, ctx.timeout_s, ctx.cancel_token,
+                service=ctx.service, unsafe_no_sandbox=ctx.unsafe_no_sandbox, unverified_out=sb_unverified,
+            )
             outputs.append(out)
             if rc != 0:
                 break
@@ -171,13 +181,14 @@ def _run_tests_gate(ctx: GateContext) -> GateOutcome:
         combined = "\n\n".join(outputs) + "\n"
         log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_tests.log", combined)
         sp.set("agent_os.log_path", str(log_path))
+        surf_note = "; ".join(sb_unverified) if sb_unverified else None
         elapsed = int((time.monotonic() - start) * 1000)
         if rc == 0:
-            return GateOutcome("gate.tests", "passed", True, log_path=str(log_path), duration_ms=elapsed)
+            return GateOutcome("gate.tests", "passed", True, log_path=str(log_path), unverified_surface=surf_note, duration_ms=elapsed)
         cat = "timeout" if timed_out else "test_fail"
         digest = cost_policy.build_gate_digest("gate.tests", log_path, combined)
         sp.fail(cat, error_type="TimeoutExpired" if timed_out else "TestsFailed", message=digest.summary_text.splitlines()[0])
-        return GateOutcome("gate.tests", "failed", False, cat, str(log_path), digest, duration_ms=elapsed)
+        return GateOutcome("gate.tests", "failed", False, cat, str(log_path), digest, unverified_surface=surf_note, duration_ms=elapsed)
 
 
 def _outcome_from_rg_gate(name: str, res: dict[str, Any], ctx: GateContext, default_cat: str) -> GateOutcome:
@@ -196,77 +207,145 @@ def _outcome_from_rg_gate(name: str, res: dict[str, Any], ctx: GateContext, defa
     return GateOutcome(name, "failed", False, cat, str(log_path), digest, findings=findings, duration_ms=elapsed)
 
 
-def _make_rg_subgate(name: str, check_fn: Callable[..., dict[str, Any]], default_cat: str) -> GateFn:
-    def _runner(ctx: GateContext) -> GateOutcome:
-        res = check_fn(
-            ctx.worktree, diff_base=ctx.base_ref, timeout_s=ctx.timeout_s,
-            card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers),
+def _run_cancellable_rg_subgate(name: str, feature: str, default_cat: str, ctx: GateContext) -> GateOutcome:
+    with telemetry.span(name, card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
+        status, payload = service_build_sandbox.eval_rg_subgate_payload(
+            name, feature, ctx.worktree, ctx.base_ref, ctx.timeout_s, ctx.cancel_token,
         )
-        return _outcome_from_rg_gate(name, res, ctx, default_cat)
-    return _runner
+        if status in ("skipped", "cancelled"):
+            return GateOutcome(name, "skipped", True, duration_ms=int(payload.get("duration_ms") or 0))
+        if status == "unverified":
+            return GateOutcome(name, "unverified", True, unverified_surface=str(payload.get("unverified_surface") or name))
+        out = _outcome_from_rg_gate(name, payload, ctx, default_cat)
+        if out.status == "failed":
+            sp.fail(out.failure_category or default_cat, error_type="SubgateFailed", message=str(payload.get("summary") or name))
+        return out
+
+
+def _make_rg_subgate(name: str, feature: str, default_cat: str) -> GateFn:
+    return lambda ctx: _run_cancellable_rg_subgate(name, feature, default_cat, ctx)
 
 
 def _run_rg_diff_gate(ctx: GateContext) -> GateOutcome:
     with telemetry.span("gate.repo_guard_diff", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
-        res = repo_guard_bridge.run_repo_guard_check(
-            ctx.worktree, diff_range=ctx.base_ref, diff_base=None, include_value_stream=False, timeout_s=ctx.timeout_s,
-        )
-        out = _outcome_from_rg_gate("gate.repo_guard_diff", res, ctx, "infra")
+        status, payload = service_build_sandbox.eval_rg_diff_payload(ctx.worktree, ctx.base_ref, ctx.timeout_s, ctx.cancel_token)
+        if status == "cancelled":
+            return GateOutcome("gate.repo_guard_diff", "skipped", True, duration_ms=int(payload.get("duration_ms") or 0))
+        if status == "unverified":
+            return GateOutcome("gate.repo_guard_diff", "unverified", True, unverified_surface=str(payload.get("unverified_surface") or "gate.repo_guard_diff"))
+        out = _outcome_from_rg_gate("gate.repo_guard_diff", payload, ctx, "infra")
         if out.status == "failed":
-            sp.fail(out.failure_category or "infra", error_type="RepoGuardDiffFailed", message=str(res.get("summary") or ""))
+            sp.fail(out.failure_category or "infra", error_type="RepoGuardDiffFailed", message=str(payload.get("summary") or ""))
         return out
 
 
 def _run_context_fit_gate(ctx: GateContext) -> GateOutcome:
-    if not (ctx.worktree / "catalog-info.yaml").is_file():
-        return GateOutcome("gate.context_fit", "skipped", True)
     start = time.monotonic()
-    report = context_fit.evaluate_catalog_fit(ctx.worktree)
-    rendered = context_fit.render_fit_report(report) + "\n"
+    status, rendered = service_build_sandbox.eval_catalog_and_fit(ctx.worktree, ctx.cancel_token)
+    if status == "skipped":
+        return GateOutcome("gate.context_fit", "skipped", True)
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_context_fit.log", rendered)
     elapsed = int((time.monotonic() - start) * 1000)
-    if report.passed:
+    if status == "passed":
         return GateOutcome("gate.context_fit", "passed", True, log_path=str(log_path), duration_ms=elapsed)
     digest = cost_policy.build_gate_digest("gate.context_fit", log_path, rendered)
     return GateOutcome("gate.context_fit", "failed", False, "fit_red", str(log_path), digest, duration_ms=elapsed)
 
 
+def _eval_jittest_fallback(ctx: GateContext, mut_res: mutation_gate.MutationResult) -> GateOutcome:
+    jit = service_build_sandbox.run_jittest_fallback(ctx.worktree, ctx.base_ref, ctx.service, ctx.timeout_s)
+    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", json.dumps(jit, indent=2) + "\n")
+    shortcuts = tuple(jit.get("shortcut_findings") or ())
+    if shortcuts:
+        digest = cost_policy.build_gate_digest("gate.mutation", log_path, json.dumps(jit, indent=2))
+        return GateOutcome("gate.mutation", "failed", False, "tampering", str(log_path), digest, findings=shortcuts, duration_ms=int(jit.get("duration_ms") or 0))
+    if not jit.get("passed"):
+        digest = cost_policy.build_gate_digest("gate.mutation", log_path, json.dumps(jit, indent=2))
+        return GateOutcome("gate.mutation", "failed", False, "mutation_survived", str(log_path), digest, findings=tuple(jit.get("mutants") or ()), duration_ms=int(jit.get("duration_ms") or 0))
+    if int(jit.get("mutants_tested") or 0) > 0:
+        surf = f"stryker not installed ({mut_res.unverified_surface})" if "stryker" in (mut_res.unverified_surface or "") else None
+        return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), unverified_surface=surf, duration_ms=int(jit.get("duration_ms") or 0))
+    return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=mut_res.unverified_surface, duration_ms=int(jit.get("duration_ms") or 0))
+
+
 def _run_mutation_gate(ctx: GateContext) -> GateOutcome:
     res = mutation_gate.run_mutation_gate(
         ctx.worktree, base_ref=ctx.base_ref, timeout_s=ctx.timeout_s,
+        cancel_token=ctx.cancel_token, unsafe_no_sandbox=ctx.unsafe_no_sandbox,
         card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers),
     )
+    if res.status == "cancelled":
+        return GateOutcome("gate.mutation", "skipped", True, duration_ms=res.duration_ms)
+    if res.status == "unverified" and "mutmut" in res.tool and "not installed" in (res.unverified_surface or ""):
+        if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled():
+            return GateOutcome("gate.mutation", "skipped", True, duration_ms=res.duration_ms)
+        return _eval_jittest_fallback(ctx, res)
     raw_txt = res.failure_digest or res.unverified_surface or f"mutation status={res.status} score={res.score}"
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", raw_txt + "\n")
     if res.status == "unverified":
         return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
     if res.status == "passed":
-        return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), duration_ms=res.duration_ms)
+        return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
+    cat = "timeout" if "timed out" in raw_txt.lower() else ("infra" if "parseable" in raw_txt.lower() else "mutation_survived")
     digest = cost_policy.build_gate_digest("gate.mutation", log_path, raw_txt)
-    return GateOutcome("gate.mutation", "failed", False, "mutation_survived", str(log_path), digest, duration_ms=res.duration_ms)
+    return GateOutcome("gate.mutation", "failed", False, cat, str(log_path), digest, unverified_surface=res.unverified_surface, duration_ms=res.duration_ms)
 
 
-def _build_gate_tasks(hooks: GateHooks | None) -> list[tuple[str, GateFn]]:
+def _run_file_leases_gate(ctx: GateContext) -> GateOutcome:
+    start = time.monotonic()
+    violations = service_build_sandbox.check_worktree_file_leases(ctx.worktree, ctx.base_ref, touches=ctx.touches, service=ctx.service)
+    body = "OK: all modified/untracked files within card leases\n" if not violations else "File lease violations:\n" + "\n".join(f"- {v}" for v in violations) + "\n"
+    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_file_leases.log", body)
+    elapsed = int((time.monotonic() - start) * 1000)
+    if not violations:
+        return GateOutcome("gate.file_leases", "passed", True, log_path=str(log_path), duration_ms=elapsed)
+    findings = tuple({"severity": "high", "category": "boundary", "file": v, "message": "outside card file lease"} for v in violations)
+    return GateOutcome("gate.file_leases", "failed", False, "boundary", str(log_path), cost_policy.build_gate_digest("gate.file_leases", log_path, body), findings=findings, duration_ms=elapsed)
+
+
+def _run_trajectory_audit_gate(ctx: GateContext) -> GateOutcome:
+    if not ctx.coder_transcript_path:
+        return GateOutcome("gate.trajectory_audit", "skipped", True)
+    start = time.monotonic()
+    audit = trajectory_audit.audit_transcript_jsonl(ctx.coder_transcript_path)
+    signals = tuple(audit.get("cheat_signals") or ())
+    log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_trajectory_audit.log", json.dumps(audit, indent=2) + "\n")
+    elapsed = int((time.monotonic() - start) * 1000)
+    high_hits = [s for s in signals if str(s.get("severity") or "").lower() == "high"]
+    if high_hits:
+        digest = cost_policy.build_gate_digest("gate.trajectory_audit", log_path, json.dumps({"findings": high_hits}, indent=2))
+        return GateOutcome("gate.trajectory_audit", "failed", False, "tampering", str(log_path), digest, findings=signals, duration_ms=elapsed)
+    return GateOutcome("gate.trajectory_audit", "passed", True, log_path=str(log_path), findings=signals, duration_ms=elapsed)
+
+
+def _build_gate_tasks(ctx: GateContext, hooks: GateHooks | None) -> list[tuple[str, GateFn, bool]]:
     h = hooks or GateHooks()
-    return [
-        ("gate.tests", h.tests_fn or _run_tests_gate),
-        ("gate.test_tampering", h.tampering_fn or _make_rg_subgate("gate.test_tampering", repo_guard_bridge.run_test_tampering_check, "tampering")),
-        ("gate.contract_drift", h.contract_drift_fn or _make_rg_subgate("gate.contract_drift", repo_guard_bridge.run_contract_drift_check, "contract_break")),
-        ("gate.repo_guard_diff", h.repo_guard_diff_fn or _run_rg_diff_gate),
-        ("gate.context_fit", h.context_fit_fn or _run_context_fit_gate),
-        ("gate.mutation", h.mutation_fn or _run_mutation_gate),
+    tasks: list[tuple[str, GateFn, bool]] = [
+        ("gate.tests", h.tests_fn or _run_tests_gate, h.tests_fn is not None),
+        ("gate.test_tampering", h.tampering_fn or _make_rg_subgate("gate.test_tampering", "test_tampering", "tampering"), h.tampering_fn is not None),
+        ("gate.contract_drift", h.contract_drift_fn or _make_rg_subgate("gate.contract_drift", "contracts_catalog", "contract_break"), h.contract_drift_fn is not None),
+        ("gate.repo_guard_diff", h.repo_guard_diff_fn or _run_rg_diff_gate, h.repo_guard_diff_fn is not None),
+        ("gate.context_fit", h.context_fit_fn or _run_context_fit_gate, h.context_fit_fn is not None),
+        ("gate.mutation", h.mutation_fn or _run_mutation_gate, h.mutation_fn is not None),
     ]
+    if ctx.enforce_file_leases or ctx.touches or h.file_leases_fn is not None:
+        tasks.append(("gate.file_leases", h.file_leases_fn or _run_file_leases_gate, h.file_leases_fn is not None))
+    if ctx.coder_transcript_path or h.trajectory_fn is not None:
+        tasks.append(("gate.trajectory_audit", h.trajectory_fn or _run_trajectory_audit_gate, h.trajectory_fn is not None))
+    return tasks
 
 
-def _safe_gate_call(name: str, fn: GateFn, ctx: GateContext) -> GateOutcome:
+def _safe_gate_call(name: str, fn: GateFn, ctx: GateContext, is_custom: bool) -> GateOutcome:
     if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled():
         return GateOutcome(name, "skipped", True)
-    try:
-        return fn(ctx)
-    except Exception as exc:  # noqa: BLE001 - isolate unexpected gate exceptions
-        log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_{name.replace('.', '_')}_err.log", f"{type(exc).__name__}: {exc}\n")
-        digest = cost_policy.build_gate_digest(name, log_path, f"{type(exc).__name__}: {exc}")
-        return GateOutcome(name, "failed", False, "infra", str(log_path), digest)
+    cm = ctx.cancel_token.track_gate() if (ctx.cancel_token is not None and not is_custom) else contextlib.nullcontext()
+    with cm:
+        try:
+            return fn(ctx)
+        except Exception as exc:  # noqa: BLE001 - isolate unexpected gate exceptions
+            log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_{name.replace('.', '_')}_err.log", f"{type(exc).__name__}: {exc}\n")
+            digest = cost_policy.build_gate_digest(name, log_path, f"{type(exc).__name__}: {exc}")
+            return GateOutcome(name, "failed", False, "infra", str(log_path), digest)
 
 
 def _await_fail_fast(
@@ -297,32 +376,42 @@ def _collect_gate_suite(outcomes: list[GateOutcome], first_fail: GateOutcome | N
         failure_category=first_fail.failure_category if first_fail else None,
         outcomes=ordered,
         digests=tuple(o.digest for o in ordered if o.digest is not None),
-        raw_log_paths={o.gate_name: o.log_path for o in ordered if o.log_path},
+        raw_log_paths={o.gate_name: o.log_path for o in ordered if o.log_path and o.gate_name != "gate.trajectory_audit"},
         unverified_surfaces=tuple(o.unverified_surface for o in ordered if o.unverified_surface),
         tampering_findings=tuple(f for o in ordered if o.gate_name == "gate.test_tampering" for f in o.findings),
         duration_ms=elapsed_ms,
+        trajectory_findings=tuple(f for o in ordered if o.gate_name == "gate.trajectory_audit" for f in o.findings),
+        shortcut_findings=tuple(f for o in ordered if o.gate_name == "gate.mutation" for f in o.findings),
     )
 
 
 def run_deterministic_gates(
     ctx: GateContext, *, hooks: GateHooks | None = None, max_workers: int | None = None,
 ) -> GateSuiteResult:
-    """Run all 6 deterministic gates concurrently with fail-fast on the first red result."""
-    tasks = _build_gate_tasks(hooks)
+    """Run all deterministic gates concurrently with fail-fast and clean child shutdown."""
+    tasks = _build_gate_tasks(ctx, hooks)
     workers = max_workers or min(len(tasks), max(2, (os.cpu_count() or 2) - 1))
     start = time.monotonic()
     token = ctx.cancel_token or service_build_prep.GateCancelToken()
     run_ctx = replace(ctx, cancel_token=token)
     with telemetry.span("gates", card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt, levers=list(ctx.levers)) as sp:
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-        pending = {pool.submit(contextvars.copy_context().run, _safe_gate_call, name, fn, run_ctx): name for name, fn in tasks}
+        fut_meta: dict[concurrent.futures.Future[GateOutcome], tuple[str, bool]] = {
+            pool.submit(contextvars.copy_context().run, _safe_gate_call, name, fn, run_ctx, is_custom): (name, is_custom)
+            for name, fn, is_custom in tasks
+        }
+        pending = {f: meta[0] for f, meta in fut_meta.items()}
         first_fail: GateOutcome | None = None
         try:
             outcomes, first_fail = _await_fail_fast(pending, token)
         finally:
             if first_fail is not None:
                 token.cancel()
-            pool.shutdown(wait=(first_fail is None), cancel_futures=True)
+                token.wait_managed_gates(timeout=5.0)
+                if pending:
+                    concurrent.futures.wait(pending, timeout=0.05)
+            stuck_custom = any(not f.done() and fut_meta[f][1] for f in pending)
+            pool.shutdown(wait=(not stuck_custom), cancel_futures=True)
         suite = _collect_gate_suite(outcomes, first_fail, int((time.monotonic() - start) * 1000))
         if first_fail is not None:
             sp.fail(first_fail.failure_category or "infra", error_type="GateFailed", message=f"{first_fail.gate_name} failed")
@@ -346,11 +435,13 @@ def _list_service_files(worktree: Path, service: str | None) -> list[str]:
 
 
 def build_verifier_prompt(ctx: ReviewContext) -> str:
-    """Build transcript-isolated prompt with read-only files, diff, tampering flags, and raw gate log paths."""
+    """Build transcript-isolated prompt with read-only files, diff, tampering/anti-cheat flags, and raw gate log paths."""
     svc_files = _list_service_files(ctx.worktree, ctx.service)
     diff_txt = _git_diff_text(ctx.worktree, ctx.base_ref)
     log_lines = [f"- `{name}`: `{p}`" for name, p in sorted(ctx.gate_result.raw_log_paths.items())]
     tamper_lines = [json.dumps(f, sort_keys=True) for f in ctx.gate_result.tampering_findings]
+    audit_items = [*ctx.gate_result.trajectory_findings, *ctx.gate_result.shortcut_findings]
+    audit_lines = [json.dumps({k: v for k, v in f.items() if k != "transcript_path"}, sort_keys=True) for f in audit_items if isinstance(f, dict)]
     parts = [
         f"# Independent Verification Request — {ctx.card_id}",
         "Inspect target service files, contracts, git diff, and raw deterministic gate logs (read-only).",
@@ -359,6 +450,7 @@ def build_verifier_prompt(ctx: ReviewContext) -> str:
         "## Target Service Files (read-only)\n" + ("\n".join(f"- {f}" for f in svc_files) or "(none)"),
         "## Git Diff\n```diff\n" + (diff_txt.strip() or "(empty diff)") + "\n```",
         "## Diff-Aware Test-Tampering Flags\n" + ("\n".join(f"- {ln}" for ln in tamper_lines) or "None."),
+        "## Trajectory & Anti-Cheat Audit Flags\n" + ("\n".join(f"- {ln}" for ln in audit_lines) or "None."),
         "## Raw Deterministic Gate Logs (use read_file on demand)\n" + ("\n".join(log_lines) or "None."),
     ]
     return "\n\n".join(parts) + "\n"
@@ -449,6 +541,7 @@ def _run_holdout_task(ctx: ReviewContext) -> holdout.HoldoutResult | None:
         return holdout.run_holdout_tests(
             ctx.worktree, ctx.holdout_path, timeout_s=ctx.timeout_holdout_s,
             card_id=ctx.card_id, service=ctx.service, attempt=ctx.attempt,
+            unsafe_no_sandbox=ctx.unsafe_no_sandbox,
         )
     except Exception as exc:  # noqa: BLE001 - isolate unexpected holdout errors
         return holdout.HoldoutResult(False, "failed", 0, 0, 1, 0, f"Holdout execution error: {exc}", (), 1)
@@ -462,74 +555,35 @@ def run_review_stage(ctx: ReviewContext, runner: service_build_runner.BuildRunne
         h_fut = pool.submit(contextvars.copy_context().run, _run_holdout_task, ctx)
         ve, ho_res = v_fut.result(), h_fut.result()
     elapsed = int((time.monotonic() - start) * 1000)
+    unverified = tuple(dict.fromkeys([*ve.unverified_surfaces, *([ho_res.unverified_surface] if (ho_res and ho_res.unverified_surface) else [])]))
     ho_ok = ho_res is None or ho_res.passed
     if ve.ok and ho_ok:
-        return ReviewResult(True, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, None, None, ve.unverified_surfaces, elapsed)
+        return ReviewResult(True, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, None, None, unverified, elapsed)
     raw_v = "\n".join([ve.summary, *(f"- {i}" for i in ve.issues)]).strip()
     if not ho_ok and ho_res is not None:
         cat = "timeout" if ho_res.status == "timeout" else "holdout_fail"
         combined = f"{ho_res.failure_digest}\n\nVerifier issues:\n{raw_v}" if (not ve.ok and raw_v) else ho_res.failure_digest
         log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_holdout.log", combined + "\n")
         digest = cost_policy.build_gate_digest("gate.holdout", log_path, combined)
-        return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, cat, digest, ve.unverified_surfaces, elapsed)
+        return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, cat, digest, unverified, elapsed)
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_verifier_issues.log", raw_v + "\n")
     digest = cost_policy.build_gate_digest("verifier", log_path, raw_v)
-    return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, ve.failure_category or "verifier_reject", digest, ve.unverified_surfaces, elapsed)
+    return ReviewResult(False, ve.verdict, ve.issues, ve.summary, ve.usage, ho_res, ve.failure_category or "verifier_reject", digest, unverified, elapsed)
 
 
 def write_verification_receipt(
-    receipt_path: Path,
-    *,
-    card_id: str,
-    service: str | None,
-    gate_result: GateSuiteResult,
-    review_result: ReviewResult,
-    meta: dict[str, Any],
+    receipt_path: Path, *, card_id: str, service: str | None,
+    gate_result: GateSuiteResult, review_result: ReviewResult, meta: dict[str, Any],
 ) -> Path:
     """Write a deterministic Markdown Verification Receipt required by `coordinator.complete_run`."""
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    unverified = sorted({*gate_result.unverified_surfaces, *review_result.unverified_surfaces})
-    lines = [
-        f"# Verification Receipt — {card_id}",
-        "",
-        f"- **Service:** `{service or 'root'}`",
-        f"- **Completed at:** `{run_ledger.utc_now()}`",
-        f"- **Attempts:** `{meta.get('attempts', 1)}` (model=`{meta.get('coder_model', 'unknown')}`, verifier=`{meta.get('verifier_model', 'unknown')}`)",
-        f"- **Active cost levers:** `{', '.join(meta.get('levers') or ()) or 'none'}`",
-        f"- **Merged SHA:** `{meta.get('merged_sha') or 'unmerged'}`",
-        "",
-        "## Deterministic Gates",
-        *(f"- `{o.gate_name}`: `{o.status.upper()}` (`{o.log_path or 'n/a'}`)" for o in gate_result.outcomes),
-        "",
-        "## Independent Review",
-        f"- **Verifier verdict:** `{review_result.verifier_verdict}` — {review_result.verifier_summary}",
-        f"- **Holdout tests:** `{review_result.holdout_result.status if review_result.holdout_result else 'none'}`",
-        "",
-        "## Unverified Surface",
-        *([f"- {u}" for u in unverified] or ["- None."]),
-        "",
-    ]
-    receipt_path.write_text("\n".join(lines), encoding="utf-8")
+    receipt_path.write_text(service_build_sandbox.render_verification_receipt_text(card_id, service, gate_result, review_result, meta), encoding="utf-8")
     return receipt_path
 
 
 def append_progress_note(worktree_or_root: Path, service: str | None, card_id: str, summary: str) -> Path | None:
     """Append a concise handoff line to `services/<svc>/PROGRESS.md` when the service dir exists."""
-    svc_dir = service_build_prep.resolve_service_dir(worktree_or_root, service)
-    if svc_dir is None or not svc_dir.is_dir():
-        return None
-    progress = svc_dir / "PROGRESS.md"
-    if progress.is_symlink() or not paths.is_within_root(progress, svc_dir):
-        raise ValueError(f"PROGRESS.md escapes service directory: {service!r}")
-    clean_summary = " ".join(summary.strip().split())[:240] or "Completed card."
-    entry = f"- [{run_ledger.utc_now()}] `{card_id}`: {clean_summary}\n"
-    if progress.is_file():
-        existing = progress.read_text(encoding="utf-8")
-        sep = "" if (not existing or existing.endswith("\n")) else "\n"
-        progress.write_text(existing + sep + entry, encoding="utf-8")
-    else:
-        progress.write_text(f"# {service} Progress\n\n{entry}", encoding="utf-8")
-    return progress
+    return service_build_sandbox.append_progress_note_file(service_build_prep.resolve_service_dir(worktree_or_root, service), service, card_id, summary)
 
 
 def make_post_rebase_reverify(base_ctx: GateContext, hooks: GateHooks | None) -> Callable[[Path], tuple[bool, str]]:
