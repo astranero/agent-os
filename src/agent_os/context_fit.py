@@ -188,21 +188,42 @@ def _get_bpe_encoder(encoding_name: str) -> Any | None:
     return encoder
 
 
+def _resolve_bpe_encoder(cfg: ContextBudgetPolicy, prefer_bpe: bool) -> Any | None:
+    if not prefer_bpe or cfg.counting_method != "bpe":
+        return None
+    return _get_bpe_encoder(cfg.bpe_encoding)
+
+
+def resolve_counter_method(
+    policy: ContextBudgetPolicy | None = None, *, prefer_bpe: bool = True
+) -> tuple[str, str | None, str | None]:
+    """Return `(active_method, counting_method_fallback, warning)` honoring `cfg.counting_method`."""
+    cfg = policy or ContextBudgetPolicy()
+    if cfg.counting_method != "bpe" or not prefer_bpe:
+        return "weighted", None, None
+    if _get_bpe_encoder(cfg.bpe_encoding) is not None:
+        return f"bpe:{cfg.bpe_encoding}", None, None
+    warning = (
+        f"token_counting.method='bpe' requested ({cfg.bpe_encoding}), "
+        "but optional 'tiktoken' is unavailable; falling back to 'weighted'"
+    )
+    return "weighted", "weighted", warning
+
+
 def active_counter_method(policy: ContextBudgetPolicy | None = None, *, prefer_bpe: bool = True) -> str:
     """Return the active token-counting method (`bpe:<encoding>` or `weighted`)."""
-    cfg = policy or ContextBudgetPolicy()
-    return f"bpe:{cfg.bpe_encoding}" if (prefer_bpe and _get_bpe_encoder(cfg.bpe_encoding) is not None) else "weighted"
+    return resolve_counter_method(policy, prefer_bpe=prefer_bpe)[0]
 
 
 def count_tokens(
     text: str, *, path: Path | str | None = None, file_type: str | None = None,
     policy: ContextBudgetPolicy | None = None, prefer_bpe: bool = True,
 ) -> int:
-    """Count tokens using optional `tiktoken` BPE or file-type-weighted divisors (never `chars/4`)."""
+    """Count tokens using optional `tiktoken` BPE (when `method='bpe'`) or file-type-weighted divisors."""
     if not text:
         return 0
     cfg = policy or ContextBudgetPolicy()
-    encoder = _get_bpe_encoder(cfg.bpe_encoding) if prefer_bpe else None
+    encoder = _resolve_bpe_encoder(cfg, prefer_bpe)
     if encoder is not None:
         raw = float(len(encoder.encode(text, disallowed_special=())))
     else:
@@ -222,7 +243,7 @@ def count_file_tokens(path: Path, *, policy: ContextBudgetPolicy | None = None, 
     if not raw_bytes or b"\x00" in raw_bytes[:4096]:
         return 0
     cfg = policy or ContextBudgetPolicy()
-    encoder = _get_bpe_encoder(cfg.bpe_encoding) if prefer_bpe else None
+    encoder = _resolve_bpe_encoder(cfg, prefer_bpe)
     if encoder is None and raw_bytes.isascii():
         raw = len(raw_bytes) / cfg.divisor_for(classify_file_type(path))
         return max(1, math.ceil(raw * cfg.calibration_factor))
@@ -284,6 +305,8 @@ class CatalogFitReport:
     services: tuple[ServiceFitResult, ...]
     systems: tuple[SystemFitResult, ...]
     findings: tuple[FitFinding, ...]
+    counting_method_fallback: str | None = None
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -470,6 +493,8 @@ def _record_fit_span(sp: telemetry.Span, report: CatalogFitReport) -> None:
         "agent_os.fit.max_public_surface_tokens": max(pub_toks, default=0),
         "agent_os.fit.red_count": len(red), "agent_os.fit.amber_count": len(amber),
     })
+    if report.counting_method_fallback is not None:
+        sp.set("agent_os.fit.counting_method_fallback", report.counting_method_fallback)
     if (target_svc := _primary_fit_service(report, red)) is not None:
         sp.set("agent_os.service", target_svc)
     if red:
@@ -484,11 +509,16 @@ def evaluate_catalog_fit(
     with telemetry.span("gate.context_fit") as sp:
         index = target if isinstance(target, service_catalog.CatalogIndex) else service_catalog.build_index(target)
         cfg = policy or load_budget_policy(index.root)
+        counter_method, fallback, warn = resolve_counter_method(cfg, prefer_bpe=prefer_bpe)
         svc_results = tuple(evaluate_service_fit(index, name, policy=cfg, prefer_bpe=prefer_bpe) for name in sorted(index.services))
         sys_results = tuple(_evaluate_system_fit(index.systems[name], cfg) for name in sorted(index.systems))
         findings = tuple(f for item in (*svc_results, *sys_results) for f in item.findings)
         status = _worst_status([*(s.status for s in svc_results), *(s.status for s in sys_results)])
-        report = CatalogFitReport(index.root.as_posix(), status, status != "red", active_counter_method(cfg, prefer_bpe=prefer_bpe), cfg.calibration_factor, svc_results, sys_results, findings)
+        report = CatalogFitReport(
+            index.root.as_posix(), status, status != "red", counter_method, cfg.calibration_factor,
+            svc_results, sys_results, findings,
+            counting_method_fallback=fallback, warnings=(warn,) if warn else (),
+        )
         _record_fit_span(sp, report)
         return report
 
@@ -496,6 +526,7 @@ def evaluate_catalog_fit(
 def render_fit_report(report: CatalogFitReport) -> str:
     """Render a concise terminal summary of context-fit evaluations."""
     lines = [f"Context fit: {_STATUS_ICON.get(report.status, report.status.upper())} (counter={report.counter_method}, services={len(report.services)}, systems={len(report.systems)})"]
+    lines.extend(f"  ! [WARN] {w}" for w in report.warnings)
     lines.extend(
         f"  - {s.name} [{_STATUS_ICON[s.status]}]: tokens={s.service_tokens}, public={s.public_surface_tokens}, fan_out={s.fan_out}, fan_in={s.fan_in}"
         for s in report.services

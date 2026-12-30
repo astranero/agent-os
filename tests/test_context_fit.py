@@ -74,21 +74,39 @@ class ContextBudgetPolicyAndTokenizerTests(unittest.TestCase):
         fake_enc.encode.return_value = [1, 2, 3, 4, 5, 6, 7]
         fake_tiktoken = types.ModuleType("tiktoken")
         fake_tiktoken.get_encoding = mock.MagicMock(return_value=fake_enc)  # type: ignore[attr-defined]
+        bpe_policy = cf.ContextBudgetPolicy(counting_method="bpe")
+        weighted_policy = cf.ContextBudgetPolicy(counting_method="weighted")
         with mock.patch.dict(sys.modules, {"tiktoken": fake_tiktoken}):
             cf.clear_encoder_cache()
-            self.assertEqual(cf.active_counter_method(), "bpe:o200k_base")
-            self.assertEqual(cf.count_tokens("hello world", path="openapi.yaml"), 7)
+            # When method="weighted", ALWAYS use weighted divisors even if tiktoken is installed
+            self.assertEqual(cf.active_counter_method(weighted_policy), "weighted")
+            self.assertEqual(cf.count_tokens("x" * 28, path="openapi.yaml", policy=weighted_policy), 10)
+            self.assertEqual(cf.active_counter_method(), "weighted")
+            # When method="bpe" and tiktoken is installed, use tiktoken BPE
+            self.assertEqual(cf.active_counter_method(bpe_policy), "bpe:o200k_base")
+            self.assertEqual(cf.count_tokens("hello world", path="openapi.yaml", policy=bpe_policy), 7)
             fake_enc.encode.assert_called_with("hello world", disallowed_special=())
-            self.assertEqual(cf.count_tokens("hello world", path="openapi.yaml", policy=cf.ContextBudgetPolicy(calibration_factor=1.5)), 11)
-            self.assertEqual(cf.active_counter_method(prefer_bpe=False), "weighted")
-            self.assertEqual(cf.count_tokens("x" * 28, path="openapi.yaml", prefer_bpe=False), 10)
+            self.assertEqual(
+                cf.count_tokens(
+                    "hello world",
+                    path="openapi.yaml",
+                    policy=cf.ContextBudgetPolicy(counting_method="bpe", calibration_factor=1.5),
+                ),
+                11,
+            )
+            self.assertEqual(cf.active_counter_method(bpe_policy, prefer_bpe=False), "weighted")
+            self.assertEqual(cf.count_tokens("x" * 28, path="openapi.yaml", policy=bpe_policy, prefer_bpe=False), 10)
 
         broken = types.ModuleType("tiktoken")
         broken.get_encoding = mock.MagicMock(side_effect=RuntimeError("offline"))  # type: ignore[attr-defined]
         with mock.patch.dict(sys.modules, {"tiktoken": broken}):
             cf.clear_encoder_cache()
-            self.assertEqual(cf.active_counter_method(), "weighted")
-            self.assertEqual(cf.count_tokens("x" * 28, path="openapi.yaml"), 10)
+            method, fallback, warning = cf.resolve_counter_method(bpe_policy)
+            self.assertEqual(method, "weighted")
+            self.assertEqual(fallback, "weighted")
+            self.assertIsNotNone(warning)
+            self.assertEqual(cf.active_counter_method(bpe_policy), "weighted")
+            self.assertEqual(cf.count_tokens("x" * 28, path="openapi.yaml", policy=bpe_policy), 10)
         cf.clear_encoder_cache()
 
     def test_count_file_tokens_and_excluded_paths(self) -> None:
@@ -245,6 +263,46 @@ class CatalogContextFitEvaluationTests(unittest.TestCase):
             self.assertFalse(cf.evaluate_catalog_fit(self.root, prefer_bpe=False).passed)
         finally:
             self.tel_dir.chmod(0o700)
+
+    def test_catalog_fit_respects_counting_method_and_records_bpe_fallback_warning(self) -> None:
+        from agent_os import telemetry
+
+        self._make_catalog([("alpha", ["alpha-http"], [])])
+        fake_enc = mock.MagicMock()
+        fake_enc.encode.side_effect = lambda text, disallowed_special=(): list(range(len(text)))
+        fake_tiktoken = types.ModuleType("tiktoken")
+        fake_tiktoken.get_encoding = mock.MagicMock(return_value=fake_enc)  # type: ignore[attr-defined]
+
+        # 1) Weighted policy ignores installed tiktoken completely
+        with mock.patch.dict(sys.modules, {"tiktoken": fake_tiktoken}):
+            cf.clear_encoder_cache()
+            rep_w = cf.evaluate_catalog_fit(self.root, policy=cf.ContextBudgetPolicy(counting_method="weighted"))
+            self.assertEqual(rep_w.counter_method, "weighted")
+            self.assertIsNone(rep_w.counting_method_fallback)
+            self.assertEqual(rep_w.warnings, ())
+            fake_enc.encode.assert_not_called()
+
+            # 2) BPE policy uses installed tiktoken with no fallback
+            rep_bpe = cf.evaluate_catalog_fit(self.root, policy=cf.ContextBudgetPolicy(counting_method="bpe"))
+            self.assertEqual(rep_bpe.counter_method, "bpe:o200k_base")
+            self.assertIsNone(rep_bpe.counting_method_fallback)
+            self.assertEqual(rep_bpe.warnings, ())
+            self.assertGreater(rep_bpe.services[0].service_tokens, rep_w.services[0].service_tokens)
+
+        # 3) BPE policy when tiktoken is missing records counting_method_fallback="weighted" + warning
+        broken = types.ModuleType("tiktoken")
+        broken.get_encoding = mock.MagicMock(side_effect=ImportError("no tiktoken"))  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"tiktoken": broken}):
+            cf.clear_encoder_cache()
+            rep_fb = cf.evaluate_catalog_fit(self.root, policy=cf.ContextBudgetPolicy(counting_method="bpe"))
+            self.assertEqual(rep_fb.counter_method, "weighted")
+            self.assertEqual(rep_fb.counting_method_fallback, "weighted")
+            self.assertEqual(len(rep_fb.warnings), 1)
+            self.assertIn("weighted", rep_fb.warnings[0])
+            self.assertIn("weighted", cf.render_fit_report(rep_fb))
+            last_span = telemetry.read_spans(self.tel_dir)[-1]
+            self.assertEqual(last_span["attributes"].get("agent_os.fit.counting_method_fallback"), "weighted")
+        cf.clear_encoder_cache()
 
 
 if __name__ == "__main__":
