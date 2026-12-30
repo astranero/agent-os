@@ -130,7 +130,7 @@ def extract_changed_production_lines(repo_root: Path | str, base_ref: str = "HEA
     if not ref or ref.startswith("-") or any(ch.isspace() for ch in ref):
         raise ValueError(f"invalid git base ref: {base_ref!r}")
     proc = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "diff", ref, "-U0", "--no-color"],
+        [*service_build_sandbox.SAFE_GIT_PREFIX, "-c", "core.quotepath=false", "diff", "--no-ext-diff", ref, "-U0", "--no-color"],
         cwd=str(Path(repo_root).resolve()), capture_output=True, text=True, timeout=30, check=False,
     )
     if proc.returncode != 0:
@@ -374,7 +374,7 @@ def _exec_mutation_tool(
     with tempfile.TemporaryDirectory(prefix="agent-os-mut-") as tmp:
         tmp_dir = Path(tmp).resolve()
         shadow = _make_shadow_worktree(repo, tmp_dir)
-        rep = tmp_dir / "mutation.json"
+        rep = shadow / ".agent-os-mutation.json"
         cmd = (
             [binary, "run", "--paths-to-mutate", ",".join(sorted(scoped))]
             if tool == "mutmut"

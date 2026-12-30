@@ -203,6 +203,50 @@ class MutationGateTests(unittest.TestCase):
         self.assertEqual(req_to.status, "failed")
         self.assertIn("timed out", req_to.unverified_surface or "")
 
+    def test_stryker_writes_report_inside_shadow_under_live_seatbelt_and_git_uses_safe_prefix(self) -> None:
+        ts = self._git_repo(
+            "src/pay.ts",
+            "export const ok = (n: number) => n;\n",
+            "export const ok = (n: number) => {\n  if (n <= 0) return 0;\n  return n;\n};\n",
+        )
+        # 1) extract_changed_production_lines uses hardened SAFE_GIT_PREFIX
+        seen_git: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_git(cmd: list[str], *a: object, **kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd and cmd[0] == "git":
+                seen_git.append(list(cmd))
+            return real_run(cmd, *a, **kw)
+
+        with mock.patch("agent_os.mutation_gate.subprocess.run", side_effect=spy_git):
+            mutation_gate.extract_changed_production_lines(ts, "HEAD")
+        self.assertTrue(seen_git)
+        joined = " ".join(seen_git[-1])
+        for flag in ("core.fsmonitor=false", "core.hooksPath=/dev/null", "protocol.ext.allow=never", "diff.external=", "core.sshCommand=false"):
+            self.assertIn(flag, joined)
+
+        # 2) Fake stryker writes JSON report to --jsonReporter.fileName inside shadow under live sandbox!
+        fake_stryker = self.root / "fake_stryker.py"
+        fake_stryker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "idx = sys.argv.index('--jsonReporter.fileName') + 1\n"
+            "rep = pathlib.Path(sys.argv[idx]).resolve()\n"
+            "cwd = pathlib.Path.cwd().resolve()\n"
+            "assert rep.is_relative_to(cwd), f'report {rep} outside shadow cwd {cwd}'\n"
+            "assert rep.name == '.agent-os-mutation.json', rep.name\n"
+            "payload = {'files': {'src/pay.ts': {'mutants': [{'id': 'm1', 'mutatorName': 'Eq', 'replacement': '<', 'location': {'start': {'line': 2}}, 'status': 'Killed'}]}}}\n"
+            "rep.write_text(json.dumps(payload), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        fake_stryker.chmod(0o755)
+        import shutil
+        real_which = shutil.which
+        with mock.patch("shutil.which", side_effect=lambda name: str(fake_stryker) if name == "stryker" else real_which(name)):
+            res = mutation_gate.run_mutation_gate(ts, base_ref="HEAD", tool="stryker", unsafe_no_sandbox=False)
+        self.assertEqual((res.status, res.killed, res.survived), ("passed", 1, 0), res)
+        self.assertFalse((ts / ".agent-os-mutation.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

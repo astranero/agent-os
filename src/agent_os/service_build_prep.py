@@ -146,7 +146,8 @@ def _batch_git_show(repo_root: Path, ref: str, rels: list[str]) -> dict[str, str
         raise ValueError("git cat-file path contains control character")
     stdin_bytes = ("\n".join(f"{safe_ref}:{rel}" for rel in rels) + "\n").encode("utf-8", errors="surrogateescape")
     proc = subprocess.run(
-        ["git", "cat-file", "--batch"], cwd=str(repo_root), input=stdin_bytes, capture_output=True, timeout=60, check=False,
+        [*service_build_sandbox.SAFE_GIT_PREFIX, "cat-file", "--batch"],
+        cwd=str(repo_root), input=stdin_bytes, capture_output=True, timeout=60, check=False,
     )
     return _parse_cat_file_batch(proc.stdout, rels) if proc.returncode == 0 else {}
 
@@ -446,7 +447,7 @@ def _render_untracked_diff(worktree: Path, rel: str, remaining: int) -> str:
 def git_diff_with_untracked(worktree: Path, base_ref: str, *, max_chars: int = 24_000) -> str:
     """Return `git diff <base_ref>` plus synthetic diffs for newly created untracked worktree files."""
     safe_ref = repo_guard_gates.validate_diff_base(base_ref) or "HEAD"
-    proc = git(worktree, "diff", "--no-color", safe_ref, "--")
+    proc = git(worktree, "diff", "--no-ext-diff", "--no-color", safe_ref, "--")
     chunks: list[str] = [proc.stdout] if proc.returncode == 0 and proc.stdout else []
     used = sum(len(c) for c in chunks)
     st = git(worktree, "status", "--porcelain", "-z", "-uall")

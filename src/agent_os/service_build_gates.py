@@ -244,21 +244,23 @@ def _run_context_fit_gate(ctx: GateContext) -> GateOutcome:
 
 
 def _eval_jittest_fallback(ctx: GateContext, mut_res: mutation_gate.MutationResult) -> GateOutcome:
-    jit = service_build_sandbox.run_jittest_fallback(ctx.worktree, ctx.base_ref, ctx.service, ctx.timeout_s)
+    jit = service_build_sandbox.run_jittest_fallback(
+        ctx.worktree, ctx.base_ref, ctx.service, ctx.timeout_s,
+        cancel_token=ctx.cancel_token, unsafe_no_sandbox=ctx.unsafe_no_sandbox,
+    )
+    elapsed = int(jit.get("duration_ms") or 0)
+    if jit.get("cancelled"):
+        return GateOutcome("gate.mutation", "skipped", True, duration_ms=elapsed)
     rendered = json.dumps(jit, indent=2)
     log_path = _write_log(ctx.log_dir, f"attempt{ctx.attempt}_gate_mutation.log", rendered + "\n")
-    elapsed = int(jit.get("duration_ms") or 0)
-    shortcuts = tuple(jit.get("shortcut_findings") or ())
+    shortcuts, jit_unv = tuple(jit.get("shortcut_findings") or ()), jit.get("unverified_surface")
     if shortcuts or not jit.get("passed"):
-        cat = "tampering" if shortcuts else "mutation_survived"
-        findings = shortcuts if shortcuts else tuple(jit.get("mutants") or ())
-        digest = cost_policy.build_gate_digest("gate.mutation", log_path, rendered)
-        return GateOutcome("gate.mutation", "failed", False, cat, str(log_path), digest, findings=findings, duration_ms=elapsed)
+        cat, findings = ("tampering", shortcuts) if shortcuts else ("mutation_survived", tuple(jit.get("mutants") or ()))
+        return GateOutcome("gate.mutation", "failed", False, cat, str(log_path), cost_policy.build_gate_digest("gate.mutation", log_path, rendered), findings=findings, unverified_surface=jit_unv, duration_ms=elapsed)
     if int(jit.get("mutants_tested") or 0) > 0:
-        unv = mut_res.unverified_surface or ""
-        surf = f"stryker not installed ({unv})" if "stryker" in unv else None
+        surf = service_build_sandbox.format_jittest_unverified(mut_res.unverified_surface, jit)
         return GateOutcome("gate.mutation", "passed", True, log_path=str(log_path), unverified_surface=surf, duration_ms=elapsed)
-    return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=mut_res.unverified_surface, duration_ms=elapsed)
+    return GateOutcome("gate.mutation", "unverified", True, log_path=str(log_path), unverified_surface=jit_unv or mut_res.unverified_surface, duration_ms=elapsed)
 
 
 def _should_try_jittest(res: mutation_gate.MutationResult) -> bool:
@@ -521,7 +523,9 @@ def _run_verifier_task(ctx: ReviewContext, runner: service_build_runner.BuildRun
         sp.update({
             "gen_ai.response.model": resp.usage.get("response_model"),
             "gen_ai.usage.input_tokens": resp.usage.get("input_tokens"),
+            "gen_ai.usage.non_cached_input_tokens": resp.usage.get("input_tokens"),
             "gen_ai.usage.cache_read_input_tokens": resp.usage.get("cache_read_tokens"),
+            "gen_ai.usage.cache_write_input_tokens": resp.usage.get("cache_write_tokens"),
             "gen_ai.usage.output_tokens": resp.usage.get("output_tokens"),
         })
         return _evaluate_verifier_response(sp, resp)

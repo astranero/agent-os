@@ -27,7 +27,8 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_WORKTREE_BASE = run_ledger.default_worktree_root()
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 SAFE_GIT_PREFIX: tuple[str, ...] = (
-    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
+    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.sshCommand=false",
 )
 
 

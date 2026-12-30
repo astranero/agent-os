@@ -334,7 +334,9 @@ class ServiceBuildGatesTests(unittest.TestCase):
             "class T(unittest.TestCase):\n    def test_f(self): self.assertEqual(fee(1), 1)\n",
             encoding="utf-8",
         )
-        with mock.patch("shutil.which", return_value=None):
+        import shutil
+        real_which = shutil.which
+        with mock.patch("shutil.which", side_effect=lambda name: None if name in ("mutmut", "stryker") else real_which(name)):
             mut_out = gates_mod._run_mutation_gate(self._ctx())
         self.assertEqual(mut_out.status, "failed")
         self.assertEqual(mut_out.failure_category, "tampering")
@@ -400,6 +402,80 @@ class ServiceBuildGatesTests(unittest.TestCase):
 
         pack_md = f"# Static\n{cost_policy.CACHE_BREAKPOINT}\n## Gaps\n- Missing schema for events\n"
         self.assertIn("Missing schema for events", service_build_prep.extract_context_pack_gaps(pack_md))
+
+    def test_rg_diff_verdict_and_flags_verifier_tokens_jittest_cancel_and_safe_git(self) -> None:
+        from unittest import mock
+        from agent_os import service_build_prep, service_build_sandbox, telemetry_analytics, verify_harness
+
+        # 1) eval_rg_diff_payload removes --no-security and honors `passed` & `gate.passed`
+        seen_argv: list[list[str]] = []
+
+        def _check_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            def fake_cli(_name: str, argv: list[str], *_a: object) -> tuple[str, dict[str, Any]]:
+                seen_argv.append(list(argv))
+                return "ok", {"returncode": 0, **payload}
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/repo-guard"),
+                mock.patch.object(service_build_sandbox, "run_cancellable_rg_cli", side_effect=fake_cli),
+            ):
+                return service_build_sandbox.eval_rg_diff_payload(self.repo, "HEAD", 30, None)
+
+        st1, p1 = _check_payload({"passed": False})
+        self.assertEqual((st1, p1["passed"], p1["status"]), ("ok", False, "FAIL"))
+        self.assertNotIn("--no-security", seen_argv[-1])
+        self.assertFalse(_check_payload({"gate": {"passed": False}})[1]["passed"])
+        self.assertFalse(_check_payload({"passed": True, "gate": {"passed": False}})[1]["passed"])
+        self.assertTrue(_check_payload({"passed": True, "gate": {"passed": True}})[1]["passed"])
+        self.assertFalse(_check_payload({"release_gate": {"status": "BLOCKED"}})[1]["passed"])
+        self.assertNotIn("--no-security", verify_harness.run_repo_guard.__doc__ or "")
+
+        # 2) Verifier telemetry span emits non_cached_input_tokens & cache_write_input_tokens without double-subtraction
+        class _CachedVerifier:
+            def run_coder(self, req: runner_mod.RunnerRequest) -> runner_mod.RunnerResponse:
+                raise AssertionError("unused")
+
+            def run_verifier(self, req: runner_mod.RunnerRequest) -> runner_mod.RunnerResponse:
+                return runner_mod.RunnerResponse(
+                    ok=True, returncode=0,
+                    structured_output={"verdict": "PASS", "issues": [], "tampering_checked": True, "summary": "ok"},
+                    usage={"input_tokens": 1200, "cache_read_tokens": 800, "cache_write_tokens": 300, "output_tokens": 90, "request_model": req.model},
+                )
+
+        gate_res = gates_mod.GateSuiteResult(True, None, None, (), (), {}, (), (), 1)
+        rctx = gates_mod.ReviewContext(
+            self.repo, self.repo, "BILL-1", "billing", 1, "HEAD", "# BILL-1\n", "", gate_res,
+            "claude-sonnet-5-5-medium", "claude", self.tmp / "logs",
+        )
+        rev = gates_mod.run_review_stage(rctx, _CachedVerifier())
+        self.assertTrue(rev.passed)
+        v_spans = [s for s in telemetry.read_spans() if s["attributes"].get("agent_os.stage") == "verifier"]
+        self.assertTrue(v_spans)
+        attrs = v_spans[-1]["attributes"]
+        self.assertEqual(attrs.get("gen_ai.usage.non_cached_input_tokens"), 1200)
+        self.assertEqual(attrs.get("gen_ai.usage.cache_write_input_tokens"), 300)
+        self.assertEqual(telemetry_analytics._split_input_tokens(attrs), (1200.0, 800.0, 300.0))
+
+        # 3) _eval_jittest_fallback forwards cancel_token & unsafe_no_sandbox and skips cleanly on cancel
+        tok = service_build_prep.GateCancelToken()
+        tok.cancel()
+        from agent_os import mutation_gate
+        mut_res = mutation_gate.MutationResult("unverified", "mutmut", None, 0.7, 0, 0, (), "Mutation testing (mutmut not installed)", "", 1)
+        out_cancel = gates_mod._eval_jittest_fallback(self._ctx(cancel_token=tok, unsafe_no_sandbox=True), mut_res)
+        self.assertEqual((out_cancel.status, out_cancel.passed), ("skipped", True))
+
+        # 4) service_build_prep._batch_git_show uses SAFE_GIT_PREFIX
+        seen_cat: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_cat(cmd: list[str], *a: object, **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_cat.append(list(cmd))
+            return real_run(cmd, *a, **kw)
+
+        with mock.patch("agent_os.service_build_prep.subprocess.run", side_effect=spy_cat):
+            blobs = service_build_prep._batch_git_show(self.repo, "HEAD", ["services/billing/calc.py"])
+        self.assertIn("services/billing/calc.py", blobs)
+        self.assertIn("core.sshCommand=false", " ".join(seen_cat[-1]))
+        self.assertIn("diff.external=", " ".join(seen_cat[-1]))
 
 
 if __name__ == "__main__":

@@ -31,7 +31,8 @@ from agent_os import (
 )
 
 SAFE_GIT_PREFIX: tuple[str, ...] = (
-    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
+    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.sshCommand=false",
 )
 _NPM_NO_TEST_PLACEHOLDER = "no test specified"
 
@@ -287,8 +288,19 @@ def check_worktree_file_leases(
     )
 
 
+def format_jittest_unverified(mut_unverified: str | None, jit: Mapping[str, Any]) -> str | None:
+    """Combine Stryker-missing and JiTTest sandbox unverified notices when mutants ran."""
+    parts: list[str] = []
+    if mut_unverified and "stryker" in mut_unverified:
+        parts.append(f"stryker not installed ({mut_unverified})")
+    if jit.get("unverified_surface"):
+        parts.append(str(jit["unverified_surface"]))
+    return "; ".join(parts) or None
+
+
 def run_jittest_fallback(
     worktree: Path, base_ref: str, service: str | None, timeout_s: int,
+    *, cancel_token: Any | None = None, unsafe_no_sandbox: bool = False,
 ) -> dict[str, Any]:
     """Execute built-in zero-dep JiTTest AST mutation & RLVR shortcut detector in a shadow copy."""
     test_cmd: list[str] | None = None
@@ -298,6 +310,7 @@ def run_jittest_fallback(
             test_cmd = [sys.executable, "-m", "unittest", "discover", "-s", f"services/{service}/tests", "-p", "test_*.py"]
     return jittest_gate.run_jittest_gate(
         worktree, diff_range=base_ref, test_cmd=test_cmd, timeout=min(30, max(5, int(timeout_s))),
+        service=service, cancel_token=cancel_token, unsafe_no_sandbox=unsafe_no_sandbox,
     )
 
 
@@ -372,6 +385,20 @@ def eval_rg_subgate_payload(
     return status, payload
 
 
+def _rg_diff_gate_passed(payload: Mapping[str, Any]) -> bool:
+    if int(payload.get("returncode") or 0) != 0:
+        return False
+    has_passed = payload.get("passed") is not None
+    gate = payload.get("gate")
+    has_gate = isinstance(gate, Mapping) and gate.get("passed") is not None
+    if has_passed or has_gate:
+        return (bool(payload["passed"]) if has_passed else True) and (bool(gate["passed"]) if has_gate else True)
+    rel_gate = payload.get("release_gate")
+    if isinstance(rel_gate, Mapping):
+        return str(rel_gate.get("status", "PASS")).upper() != "BLOCKED"
+    return True
+
+
 def eval_rg_diff_payload(
     worktree: Path, base_ref: str, timeout_s: int, token: Any | None,
 ) -> tuple[str, dict[str, Any]]:
@@ -380,10 +407,10 @@ def eval_rg_diff_payload(
     if not exe:
         return "unverified", {"status": "unverified", "passed": None, "unverified_surface": "repo-guard diff check (repo-guard not installed on PATH)"}
     base = repo_guard_gates.validate_diff_base(base_ref) or "HEAD"
-    argv = [exe, "check", str(worktree), "--no-sca", "--no-security", "--diff", base, "--format", "json"]
+    argv = [exe, "check", str(worktree), "--no-sca", "--diff", base, "--format", "json"]
     status, payload = run_cancellable_rg_cli("gate.repo_guard_diff", argv, worktree, timeout_s, token)
     if status == "ok":
-        gate_ok = int(payload.get("returncode") or 0) == 0 and str((payload.get("release_gate") or {}).get("status", "PASS")).upper() != "BLOCKED"
+        gate_ok = _rg_diff_gate_passed(payload)
         payload["passed"], payload["status"] = gate_ok, ("PASS" if gate_ok else "FAIL")
     return status, payload
 

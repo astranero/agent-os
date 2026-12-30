@@ -24,7 +24,8 @@ from agent_os import hook_policy, repo_guard_gates, run_ledger, telemetry
 from agent_os.paths import is_within_root
 
 SAFE_GIT_PREFIX: tuple[str, ...] = (
-    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
+    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never", "-c", "diff.external=", "-c", "core.sshCommand=false",
 )
 _MERGE_LOCK_GUARD = threading.Lock()
 _MERGE_THREAD_LOCKS: dict[str, threading.Lock] = {}

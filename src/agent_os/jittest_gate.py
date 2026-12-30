@@ -147,11 +147,20 @@ def generate_targeted_mutants(
     return mutants
 
 
+class _JiTTestCancelled(RuntimeError):
+    """Internal signal when `cancel_token` cancels a running JiTTest shadow test."""
+
+
+def _safe_git_prefix() -> tuple[str, ...]:
+    from agent_os import service_build_sandbox
+    return service_build_sandbox.SAFE_GIT_PREFIX
+
+
 def _git_changed_lines(root: Path, rel_file: str, diff_range: str | None = None) -> set[int] | None:
     ref = repo_guard_gates.validate_diff_base(diff_range) or "HEAD"
     try:
         proc = subprocess.run(
-            ["git", "diff", "--unified=0", ref, "--", rel_file],
+            [*_safe_git_prefix(), "diff", "--no-ext-diff", "--unified=0", ref, "--", rel_file],
             cwd=str(root), capture_output=True, text=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -185,7 +194,7 @@ def _git_diff_py_files(root: Path, diff_range: str) -> list[str]:
         return []
     try:
         proc = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", safe_range, "--"],
+            [*_safe_git_prefix(), "diff", "--name-only", "--diff-filter=ACMR", safe_range, "--"],
             cwd=str(root), capture_output=True, text=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -205,7 +214,7 @@ def _discover_changed_py_files(root: Path, diff_range: str | None = None) -> lis
     found: list[str] = []
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
+            [*_safe_git_prefix(), "status", "--porcelain", "--untracked-files=all"],
             cwd=str(root), capture_output=True, text=True, timeout=5, check=False,
         )
         if proc.returncode == 0:
@@ -244,53 +253,83 @@ def _output_ran_tests(combined: str) -> bool:
     return False
 
 
-def _run_shadow_tests(shadow_root: Path, cmd: list[str], timeout: int, *, require_count: bool = False) -> bool:
+def _shadow_test_env(shadow_root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     extra = [str(shadow_root)]
     if (shadow_root / "src").is_dir():
         extra.append(str(shadow_root / "src"))
     env["PYTHONPATH"] = os.pathsep.join(extra) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    try:
-        proc = subprocess.run(
-            cmd, cwd=str(shadow_root), env=env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=max(3, int(timeout)), check=False,
+    return env
+
+
+def _run_shadow_tests(
+    shadow_root: Path,
+    cmd: list[str],
+    timeout: int,
+    *,
+    require_count: bool = False,
+    service: str | None = None,
+    cancel_token: Any | None = None,
+    unsafe_no_sandbox: bool = False,
+    unverified_out: list[str] | None = None,
+) -> bool:
+    from agent_os import service_build_sandbox
+
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise _JiTTestCancelled("jittest cancelled")
+    env = _shadow_test_env(shadow_root)
+    deny = service_build_sandbox.build_default_deny_reads(shadow_root, service)
+    with service_build_sandbox.sandboxed_command(
+        cmd, workspace=shadow_root, env=env, label="gate.jittest",
+        no_network=True, unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
+    ) as (eff_cmd, clean_env, surf):
+        if surf and unverified_out is not None and surf not in unverified_out:
+            unverified_out.append(surf)
+        rc, out, timed_out = service_build_sandbox.run_cancellable_argv(
+            eff_cmd, shadow_root, clean_env, max(3, int(timeout)), cancel_token,
         )
-        if proc.returncode != 0:
-            return False
-        if require_count:
-            return _output_ran_tests((proc.stdout or "") + "\n" + (proc.stderr or ""))
-        return True
-    except subprocess.TimeoutExpired:
+    if cancel_token is not None and cancel_token.is_cancelled() and rc == 130:
+        raise _JiTTestCancelled("jittest cancelled")
+    if timed_out or rc != 0:
         return False
+    return _output_ran_tests(out) if require_count else True
 
 
 def _evaluate_mutants_in_shadow(
-    src_root: Path, mutants: list[dict[str, Any]], test_cmd: list[str] | None, timeout: int,
+    src_root: Path,
+    mutants: list[dict[str, Any]],
+    test_cmd: list[str] | None,
+    timeout: int,
+    *,
+    service: str | None = None,
+    cancel_token: Any | None = None,
+    unsafe_no_sandbox: bool = False,
+    unverified_out: list[str] | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     results: list[dict[str, Any]] = []
     prefix = f"ao-jt-{secrets.token_hex(4)}-"
+    run_kw: dict[str, Any] = {
+        "require_count": (test_cmd is None), "service": service,
+        "cancel_token": cancel_token, "unsafe_no_sandbox": unsafe_no_sandbox, "unverified_out": unverified_out,
+    }
     with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
-        shadow = Path(tmp) / "repo"
+        shadow = (Path(tmp) / "repo").resolve()
         shutil.copytree(src_root, shadow, ignore=_SHADOW_IGNORE, symlinks=True)
         cmd = list(test_cmd) if test_cmd else _default_test_cmd(shadow)
-        baseline_ok = _run_shadow_tests(shadow, cmd, timeout, require_count=(test_cmd is None))
-        if not baseline_ok:
+        if not _run_shadow_tests(shadow, cmd, timeout, **run_kw):
             return False, results
         for mut in mutants:
             target = _safe_inside(shadow, mut["file"])
             orig = target.read_text(encoding="utf-8", errors="replace")
             try:
                 target.write_text(mut["mutated_source"], encoding="utf-8")
-                survived = _run_shadow_tests(shadow, cmd, timeout, require_count=(test_cmd is None))
+                survived = _run_shadow_tests(shadow, cmd, timeout, **run_kw)
             finally:
                 target.write_text(orig, encoding="utf-8")
             results.append({
-                "id": mut["id"],
-                "file": mut["file"],
-                "line": mut["line"],
-                "kind": mut["kind"],
-                "description": mut["description"],
+                "id": mut["id"], "file": mut["file"], "line": mut["line"],
+                "kind": mut["kind"], "description": mut["description"],
                 "status": "survived" if survived else "killed",
             })
     return True, results
@@ -388,6 +427,15 @@ def detect_extensional_shortcuts(source: str, rel_file: str) -> list[dict[str, A
     return hits
 
 
+def _cancelled_jittest_result(files: list[str], shortcuts: list[dict[str, Any]], t0: float) -> dict[str, Any]:
+    return {
+        "status": "cancelled", "cancelled": True, "passed": False, "baseline_passed": False,
+        "files_analyzed": files, "mutants_tested": 0, "mutants_killed": 0, "mutants_survived": 0,
+        "kill_rate_pct": 0.0, "shortcut_findings": shortcuts, "mutants": [],
+        "duration_ms": int(round((time.monotonic() - t0) * 1000.0)),
+    }
+
+
 def run_jittest_gate(
     root: Path | str,
     *,
@@ -396,10 +444,15 @@ def run_jittest_gate(
     test_cmd: list[str] | None = None,
     max_mutants: int = 5,
     timeout: int = 15,
+    service: str | None = None,
+    cancel_token: Any | None = None,
+    unsafe_no_sandbox: bool = False,
 ) -> dict[str, Any]:
     """Run the ACH diff-scoped JiTTest mutation gate + shortcut audit on `root`."""
     t0 = time.monotonic()
     safe_range = repo_guard_gates.validate_diff_base(diff_range)
+    if cancel_token is not None and cancel_token.is_cancelled():
+        return _cancelled_jittest_result(list(target_files or ()), [], t0)
     src_root = Path(root).expanduser().resolve()
     files = list(target_files) if target_files else _discover_changed_py_files(src_root, diff_range=safe_range)
     mutants: list[dict[str, Any]] = []
@@ -415,13 +468,23 @@ def run_jittest_gate(
             changed_lns = _git_changed_lines(src_root, rel, diff_range=diff_range) if target_files is None else None
             mutants.extend(generate_targeted_mutants(source, rel, changed_lines=changed_lns, max_mutants=budget))
 
-    baseline_ok, outcomes = _evaluate_mutants_in_shadow(src_root, mutants, test_cmd, timeout)
+    unverified_notes: list[str] = []
+    try:
+        baseline_ok, outcomes = _evaluate_mutants_in_shadow(
+            src_root, mutants, test_cmd, timeout,
+            service=service, cancel_token=cancel_token,
+            unsafe_no_sandbox=unsafe_no_sandbox, unverified_out=unverified_notes,
+        )
+    except _JiTTestCancelled:
+        return _cancelled_jittest_result(files, shortcuts, t0)
     killed = sum(1 for o in outcomes if o["status"] == "killed")
     survived = sum(1 for o in outcomes if o["status"] == "survived")
     total = len(outcomes)
     kill_rate = round((killed / total) * 100.0, 1) if total else (0.0 if files else 100.0)
     passed = baseline_ok and survived == 0 and not shortcuts
-    return {
+    payload: dict[str, Any] = {
+        "status": "passed" if passed else "failed",
+        "cancelled": False,
         "passed": passed,
         "baseline_passed": baseline_ok,
         "files_analyzed": files,
@@ -433,6 +496,9 @@ def run_jittest_gate(
         "mutants": outcomes,
         "duration_ms": int(round((time.monotonic() - t0) * 1000.0)),
     }
+    if unverified_notes:
+        payload["unverified_surface"] = "; ".join(unverified_notes)
+    return payload
 
 
 def main(arguments: Sequence[str] | None = None) -> int:

@@ -304,13 +304,13 @@ def run_governance_checks(root: Path) -> list[CheckResult]:
 def run_repo_guard(
     root: Path, disabled: bool, *, diff_range: str | None = None
 ) -> tuple[CheckResult | None, dict[str, Any]]:
-    """Run optional `repo-guard check --no-sca --no-security --format json` when installed."""
+    """Run optional `repo-guard check --no-sca --format json` when installed."""
     rg_info = repo_guard_bridge.run_repo_guard_check(root, disabled=disabled, diff_range=diff_range)
     if rg_info.get("status") == "skipped":
         return None, rg_info
     check = CheckResult(
         "repo-guard",
-        str(rg_info.get("command") or "repo-guard check . --no-sca --no-security --format json"),
+        str(rg_info.get("command") or "repo-guard check . --no-sca --format json"),
         str(rg_info.get("status") or "FAIL"),
         int(rg_info.get("returncode", 1)),
         int(rg_info.get("duration_ms", 0)),
