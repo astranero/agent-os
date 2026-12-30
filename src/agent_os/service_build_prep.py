@@ -414,7 +414,7 @@ def exec_test_command(
     for env_ov, argv in steps:
         raw_env = _test_cmd_env(cwd, env_ov)
         with service_build_sandbox.sandboxed_command(
-            argv, workspace=cwd, env=raw_env, label="Test gate", no_network=True,
+            argv, workspace=cwd, env=raw_env, label="Test gate", no_network=True, allow_loopback=True,
             unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
         ) as (eff_argv, clean_env, surf):
             if surf and unverified_out is not None and surf not in unverified_out:

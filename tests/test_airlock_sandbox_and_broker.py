@@ -438,6 +438,28 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
                 )
                 self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "ok"), proc.stderr)
 
+                lb_prof = sb.render_seatbelt_profile(ws, td, no_network=True, allow_loopback=True)
+                self.assertIn('(allow network-bind (local ip "localhost:*"))', lb_prof)
+                lb_code = (
+                    "import socket, threading, urllib.request; from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+                    "class H(BaseHTTPRequestHandler):\n"
+                    "    def log_message(self, *a): pass\n"
+                    "    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'LOOPBACK_OK')\n"
+                    "s = ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
+                    "threading.Thread(target=s.serve_forever, daemon=True).start()\n"
+                    "print(urllib.request.urlopen(f'http://127.0.0.1:{s.server_address[1]}', timeout=3).read().decode())\n"
+                    "s.shutdown(); s.server_close()\n"
+                    "try:\n"
+                    "    socket.create_connection(('1.1.1.1', 80), timeout=1)\n"
+                    "    print('EXT_ALLOWED')\n"
+                    "except OSError:\n"
+                    "    print('EXT_BLOCKED')\n"
+                )
+                proc_lb = sb.run_in_sandbox([sys.executable, "-c", lb_code], workspace=ws, tmp_dir=td, no_network=True, allow_loopback=True)
+                self.assertEqual(proc_lb.returncode, 0, proc_lb.stderr)
+                self.assertIn("LOOPBACK_OK", proc_lb.stdout)
+                self.assertIn("EXT_BLOCKED", proc_lb.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

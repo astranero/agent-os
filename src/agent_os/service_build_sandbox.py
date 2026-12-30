@@ -117,6 +117,7 @@ def sandboxed_command(
     env: Mapping[str, str],
     label: str,
     no_network: bool = True,
+    allow_loopback: bool = False,
     unsafe_no_sandbox: bool = False,
     extra_deny_reads: Sequence[Path | str] = (),
     extra_allow_reads: Sequence[Path | str] = (),
@@ -147,13 +148,14 @@ def sandboxed_command(
                 sbpl = airlock_sandbox.render_seatbelt_profile(
                     workspace, tmp_dir, extra_deny_reads=deny_paths,
                     extra_allow_reads=extra_allow_reads, extra_allow_writes=extra_allow_writes,
-                    extra_deny_writes=deny_writes, readonly_workspace=readonly_workspace, no_network=no_network,
+                    extra_deny_writes=deny_writes, readonly_workspace=readonly_workspace,
+                    no_network=no_network, allow_loopback=allow_loopback,
                 )
                 profile_file = tmp_dir / "airlock.sb"
                 profile_file.write_text(sbpl, encoding="utf-8")
             argv = airlock_sandbox.build_sandbox_command(
                 command, workspace=workspace, tmp_dir=tmp_dir, backend=backend, profile_path=profile_file,
-                no_network=no_network, extra_deny_reads=deny_paths,
+                no_network=no_network, allow_loopback=allow_loopback, extra_deny_reads=deny_paths,
                 extra_allow_reads=extra_allow_reads, extra_allow_writes=extra_allow_writes,
                 extra_deny_writes=deny_writes, readonly_workspace=readonly_workspace,
             )

@@ -92,6 +92,7 @@ class SandboxOptions:
     extra_allow_writes: tuple[Path, ...] = ()
     extra_deny_writes: tuple[Path, ...] = ()
     readonly_workspace: bool = False
+    allow_loopback: bool = False
     allow_unsafe_fallback: bool = False
 
 
@@ -261,6 +262,7 @@ def render_seatbelt_profile(
     extra_deny_writes: Sequence[Path | str] = (),
     readonly_workspace: bool = False,
     no_network: bool = False,
+    allow_loopback: bool = False,
     broker_port: int | None = None,
 ) -> str:
     """Generate a strict macOS Seatbelt SBPL capability profile."""
@@ -293,7 +295,12 @@ def render_seatbelt_profile(
         lines.append("(deny network-outbound)")
         lines.append("(deny network-inbound)")
         lines.append("(deny network-bind)")
-        if broker_port is not None:
+        if allow_loopback:
+            lines.append(";; Permit localhost-only loopback for isolated service unit/holdout tests")
+            lines.append('(allow network-bind (local ip "localhost:*"))')
+            lines.append('(allow network-inbound (local ip "localhost:*"))')
+            lines.append('(allow network-outbound (remote ip "localhost:*"))')
+        elif broker_port is not None:
             lines.append(f'(allow network-outbound (remote ip "localhost:{int(broker_port)}"))')
     return "\n".join(lines) + "\n"
 
@@ -497,6 +504,7 @@ def _sandbox_opts_from_extra(workspace: Path, tmp_dir: Path, backend: str, extra
         extra_allow_writes=_path_tuple(extra.get("extra_allow_writes")),
         extra_deny_writes=_path_tuple(extra.get("extra_deny_writes")),
         readonly_workspace=bool(extra.get("readonly_workspace", False)),
+        allow_loopback=bool(extra.get("allow_loopback", False)),
     )
 
 
@@ -534,6 +542,7 @@ def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[st
         extra_deny_writes=_path_tuple(options.get("extra_deny_writes")),
         readonly_workspace=bool(options.get("readonly_workspace", False)),
         no_network=bool(options.get("no_network", False)),
+        allow_loopback=bool(options.get("allow_loopback", False)),
         broker_port=int(broker_port) if broker_port is not None else None,
     )
     fd, raw_path = tempfile.mkstemp(prefix="airlock-", suffix=".sb", dir=tempfile.gettempdir())
