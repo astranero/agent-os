@@ -48,6 +48,7 @@ DEFAULT_DENY_HOME_RELS: tuple[str, ...] = (
 )
 MIN_NONO_VERSION: tuple[int, int, int] = (0, 55, 0)
 _SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
+_BWRAP_PROBE_CACHE: dict[str, bool] = {}
 DEFAULT_DENY_ABS_PATHS: tuple[str, ...] = (
     "/etc/shadow", "/etc/master.passwd", "/Library/Keychains",
 )
@@ -111,20 +112,50 @@ def is_nono_supported(binary: str | None = None) -> bool:
     return ver is not None and ver >= MIN_NONO_VERSION
 
 
+def reset_sandbox_probe_cache() -> None:
+    """Clear cached kernel-sandbox runtime probes (primarily for tests)."""
+    _BWRAP_PROBE_CACHE.clear()
+
+
+def probe_bwrap_usable(binary: str = "bwrap") -> bool:
+    """Return True iff `bwrap` can create user/mount/net namespaces on this kernel."""
+    cached = _BWRAP_PROBE_CACHE.get(binary)
+    if cached is not None:
+        return cached
+    true_bin = "/bin/true" if Path("/bin/true").exists() else ("/usr/bin/true" if Path("/usr/bin/true").exists() else "true")
+    argv = [
+        binary, "--ro-bind", "/", "/", "--tmpfs", "/tmp",
+        "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--", true_bin,
+    ]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=5.0, check=False)
+        ok = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _BWRAP_PROBE_CACHE[binary] = ok
+    return ok
+
+
+def is_bwrap_supported(binary: str | None = None) -> bool:
+    """Return True iff `bwrap` is installed AND permitted to create user/mount/net namespaces."""
+    exe = binary or shutil.which("bwrap")
+    return bool(exe) and probe_bwrap_usable(exe)
+
+
 def resolve_backend(requested: str = "auto") -> str | None:
-    """Select an available OS kernel sandbox backend (`seatbelt`, `nono >= 0.55`, or `bwrap`)."""
+    """Select an available OS kernel sandbox backend (`seatbelt`, `nono >= 0.55`, or usable `bwrap`)."""
     choice = requested.strip().lower()
     if choice == "seatbelt":
         return "seatbelt" if (sys.platform == "darwin" and shutil.which("sandbox-exec")) else None
     if choice == "nono":
         return "nono" if is_nono_supported() else None
     if choice == "bwrap":
-        return "bwrap" if shutil.which("bwrap") else None
+        return "bwrap" if is_bwrap_supported() else None
     if sys.platform == "darwin" and shutil.which("sandbox-exec"):
         return "seatbelt"
     if is_nono_supported():
         return "nono"
-    if shutil.which("bwrap"):
+    if is_bwrap_supported():
         return "bwrap"
     return None
 
@@ -316,28 +347,47 @@ def _append_bwrap_mask(cmd: list[str], pstr: str) -> None:
         cmd.extend(["--ro-bind", "/dev/null", pstr])
 
 
-def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
-    ws = str(opts.workspace.resolve())
-    td = str(opts.tmp_dir.resolve())
-    cmd = [
-        "bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp",
-        "--bind", ws, ws, "--bind", td, td, "--dev", "/dev", "--proc", "/proc",
-    ]
+def _bwrap_rw_binds(ws_path: Path, td_path: Path) -> list[str]:
+    if ws_path == td_path or ws_path.is_relative_to(td_path):
+        return ["--bind", str(td_path), str(td_path)]
+    if td_path.is_relative_to(ws_path):
+        return ["--bind", str(ws_path), str(ws_path)]
+    return ["--bind", str(ws_path), str(ws_path), "--bind", str(td_path), str(td_path)]
+
+
+def _is_hidden_by_tmpfs(target: Path, exposed_roots: Sequence[Path]) -> bool:
+    tmp_root = Path("/tmp")
+    return target.is_relative_to(tmp_root) and not any(target == r or target.is_relative_to(r) for r in exposed_roots)
+
+
+def _append_bwrap_denies(cmd: list[str], extra_deny_reads: Sequence[Path], exposed: Sequence[Path]) -> None:
     for mask_dir in ("/run/dbus", "/run/user"):
         if Path(mask_dir).exists():
             cmd.extend(["--tmpfs", mask_dir])
     for sock in _linux_deny_unix_sockets():
         _append_bwrap_mask(cmd, sock)
-    for pstr in _all_deny_paths(opts.extra_deny_reads):
-        _append_bwrap_mask(cmd, pstr)
-    for rpath in opts.extra_allow_reads:
-        rp = Path(rpath).expanduser().resolve()
-        if rp.exists():
-            cmd.extend(["--ro-bind", str(rp), str(rp)])
-    for wpath in opts.extra_allow_writes:
-        wp = Path(wpath).expanduser().resolve()
-        if wp.exists():
-            cmd.extend(["--bind", str(wp), str(wp)])
+    for pstr in _all_deny_paths(extra_deny_reads):
+        if not _is_hidden_by_tmpfs(Path(pstr), exposed):
+            _append_bwrap_mask(cmd, pstr)
+
+
+def _append_bwrap_allows(cmd: list[str], flag: str, paths_in: Sequence[Path]) -> None:
+    for item in paths_in:
+        if item.exists():
+            cmd.extend([flag, str(item), str(item)])
+
+
+def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
+    ws_path, td_path = opts.workspace.resolve(), opts.tmp_dir.resolve()
+    cmd = [
+        "bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp",
+        *_bwrap_rw_binds(ws_path, td_path), "--dev", "/dev", "--proc", "/proc", "--chdir", str(ws_path),
+    ]
+    allow_reads = [Path(r).expanduser().resolve() for r in opts.extra_allow_reads]
+    allow_writes = [Path(w).expanduser().resolve() for w in opts.extra_allow_writes]
+    _append_bwrap_denies(cmd, opts.extra_deny_reads, (ws_path, td_path, *allow_reads, *allow_writes))
+    _append_bwrap_allows(cmd, "--ro-bind", allow_reads)
+    _append_bwrap_allows(cmd, "--bind", allow_writes)
     if opts.broker_socket is not None and opts.broker_socket.exists():
         sock_s = str(opts.broker_socket.resolve())
         cmd.extend(["--bind", sock_s, sock_s])
@@ -408,7 +458,7 @@ def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[st
 
 def _select_run_backend(req_backend: str, workspace: Path, extra_deny: tuple[Path, ...]) -> str | None:
     backend = resolve_backend(req_backend)
-    if req_backend == "auto" and backend == "nono" and _workspace_denied_subpaths(workspace.resolve(), extra_deny) and shutil.which("bwrap"):
+    if req_backend == "auto" and backend == "nono" and _workspace_denied_subpaths(workspace.resolve(), extra_deny) and is_bwrap_supported():
         return "bwrap"
     return backend
 

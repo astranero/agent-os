@@ -232,11 +232,12 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
             self.assertNotIn(str(sibling), nono_cmd)
             self.assertIn(str(ws / "services" / "billing"), nono_cmd)
 
-            # nono < 0.55.0 (CVE-2026-47128) is refused and auto falls back to bwrap
+            # nono < 0.55.0 (CVE-2026-47128) is refused and auto falls back to usable bwrap
             with (
                 mock.patch.object(sys, "platform", "linux"),
                 mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("nono", "bwrap") else None),
                 mock.patch.object(sb, "probe_nono_version", return_value=(0, 54, 9)),
+                mock.patch.object(sb, "probe_bwrap_usable", return_value=True),
             ):
                 self.assertEqual(sb.resolve_backend("auto"), "bwrap")
                 self.assertIsNone(sb.resolve_backend("nono"))
@@ -248,9 +249,47 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
                 mock.patch.object(sys, "platform", "linux"),
                 mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("nono", "bwrap") else None),
                 mock.patch.object(sb, "probe_nono_version", return_value=(0, 55, 0)),
+                mock.patch.object(sb, "probe_bwrap_usable", return_value=True),
             ):
                 self.assertEqual(sb.resolve_backend("auto"), "nono")
                 self.assertEqual(sb.resolve_backend("nono"), "nono")
+
+    def test_bwrap_userns_restriction_falls_back_cleanly_and_records_unverified(self) -> None:
+        from unittest import mock
+        from agent_os import airlock_sandbox as sb, service_build_sandbox as sbs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "workspace"
+            ws.mkdir()
+            # When ws is inside tmp_dir (like holdout overlay), bwrap binds tmp_dir once and --chdir ws
+            nested_cmd = sb.build_sandbox_command(["echo", "ok"], workspace=ws, tmp_dir=root, backend="bwrap")
+            self.assertEqual(nested_cmd.count("--bind"), 1)
+            self.assertIn("--chdir", nested_cmd)
+            self.assertEqual(nested_cmd[nested_cmd.index("--chdir") + 1], str(ws))
+
+            # Ubuntu 24.04 AppArmor unprivileged_userns=1: bwrap binary exists, probe returns False
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/bwrap" if b == "bwrap" else None),
+                mock.patch.object(sb, "probe_bwrap_usable", return_value=False),
+            ):
+                self.assertIsNone(sb.resolve_backend("auto"))
+                self.assertIsNone(sb.resolve_backend("bwrap"))
+                with self.assertRaises(sb.AirlockUnavailableError):
+                    sb.run_in_sandbox([sys.executable, "-c", "print('x')"], workspace=ws, tmp_dir=root)
+                proc = sb.run_in_sandbox(
+                    [sys.executable, "-c", "import os; print(os.environ.get('AWS_SECRET_ACCESS_KEY', 'CLEAN'))"],
+                    workspace=ws, tmp_dir=root,
+                    env={**os.environ, "AWS_SECRET_ACCESS_KEY": "must-strip"},
+                    allow_unsafe_fallback=True,
+                )
+                self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "CLEAN"))
+                with sbs.sandboxed_command(
+                    [sys.executable, "-c", "print('ok')"], workspace=ws, env=os.environ, label="gate.tests",
+                ) as (argv, _clean_env, unverified):
+                    self.assertEqual(argv[0], sys.executable)
+                    self.assertIn("no OS sandbox backend available", unverified or "")
 
 
 if __name__ == "__main__":

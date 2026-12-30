@@ -100,7 +100,7 @@ def _resolve_sandbox_backend(workspace: Path, deny_paths: tuple[Path, ...]) -> s
     if backend != "nono":
         return backend
     ws = workspace.resolve()
-    if any(p.resolve().is_relative_to(ws) for p in deny_paths) and shutil.which("bwrap"):
+    if any(p.resolve().is_relative_to(ws) for p in deny_paths) and airlock_sandbox.is_bwrap_supported():
         return "bwrap"
     return backend
 
