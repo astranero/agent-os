@@ -20,18 +20,19 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from agent_os import paths, service_catalog, telemetry, yaml_fast
+from agent_os import repo_guard_gates, service_catalog, service_integrate_spec as spec, telemetry
 
-OTEL_LGTM_OVERLAY = {
-    "services": {
-        "otel-lgtm": {"image": "grafana/docker-otel-lgtm:latest", "ports": ["3000:3000", "4317:4317", "4318:4318"]}
-    }
-}
-COMPOSE_CANDIDATES = ("compose.yaml", "compose.yml", "docker-compose.yml")
+OTEL_LGTM_IMAGE = spec.OTEL_LGTM_IMAGE
+OTEL_LGTM_OVERLAY = spec.OTEL_LGTM_OVERLAY
+PINNED_SCHEMATHESIS = spec.PINNED_SCHEMATHESIS
+PINNED_ARAZZO_RUNNER = spec.PINNED_ARAZZO_RUNNER
+DEFAULT_SCHEMATHESIS_ARGS = spec.DEFAULT_SCHEMATHESIS_ARGS
+COMPOSE_CANDIDATES = spec.COMPOSE_CANDIDATES
+IntegrationError = spec.IntegrationError
+_compose_urls = spec.compose_urls
+_find_compose = spec.find_compose
 
-
-class IntegrationError(RuntimeError):
-    """Raised when integration prerequisites cannot be loaded or validated."""
+_UNSUPPORTED_RG_MARKERS = ("unknown command", "unrecognized arguments", "no such option", "invalid choice")
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class IntegrationReceipt:
 CommandRunner = Callable[[list[str], Path, dict[str, str], float], CommandResult]
 WhichFn = Callable[[str], str | None]
 HealthProbeFn = Callable[[str, float], bool]
+FeatureDetectFn = Callable[[str, Path], Mapping[str, bool]]
 
 
 @dataclass(frozen=True)
@@ -82,10 +84,14 @@ class IntegrationOptions:
     health_url: str | None = None
     service_urls: Mapping[str, str] | None = None
     compose_file: Path | str | None = None
+    auth_header_env: str | Mapping[str, str] | None = None
+    schemathesis_args: Sequence[str] | Mapping[str, Sequence[str]] | None = None
+    state_reset_cmd: Sequence[str] | None = None
     runner: CommandRunner | None = None
     which: WhichFn | None = None
     health_probe: HealthProbeFn | None = None
     popen: Callable[..., Any] | None = None
+    detect_features: FeatureDetectFn | None = None
 
 
 @dataclass(frozen=True)
@@ -103,13 +109,13 @@ class _BootState:
 
 
 @dataclass(frozen=True)
-class _SpecStage:
-    name: str
-    span_name: str
-    items: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...]
-    empty_msg: str
-    missing_msg: str
-    fail_type: str
+class _Plan:
+    topology: str
+    compose_path: Path | None
+    st_spec: spec.SpecStage
+    ar_spec: spec.SpecStage
+    svc_count: int
+    protocol_unverified: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,8 @@ class _ExecCtx:
     which: WhichFn
     probe: HealthProbeFn
     popen: Callable[..., Any]
+    detect_features: FeatureDetectFn | None = None
+    is_default_runner: bool = False
 
 
 def _ms(start: float) -> int:
@@ -182,110 +190,24 @@ def _invoke(ctx: _ExecCtx, cmd: Sequence[str], fail_cat: str, timeout_s: float |
     return _CmdOutcome(res, "" if res.returncode == 0 else fail_cat)
 
 
-def _valid_port(raw: str) -> str:
-    head = raw.strip().split("-", 1)[0]
-    return head if head.isdigit() and 1 <= int(head) <= 65535 else ""
-
-
-def _parse_port_entry(entry: Any) -> str:
-    if isinstance(entry, dict):
-        return _valid_port(str(entry.get("published", "")))
-    text = str(entry).strip().split("/", 1)[0]
-    return _valid_port(text.rsplit(":", 2)[-2]) if ":" in text else ""
-
-
-def _first_host_port(cfg: Any) -> str:
-    ports = cfg.get("ports") if isinstance(cfg, dict) else None
-    return next((p for e in ports if (p := _parse_port_entry(e))), "") if isinstance(ports, list) else ""
-
-
-def _base_url_from_health(health_url: str | None) -> str:
-    p = urlsplit(health_url or "")
-    return f"{p.scheme}://{p.netloc}" if p.scheme in ("http", "https") and p.netloc else "http://127.0.0.1:8000"
-
-
-def _compose_urls(compose_path: Path | None) -> dict[str, str]:
-    if compose_path is None or not compose_path.is_file():
-        return {}
-    try:
-        data = yaml_fast.load_single(compose_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return {}
-    svcs = data.get("services") if isinstance(data, dict) else None
-    if not isinstance(svcs, dict):
-        return {}
-    return {str(k): f"http://127.0.0.1:{p}" for k, v in svcs.items() if (p := _first_host_port(v))}
-
-
-def _arazzo_cmd(which: WhichFn, flow: Path) -> tuple[str, ...]:
-    for tool, args in (
-        ("arazzo-cli", ("run", str(flow))), ("respect", (str(flow), "--coverage")),
-        ("redocly", ("respect", str(flow), "--coverage")), ("uvx", ("arazzo-runner", "run", str(flow))),
-    ):
-        if (binary := which(tool)):
-            return (binary, *args)
-    return ()
-
-
-def _build_schemathesis_spec(
-    ctx: _ExecCtx, index: service_catalog.CatalogIndex, url_map: Mapping[str, str], fallback: str
-) -> _SpecStage:
-    prefix = (b,) if (b := ctx.which("schemathesis")) else ((u, "schemathesis") if (u := ctx.which("uvx")) else ())
-    items = []
-    for name, api in sorted(index.apis.items()):
-        if api.api_type.lower() == "openapi" and api.definition_path is not None:
-            svc = api.provider or name
-            url = url_map.get(svc) or url_map.get(name) or fallback
-            cmd = (*prefix, "run", str(api.definition_path), "--url", url) if prefix else ()
-            items.append((svc, cmd, {"service": svc, "api": name}))
-    return _SpecStage(
-        "schemathesis", "integrate.schemathesis", tuple(items),
-        "no OpenAPI contracts", "schemathesis: schemathesis/uvx not on PATH", "SchemathesisFailed",
-    )
-
-
-def _build_arazzo_spec(ctx: _ExecCtx) -> _SpecStage:
-    flows_dir = ctx.root / "flows"
-    flows = sorted({*flows_dir.glob("*.arazzo.yaml"), *flows_dir.glob("*.arazzo.yml")}) if flows_dir.is_dir() else []
-    for flow in flows:
-        if not paths.is_within_root(flow, ctx.root):
-            raise IntegrationError(f"Arazzo flow escapes repository root: {flow}")
-    items = tuple((f.name, _arazzo_cmd(ctx.which, f), {"flow": f.name}) for f in flows)
-    return _SpecStage(
-        "arazzo", "integrate.arazzo", items,
-        "no flows/*.arazzo.yaml files", "arazzo: no Arazzo 1.1.0 CLI runner on PATH", "ArazzoFailed",
-    )
-
-
-def _find_compose(root: Path, explicit: Path | str | None) -> Path | None:
-    if explicit is not None:
-        raw = Path(explicit)
-        if not raw.is_absolute():
-            candidate = (root / raw).resolve()
-            if not paths.is_within_root(candidate, root):
-                raise IntegrationError(f"compose_file escapes repository root: {explicit}")
-            return candidate if candidate.is_file() else None
-        resolved = raw.resolve()
-        return resolved if resolved.is_file() else None
-    for name in COMPOSE_CANDIDATES:
-        candidate = (root / name).resolve()
-        if candidate.is_file() and paths.is_within_root(candidate, root):
-            return candidate
-    return None
-
-
-def _load_plan(ctx: _ExecCtx, opts: IntegrationOptions) -> tuple[str, Path | None, _SpecStage, _SpecStage, int]:
+def _load_plan(ctx: _ExecCtx, opts: IntegrationOptions) -> _Plan:
     try:
         index = service_catalog.build_index(service_catalog.load_catalog(ctx.root))
     except service_catalog.CatalogError as exc:
         raise IntegrationError(str(exc)) from exc
     has_micro = any(s.topology == "microservices" for s in (*index.systems.values(), *index.services.values()))
     topology = "microservices" if has_micro else "modular-monolith"
-    compose_path = _find_compose(ctx.root, opts.compose_file) if topology == "microservices" else None
-    url_map = {**_compose_urls(compose_path), **(dict(opts.service_urls) if opts.service_urls else {})}
-    fallback = _base_url_from_health(opts.health_url)
-    st_spec = _build_schemathesis_spec(ctx, index, url_map, fallback)
-    return topology, compose_path, st_spec, _build_arazzo_spec(ctx), len(index.services)
+    compose_path = spec.find_compose(ctx.root, opts.compose_file) if topology == "microservices" else None
+    url_map = {**spec.compose_urls(compose_path), **(dict(opts.service_urls) if opts.service_urls else {})}
+    fallback = spec.base_url_from_health(opts.health_url)
+    st_spec = spec.build_schemathesis_spec(
+        ctx.which, index, url_map, fallback,
+        auth_header_env=opts.auth_header_env, schemathesis_args=opts.schemathesis_args,
+    )
+    return _Plan(
+        topology, compose_path, st_spec, spec.build_arazzo_spec(ctx.root, ctx.which),
+        len(index.services), spec.find_unverified_protocol_apis(index),
+    )
 
 
 def _boot_microservices(ctx: _ExecCtx, compose_path: Path | None, otel_lgtm: bool, state: _BootState) -> None:
@@ -334,6 +256,16 @@ def _probe_monolith(ctx: _ExecCtx, opts: IntegrationOptions, proc: Any) -> tuple
     return False, "timeout", f"unhealthy: {opts.health_url}"
 
 
+def _spawn_monolith(ctx: _ExecCtx, cmd_t: tuple[str, ...]) -> Any:
+    popen_kw: dict[str, Any] = {
+        "cwd": str(ctx.root), "env": _stage_env(ctx.otel_lgtm),
+        "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+    }
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    return ctx.popen(list(cmd_t), **popen_kw)
+
+
 def _boot_monolith(ctx: _ExecCtx, opts: IntegrationOptions, state: _BootState) -> None:
     start = time.monotonic()
     with telemetry.span("integrate.compose_up") as sp:
@@ -344,10 +276,7 @@ def _boot_monolith(ctx: _ExecCtx, opts: IntegrationOptions, state: _BootState) -
         cmd_t = tuple(str(c) for c in opts.inprocess_cmd) if opts.inprocess_cmd else ()
         if opts.inprocess_cmd:
             try:
-                state.proc = ctx.popen(
-                    list(cmd_t), cwd=str(ctx.root), env=_stage_env(ctx.otel_lgtm),
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
+                state.proc = _spawn_monolith(ctx, cmd_t)
             except OSError as exc:
                 sp.fail("infra", error_type=type(exc).__name__, message=str(exc))
                 state.stage = StageResult("compose_up", "failed", cmd_t, 1, _ms(start), str(exc), "infra")
@@ -367,31 +296,42 @@ def _boot_monolith(ctx: _ExecCtx, opts: IntegrationOptions, state: _BootState) -
         state.stage = StageResult("compose_up", "passed", cmd_t, 0, _ms(start), "monolith ready")
 
 
-def _run_spec_stage(ctx: _ExecCtx, spec: _SpecStage, ready: bool) -> tuple[StageResult, list[str]]:
+def _run_spec_stage(ctx: _ExecCtx, st: spec.SpecStage, ready: bool) -> tuple[StageResult, list[str]]:
     start = time.monotonic()
-    with telemetry.span(spec.span_name) as sp:
-        if not spec.items:
-            return StageResult(spec.name, "skipped", summary=spec.empty_msg), []
-        if not ready or not spec.items[0][1]:
-            msg = f"{spec.name}: runtime not started" if not ready else spec.missing_msg
-            return StageResult(spec.name, "unverified", summary=msg), [msg]
+    with telemetry.span(st.span_name) as sp:
+        if not st.items:
+            return StageResult(st.name, "skipped", summary=st.empty_msg), []
+        if not ready or not st.items[0][1]:
+            msg = f"{st.name}: runtime not started" if not ready else st.missing_msg
+            return StageResult(st.name, "unverified", summary=msg), [msg]
         details, last_cmd, first_fail = [], (), None
-        for label, cmd, meta in spec.items:
-            last_cmd = cmd
+        for label, cmd, meta in st.items:
+            safe_cmd = spec.redact_command(cmd)
+            last_cmd = safe_cmd
             out = _invoke(ctx, cmd, "contract_break")
             failed = bool(out.failure_category)
             details.append({**meta, "returncode": out.result.returncode, "passed": not failed})
             if failed and first_fail is None:
-                msg = (out.result.stderr or out.result.stdout or f"exit {out.result.returncode}").strip()[:300]
-                first_fail = (label, cmd, out.result.returncode, msg, out.failure_category)
+                raw_msg = (out.result.stderr or out.result.stdout or f"exit {out.result.returncode}").strip()
+                first_fail = (label, safe_cmd, out.result.returncode, telemetry.redact_secrets(raw_msg)[:300], out.failure_category)
         if first_fail is not None:
             label, cmd, rc, msg, cat = first_fail
-            sp.fail(cat, error_type=spec.fail_type, message=f"{label}: {msg}")
-            return StageResult(spec.name, "failed", cmd, rc, _ms(start), msg, cat, tuple(details)), []
-        ok = StageResult(
-            spec.name, "passed", last_cmd, 0, _ms(start), f"{len(spec.items)} verified", details=tuple(details)
-        )
+            sp.fail(cat, error_type=st.fail_type, message=f"{label}: {msg}")
+            return StageResult(st.name, "failed", cmd, rc, _ms(start), msg, cat, tuple(details)), []
+        ok = StageResult(st.name, "passed", last_cmd, 0, _ms(start), f"{len(st.items)} verified", details=tuple(details))
         return ok, []
+
+
+def _run_state_reset(ctx: _ExecCtx, reset_cmd: Sequence[str]) -> StageResult:
+    start = time.monotonic()
+    cmd_t = tuple(str(c) for c in reset_cmd)
+    with telemetry.span("integrate.state_reset") as sp:
+        out = _invoke(ctx, cmd_t, "infra")
+        if out.failure_category:
+            msg = telemetry.redact_secrets((out.result.stderr or out.result.stdout or f"exit {out.result.returncode}").strip())[:300]
+            sp.fail(out.failure_category, error_type="StateResetFailed", message=msg)
+            return StageResult("state_reset", "failed", spec.redact_command(cmd_t), out.result.returncode, _ms(start), msg, out.failure_category)
+        return StageResult("state_reset", "passed", spec.redact_command(cmd_t), 0, _ms(start), "state reset ok")
 
 
 def _parse_rg_json(stdout: str) -> dict[str, Any] | None:
@@ -420,26 +360,36 @@ def _classify_rg_failure(is_contracts: bool, parsed: Mapping[str, Any] | None) -
     raw_f = parsed.get("findings") if isinstance(parsed, Mapping) else None
     findings = raw_f if isinstance(raw_f, list) else []
     cats = " ".join(str(f.get("category") or "").lower() for f in findings if isinstance(f, dict))
-    cat_map = (
-        ("contract", "contract_break"), ("boundary", "boundary"),
-        ("tamper", "tampering"), ("test_integrity", "tampering"),
-    )
+    cat_map = (("contract", "contract_break"), ("boundary", "boundary"), ("tamper", "tampering"), ("test_integrity", "tampering"))
     return next((cat for needle, cat in cat_map if needle in cats), "infra")
 
 
 def _rg_fail_info(
     is_contracts: bool, cmd: tuple[str, ...], out: _CmdOutcome, parsed: dict[str, Any] | None
 ) -> tuple[tuple[str, ...], int, str, str]:
-    if out.failure_category == "timeout":
-        final_cat = "timeout"
-    else:
-        final_cat = "infra" if parsed is None else _classify_rg_failure(is_contracts, parsed)
+    final_cat = "timeout" if out.failure_category == "timeout" else ("infra" if parsed is None else _classify_rg_failure(is_contracts, parsed))
     default_msg = (
         f"repo-guard {cmd[1]} emitted invalid JSON"
         if parsed is None and not out.failure_category
         else f"repo-guard {cmd[1]} failed (exit {out.result.returncode})"
     )
     return cmd, out.result.returncode or 1, (out.result.stderr or default_msg).strip()[:300], final_cat
+
+
+def _supports_rg_contracts(ctx: _ExecCtx, rg_bin: str) -> bool | None:
+    if ctx.detect_features is not None:
+        return bool(ctx.detect_features(rg_bin, ctx.root).get("contracts_catalog", False))
+    if ctx.is_default_runner:
+        feats = repo_guard_gates.detect_repo_guard_features(rg_bin, cwd=ctx.root, timeout_s=min(10, int(ctx.timeout_s)))
+        return bool(feats.get("contracts_catalog", False))
+    return None
+
+
+def _is_unsupported_contracts_output(out: _CmdOutcome) -> bool:
+    if not out.failure_category:
+        return False
+    combined = f"{out.result.stdout}\n{out.result.stderr}".lower()
+    return any(marker in combined for marker in _UNSUPPORTED_RG_MARKERS)
 
 
 def _run_repo_guard(ctx: _ExecCtx) -> tuple[StageResult, list[str]]:
@@ -449,13 +399,18 @@ def _run_repo_guard(ctx: _ExecCtx) -> tuple[StageResult, list[str]]:
         if not rg_bin:
             msg = "repo-guard: repo-guard CLI not installed on PATH"
             return StageResult("repo_guard", "unverified", summary=msg), [msg]
-        cmds = (
-            (False, (rg_bin, "check", ".", "--no-sca", "--format", "json")),
-            (True, (rg_bin, "contracts", ".", "--catalog", "--json")),
-        )
+        unverified: list[str] = []
+        cmds: list[tuple[bool, tuple[str, ...]]] = [(False, (rg_bin, "check", ".", "--no-sca", "--format", "json"))]
+        if _supports_rg_contracts(ctx, rg_bin) is False:
+            unverified.append("repo-guard: installed repo-guard does not support 'contracts --catalog'")
+        else:
+            cmds.append((True, (rg_bin, "contracts", ".", "--catalog", "--json")))
         details, first_fail = [], None
         for is_contracts, cmd in cmds:
             out = _invoke(ctx, cmd, "contract_break" if is_contracts else "infra")
+            if is_contracts and _is_unsupported_contracts_output(out):
+                unverified.append("repo-guard: installed repo-guard does not support 'contracts --catalog'")
+                continue
             parsed = _parse_rg_json(out.result.stdout)
             failed = bool(out.failure_category) or _rg_payload_failed(parsed)
             details.append({"command": cmd[1], "returncode": out.result.returncode, "passed": not failed})
@@ -464,9 +419,9 @@ def _run_repo_guard(ctx: _ExecCtx) -> tuple[StageResult, list[str]]:
         if first_fail is not None:
             cmd, rc, msg, final_cat = first_fail
             sp.fail(final_cat, error_type="RepoGuardFailed", message=msg)
-            return StageResult("repo_guard", "failed", cmd, rc, _ms(start), msg, final_cat, tuple(details)), []
+            return StageResult("repo_guard", "failed", cmd, rc, _ms(start), msg, final_cat, tuple(details)), unverified
         ok = StageResult("repo_guard", "passed", cmds[0][1], 0, _ms(start), "repo-guard passed", details=tuple(details))
-        return ok, []
+        return ok, unverified
 
 
 def _teardown(ctx: _ExecCtx, topology: str, boot_state: _BootState) -> StageResult:
@@ -481,20 +436,11 @@ def _teardown(ctx: _ExecCtx, topology: str, boot_state: _BootState) -> StageResu
             if out.failure_category:
                 msg = out.result.stderr or f"compose down exited {out.result.returncode}"
                 sp.fail(out.failure_category, error_type="ComposeDownFailed", message=msg)
-                return StageResult(
-                    "teardown", "failed", cmd, out.result.returncode, _ms(start), msg, out.failure_category
-                )
+                return StageResult("teardown", "failed", cmd, out.result.returncode, _ms(start), msg, out.failure_category)
             return StageResult("teardown", "passed", cmd, 0, _ms(start), "compose stack removed")
-        proc = boot_state.proc
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            return StageResult("teardown", "passed", duration_ms=_ms(start), summary="in-process server stopped")
-        return StageResult("teardown", "passed", duration_ms=_ms(start), summary="no local process to stop")
+        stopped = spec.terminate_process_tree(boot_state.proc)
+        msg = "in-process server stopped" if stopped else "no local process to stop"
+        return StageResult("teardown", "passed", duration_ms=_ms(start), summary=msg)
 
 
 def _resolve_options(options: IntegrationOptions | None, overrides: Mapping[str, Any]) -> IntegrationOptions:
@@ -508,12 +454,32 @@ def _resolve_options(options: IntegrationOptions | None, overrides: Mapping[str,
     return replace(base, **overrides)
 
 
-def _run_concurrent_stages(
-    ctx: _ExecCtx, st_spec: _SpecStage, ar_spec: _SpecStage, ready: bool, max_workers: int
+def _run_ordered_conformance(
+    ctx: _ExecCtx, plan: _Plan, ready: bool, reset_cmd: Sequence[str]
 ) -> tuple[list[StageResult], list[str]]:
+    ar_stage, ar_uv = _run_spec_stage(ctx, plan.ar_spec, ready)
+    reset_stage = _run_state_reset(ctx, reset_cmd)
+    if reset_stage.status == "failed":
+        st_stage = StageResult("schemathesis", "skipped", summary="skipped because state_reset failed")
+        return [ar_stage, reset_stage, st_stage], ar_uv
+    st_stage, st_uv = _run_spec_stage(ctx, plan.st_spec, ready)
+    return [ar_stage, reset_stage, st_stage], [*ar_uv, *st_uv]
+
+
+def _run_concurrent_stages(
+    ctx: _ExecCtx, plan: _Plan, ready: bool, max_workers: int, reset_cmd: Sequence[str] | None
+) -> tuple[list[StageResult], list[str]]:
+    use_reset = bool(reset_cmd) and ready and bool(plan.ar_spec.items) and bool(plan.st_spec.items)
+    if use_reset and reset_cmd is not None:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 2))) as pool:
+            f_conf = pool.submit(contextvars.copy_context().run, lambda: _run_ordered_conformance(ctx, plan, ready, reset_cmd))
+            f_rg = pool.submit(contextvars.copy_context().run, lambda: _run_repo_guard(ctx))
+            conf_stages, conf_uv = f_conf.result()
+            rg_stage, rg_uv = f_rg.result()
+            return [*conf_stages, rg_stage], [*conf_uv, *rg_uv]
     fns = (
-        lambda: _run_spec_stage(ctx, st_spec, ready),
-        lambda: _run_spec_stage(ctx, ar_spec, ready),
+        lambda: _run_spec_stage(ctx, plan.st_spec, ready),
+        lambda: _run_spec_stage(ctx, plan.ar_spec, ready),
         lambda: _run_repo_guard(ctx),
     )
     stages, unverified = [], []
@@ -566,29 +532,26 @@ def run_integration(
     ctx = _ExecCtx(
         Path(root).resolve(), eff_timeout, otel_lgtm, opts.runner or _default_runner,
         opts.which or shutil.which, opts.health_probe or _default_health_probe, opts.popen or subprocess.Popen,
+        detect_features=opts.detect_features, is_default_runner=(opts.runner is None),
     )
     with telemetry.span("integrate") as root_sp:
-        topology, compose_path, st_spec, ar_spec, svc_count = _load_plan(ctx, opts)
-        root_sp.update(
-            {"agent_os.topology": topology, "agent_os.otel_lgtm": otel_lgtm, "agent_os.services_count": svc_count}
-        )
-        boot_state, unverified, stages = _BootState(StageResult("compose_up", "skipped")), [], []
+        plan = _load_plan(ctx, opts)
+        root_sp.update({"agent_os.topology": plan.topology, "agent_os.otel_lgtm": otel_lgtm, "agent_os.services_count": plan.svc_count})
+        boot_state, unverified, stages = _BootState(StageResult("compose_up", "skipped")), list(plan.protocol_unverified), []
         try:
-            if topology == "microservices":
-                _boot_microservices(ctx, compose_path, otel_lgtm, boot_state)
+            if plan.topology == "microservices":
+                _boot_microservices(ctx, plan.compose_path, otel_lgtm, boot_state)
             else:
                 _boot_monolith(ctx, opts, boot_state)
             if boot_state.stage.status == "unverified":
                 unverified.append(f"runtime: {boot_state.stage.summary}")
             if boot_state.stage.status != "failed":
-                stages, uv = _run_concurrent_stages(
-                    ctx, st_spec, ar_spec, boot_state.stage.status == "passed", workers
-                )
+                stages, uv = _run_concurrent_stages(ctx, plan, boot_state.stage.status == "passed", workers, opts.state_reset_cmd)
                 unverified.extend(uv)
         finally:
-            teardown = _teardown(ctx, topology, boot_state)
+            teardown = _teardown(ctx, plan.topology, boot_state)
             if boot_state.overlay_dir is not None:
                 boot_state.overlay_dir.cleanup()
         return _build_receipt(
-            ctx.root, (topology, otel_lgtm, start), (boot_state.stage, stages, teardown), unverified, root_sp
+            ctx.root, (plan.topology, otel_lgtm, start), (boot_state.stage, stages, teardown), unverified, root_sp
         )
