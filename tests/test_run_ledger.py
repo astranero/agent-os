@@ -218,6 +218,50 @@ class RunLedgerTests(unittest.TestCase):
         claimed = coordinator.claim_card(cat_repo, str(cat_card), "service-coder")
         self.assertEqual(claimed["role"], "service-coder")
 
+    def test_owner_pid_metadata_pause_clears_pointers_and_pointer_persists_leases(self) -> None:
+        import json
+        import socket
+
+        opts = coordinator.ClaimOptions(
+            use_worktree=True,
+            service="billing",
+            touches=("services/billing/app.py", "services/billing/tests/**"),
+        )
+        run = coordinator.claim_card(self.repo, str(self.card), "service-coder", opts)
+        self.assertEqual(run["owner_pid"], os.getpid())
+        self.assertEqual(run["owner_host"], socket.gethostname())
+        self.assertTrue(run.get("claimed_at"))
+
+        wt = Path(run["worktree_path"])
+        pointer_path = wt / ".agent-os" / "run.json"
+        self.assertTrue(pointer_path.is_file())
+        ptr = json.loads(pointer_path.read_text(encoding="utf-8"))
+        self.assertEqual(ptr["service"], "billing")
+        self.assertEqual(ptr["touches"], ["services/billing/app.py", "services/billing/tests/**"])
+
+        # Same PID is not a cross-process hijack; another live PID on same host IS active; dead PID is not
+        self.assertTrue(run_ledger.is_pid_alive(os.getpid()))
+        self.assertFalse(run_ledger.is_pid_alive(99999999))
+        self.assertFalse(run_ledger.is_owner_active(run, current_pid=os.getpid()))
+        other_live = dict(run, owner_pid=os.getppid(), owner_host=socket.gethostname())
+        self.assertTrue(run_ledger.is_owner_active(other_live, current_pid=os.getpid()))
+        dead_owner = dict(run, owner_pid=99999999, owner_host=socket.gethostname())
+        self.assertFalse(run_ledger.is_owner_active(dead_owner, current_pid=os.getpid()))
+
+        # pause_run clears per-worktree run.json AND repo active-run.json; resume_run restores pointer
+        run_ledger.pause_run(self.repo, run["card_id"], "2026-12-30T22:00:00Z")
+        self.assertFalse(pointer_path.exists())
+        run_ledger.resume_run(self.repo, run["card_id"])
+        self.assertTrue(pointer_path.is_file())
+        coordinator.abort_run(self.repo, run["card_id"], "done")
+
+        # Non-worktree run also clears .agent-os/active-run.json on pause_run
+        run2 = coordinator.claim_card(self.repo, str(self.card), "service-coder")
+        active_ptr = self.repo / ".agent-os" / "active-run.json"
+        self.assertTrue(active_ptr.is_file())
+        run_ledger.pause_run(self.repo, run2["card_id"], "2026-12-30T23:00:00Z")
+        self.assertFalse(active_ptr.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

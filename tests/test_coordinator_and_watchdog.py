@@ -211,6 +211,72 @@ class CoordinatorAndWatchdogTests(unittest.TestCase):
         self.assertEqual(ev_resumed["verdict"], "HEALTHY")
         self.assertEqual(ev_resumed["elapsed_wall_seconds"], 180)
 
+    def test_coordinator_safe_git_flags_worktree_cleanup_orphan_reclaim_and_exclude_lock(self) -> None:
+        import threading
+
+        # 1. Host git commands include trust-handoff safe flags
+        seen: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch("agent_os.coordinator.subprocess.run", side_effect=spy):
+            coordinator.list_worktrees(self.root)
+        self.assertTrue(seen)
+        joined = " ".join(seen[-1])
+        self.assertIn("core.fsmonitor=false", joined)
+        self.assertIn("core.hooksPath=/dev/null", joined)
+        self.assertIn("protocol.ext.allow=never", joined)
+
+        # 2. complete_run removes worktree cleanly
+        opts = coordinator.ClaimOptions(use_worktree=True, branch="card/clean-complete", worktree_base=self.wt_base)
+        run = coordinator.claim_card(self.root, str(self.card_path), "backend-developer", opts)
+        wt1 = Path(run["worktree_path"])
+        self.assertTrue(wt1.is_dir())
+        receipt = self.root / "receipt_ok.md"
+        receipt.write_text("# PASS\n", encoding="utf-8")
+        coordinator.complete_run(self.root, run["card_id"], receipt)
+        self.assertFalse(wt1.exists())
+
+        # 3. abort_run removes dirty worktree cleanly
+        opts2 = coordinator.ClaimOptions(use_worktree=True, branch="card/clean-abort", worktree_base=self.wt_base)
+        run2 = coordinator.claim_card(self.root, str(self.card_path), "backend-developer", opts2)
+        wt2 = Path(run2["worktree_path"])
+        (wt2 / "dirty_abort.txt").write_text("dirty\n", encoding="utf-8")
+        coordinator.abort_run(self.root, run2["card_id"], "aborted")
+        self.assertFalse(wt2.exists())
+
+        # 4. Orphaned worktree path left on disk is cleaned before re-claim
+        orphan_wt = coordinator.create_worktree(self.root, "card/orphan-reclaim", worktree_base=self.wt_base)
+        self.assertTrue(orphan_wt.is_dir())
+        opts3 = coordinator.ClaimOptions(use_worktree=True, branch="card/orphan-reclaim", worktree_base=self.wt_base)
+        run3 = coordinator.claim_card(self.root, str(self.card_path), "backend-developer", opts3)
+        self.assertTrue(Path(run3["worktree_path"]).is_dir())
+        coordinator.abort_run(self.root, run3["card_id"], "cleanup")
+
+        # 5. Concurrent create_worktree calls lock shared .git/info/exclude cleanly
+        (self.root / "node_modules" / "pkg").mkdir(parents=True)
+        barrier = threading.Barrier(3)
+        wts: list[Path] = []
+        lock = threading.Lock()
+
+        def mk_wt(idx: int) -> None:
+            barrier.wait()
+            w = coordinator.create_worktree(self.root, f"card/conc-{idx}", worktree_base=self.wt_base)
+            with lock:
+                wts.append(w)
+
+        threads = [threading.Thread(target=mk_wt, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(wts), 3)
+        excl = (self.root / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(excl.count("/node_modules"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

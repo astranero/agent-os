@@ -26,6 +26,9 @@ from agent_os.paths import resolve_project_root
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_WORKTREE_BASE = run_ledger.default_worktree_root()
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+SAFE_GIT_PREFIX: tuple[str, ...] = (
+    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
+)
 
 
 class CoordinatorError(run_ledger.LedgerError):
@@ -38,7 +41,7 @@ class RetryCapError(CoordinatorError):
 
 @dataclass(frozen=True)
 class ClaimOptions:
-    """Optional parameters controlling card claiming and worktree creation."""
+    """Optional parameters controlling card claiming, lease metadata, and worktree creation."""
 
     use_worktree: bool = False
     branch: str | None = None
@@ -46,6 +49,8 @@ class ClaimOptions:
     worktree_base: Path | None = None
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     claim_id: str | None = None
+    service: str | None = None
+    touches: tuple[str, ...] = ()
 
 
 def _sanitize_id(raw: str) -> str:
@@ -68,8 +73,8 @@ def _load_run_or_raise(root: Path, card_id: str) -> dict[str, Any]:
 
 
 def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    """Execute a list-form git command safely without shell interpolation."""
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+    """Execute a trust-handoff-safe list-form git command without shell interpolation."""
+    return subprocess.run([*SAFE_GIT_PREFIX, *args], cwd=str(cwd), capture_output=True, text=True, check=False)
 
 
 def _resolve_card_path(root: Path, card_ref: str) -> Path:
@@ -106,7 +111,7 @@ def _verify_role_can_claim(root: Path, role: str) -> None:
 
 
 def _link_worktree_node_modules(repo_root: Path, target: Path) -> None:
-    """Symlink `<repo_root>/node_modules` into `target` and exclude the symlink from git."""
+    """Symlink `<repo_root>/node_modules` into `target` and lock-safely exclude it from git."""
     src_nm, dst_nm = repo_root / "node_modules", target / "node_modules"
     if not src_nm.is_dir() or dst_nm.exists() or dst_nm.is_symlink():
         return
@@ -116,10 +121,30 @@ def _link_worktree_node_modules(repo_root: Path, target: Path) -> None:
         if excl_proc.returncode == 0 and excl_proc.stdout.strip():
             excl = Path(excl_proc.stdout.strip())
             excl = excl if excl.is_absolute() else (target / excl)
-            existing = excl.read_text(encoding="utf-8", errors="replace").splitlines() if excl.is_file() else []
-            if "/node_modules" not in existing:
-                excl.parent.mkdir(parents=True, exist_ok=True)
-                excl.write_text("\n".join([*existing, "/node_modules"]) + "\n", encoding="utf-8")
+            with run_ledger.card_lock(repo_root, "__git_info_exclude__"):
+                existing = excl.read_text(encoding="utf-8", errors="replace").splitlines() if excl.is_file() else []
+                if "/node_modules" not in existing:
+                    excl.parent.mkdir(parents=True, exist_ok=True)
+                    excl.write_text("\n".join([*existing, "/node_modules"]) + "\n", encoding="utf-8")
+
+
+def worktree_target_path(root: Path, branch: str, *, worktree_base: Path | None = None) -> Path:
+    """Compute canonical worktree directory path for `(root, branch)`."""
+    repo_root = Path(root).resolve()
+    safe_branch = _sanitize_id(branch.replace("/", "-"))
+    resolved_base = Path(worktree_base).resolve() if worktree_base is not None else run_ledger.default_worktree_root()
+    return resolved_base / f"{repo_root.name}-{safe_branch}"
+
+
+def cleanup_orphaned_worktree(root: Path, target: Path | str | None, *, force: bool = True) -> None:
+    """Remove a linked or orphaned worktree directory if present, suppressing non-fatal errors."""
+    if not target:
+        return
+    repo_root = Path(root).resolve()
+    wt_str = str(target)
+    with contextlib.suppress(CoordinatorError, OSError):
+        clean_worktree(repo_root, wt_str, force=force)
+    _run_git(["worktree", "prune"], repo_root)
 
 
 def create_worktree(
@@ -278,6 +303,9 @@ def _claim_card_impl(
         worktree_path: str | None = None
         created_branch: str | None = None
         if opts.use_worktree:
+            cand_wt = worktree_target_path(repo_root, branch_name, worktree_base=opts.worktree_base)
+            if cand_wt.exists():
+                cleanup_orphaned_worktree(repo_root, cand_wt, force=True)
             existed = _run_git(["rev-parse", "--verify", f"refs/heads/{branch_name}"], repo_root).returncode == 0
             worktree_path = str(
                 create_worktree(repo_root, branch_name, base_ref=opts.base_ref, worktree_base=opts.worktree_base)
@@ -288,8 +316,10 @@ def _claim_card_impl(
         run: dict[str, Any] = {
             "card_id": card_id, "card_path": str(card_path), "role": role, "status": "in_progress",
             "branch": branch_name, "worktree_path": worktree_path, "claim_id": opts.claim_id,
+            "service": opts.service, "touches": list(opts.touches),
             "started_at": now, "last_heartbeat_at": now, "max_attempts": opts.max_attempts,
             "attempts": [], "heartbeats": [], "receipt_path": None,
+            **run_ledger.current_owner_metadata(now),
         }
         try:
             run_ledger.save_run(repo_root, run)
@@ -377,7 +407,7 @@ def record_attempt(
     return run
 
 
-def complete_run(root: Path, card_id: str, receipt_path: Path) -> dict[str, Any]:
+def complete_run(root: Path, card_id: str, receipt_path: Path, *, clean_wt: bool = True) -> dict[str, Any]:
     """Mark an active run completed after verifying a non-empty Verification Receipt exists."""
     safe_card = _sanitize_id(card_id)
     resolved = Path(receipt_path).resolve()
@@ -392,11 +422,13 @@ def complete_run(root: Path, card_id: str, receipt_path: Path) -> dict[str, Any]
         run["receipt_path"] = str(resolved)
         run_ledger.save_run(root, run)
         run_ledger.clear_run_pointers(root, run)
+    if clean_wt:
+        cleanup_orphaned_worktree(root, run.get("worktree_path"), force=True)
     run_ledger.emit_ledger_span("complete", run)
     return run
 
 
-def abort_run(root: Path, card_id: str, reason: str) -> dict[str, Any]:
+def abort_run(root: Path, card_id: str, reason: str, *, clean_wt: bool = True) -> dict[str, Any]:
     """Abort an active run with a recorded reason and release active ownership."""
     safe_card = _sanitize_id(card_id)
     with run_ledger.card_lock(root, safe_card):
@@ -408,6 +440,8 @@ def abort_run(root: Path, card_id: str, reason: str) -> dict[str, Any]:
         run["abort_reason"] = reason
         run_ledger.save_run(root, run)
         run_ledger.clear_run_pointers(root, run)
+    if clean_wt:
+        cleanup_orphaned_worktree(root, run.get("worktree_path"), force=True)
     run_ledger.emit_ledger_span("abort", run)
     return run
 
@@ -443,7 +477,6 @@ def build_coordinator_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for the git-native coordinator."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     cmds = parser.add_subparsers(dest="command", required=True)
-
     claim = cmds.add_parser("claim", help="claim a Ready card for a permitted role")
     claim.add_argument("card")
     claim.add_argument("--role", required=True)
@@ -453,39 +486,29 @@ def build_coordinator_parser() -> argparse.ArgumentParser:
     claim.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     claim.add_argument("--claim-id", default=None)
     claim.add_argument("--root", type=Path, default=None)
-
     _add_worktree_subparser(cmds)
-
     hb = cmds.add_parser("heartbeat", help="record a liveness heartbeat")
     hb.add_argument("card_id")
     hb.add_argument("--note", default="")
     hb.add_argument("--root", type=Path, default=None)
-
     att = cmds.add_parser("attempt", help="record a hypothesis attempt (3-strike cap)")
     att.add_argument("card_id")
     att.add_argument("--hypothesis", required=True)
     att.add_argument("--outcome", choices=("pass", "fail"), required=True)
     att.add_argument("--error", default="")
-    att.add_argument("--initial-context-tokens", type=int, default=None)
-    att.add_argument("--peak-context-tokens", type=int, default=None)
-    att.add_argument("--cache-read-tokens", type=int, default=None)
-    att.add_argument("--cache-write-tokens", type=int, default=None)
-    att.add_argument("--request-model", default=None)
-    att.add_argument("--response-model", default=None)
-    att.add_argument("--levers", default=None)
-    att.add_argument("--failure-category", default=None)
+    for flag in ("--initial-context-tokens", "--peak-context-tokens", "--cache-read-tokens", "--cache-write-tokens"):
+        att.add_argument(flag, type=int, default=None)
+    for flag in ("--request-model", "--response-model", "--levers", "--failure-category"):
+        att.add_argument(flag, default=None)
     att.add_argument("--root", type=Path, default=None)
-
     comp = cmds.add_parser("complete", help="complete an active run with a receipt")
     comp.add_argument("card_id")
     comp.add_argument("--receipt", type=Path, required=True)
     comp.add_argument("--root", type=Path, default=None)
-
     ab = cmds.add_parser("abort", help="abort an active run")
     ab.add_argument("card_id")
     ab.add_argument("--reason", required=True)
     ab.add_argument("--root", type=Path, default=None)
-
     st = cmds.add_parser("status", help="display active and historical runs")
     st.add_argument("--card", dest="card_id", default=None)
     st.add_argument("--json", action="store_true", dest="as_json")
@@ -527,11 +550,8 @@ def _dispatch_lifecycle(options: argparse.Namespace) -> int:
     """Execute claim, heartbeat, attempt, complete, or abort subcommands."""
     if options.command == "claim":
         opts = ClaimOptions(
-            use_worktree=options.worktree,
-            branch=options.branch,
-            worktree_base=options.worktree_base,
-            max_attempts=options.max_attempts,
-            claim_id=options.claim_id,
+            use_worktree=options.worktree, branch=options.branch, worktree_base=options.worktree_base,
+            max_attempts=options.max_attempts, claim_id=options.claim_id,
         )
         run = claim_card(options.root, options.card, options.role, opts)
         print(f"OK: claimed '{run['card_id']}' as '{run['role']}' (branch={run['branch']})")
@@ -541,16 +561,11 @@ def _dispatch_lifecycle(options: argparse.Namespace) -> int:
         print(f"OK: heartbeat recorded for '{run['card_id']}' at {run['last_heartbeat_at']}")
         return 0
     if options.command == "attempt":
-        metrics = run_ledger.coerce_attempt_telemetry({
-            "initial_context_tokens": options.initial_context_tokens,
-            "peak_context_tokens": options.peak_context_tokens,
-            "cache_read_tokens": options.cache_read_tokens,
-            "cache_write_tokens": options.cache_write_tokens,
-            "request_model": options.request_model,
-            "response_model": options.response_model,
-            "levers": options.levers,
-            "failure_category": options.failure_category,
-        })
+        keys = (
+            "initial_context_tokens", "peak_context_tokens", "cache_read_tokens", "cache_write_tokens",
+            "request_model", "response_model", "levers", "failure_category",
+        )
+        metrics = run_ledger.coerce_attempt_telemetry({k: getattr(options, k) for k in keys})
         run = record_attempt(options.root, options.card_id, options.hypothesis, options.outcome, options.error, metrics=metrics)
         print(f"OK: recorded attempt #{len(run['attempts'])} ({options.outcome}) for '{run['card_id']}'")
         return 0

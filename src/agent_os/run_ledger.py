@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import tempfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
@@ -54,6 +55,58 @@ class AttemptTelemetry:
 def utc_now() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def current_owner_metadata(timestamp: str | None = None) -> dict[str, Any]:
+    """Return cross-process ownership metadata (`owner_pid`, `owner_host`, `claimed_at`)."""
+    return {"owner_pid": os.getpid(), "owner_host": socket.gethostname(), "claimed_at": timestamp or utc_now()}
+
+
+def is_pid_alive(pid: Any, host: Any = None) -> bool:
+    """Return True if `pid` is a live local process (when `host` matches current host)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if host and str(host).strip() and str(host).strip() != socket.gethostname():
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_timestamp_stale(raw_ts: Any, stale_after_s: int) -> bool:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False
+    try:
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() > max(60, int(stale_after_s))
+    except ValueError:
+        return False
+
+
+def is_owner_active(
+    run: Mapping[str, Any], *, current_pid: int | None = None, stale_after_s: int = 3600,
+) -> bool:
+    """Return True if an `in_progress` run is actively held by another live PID on this host."""
+    if run.get("status") != "in_progress":
+        return False
+    owner_pid = run.get("owner_pid")
+    owner_host = run.get("owner_host")
+    if isinstance(owner_pid, bool) or not isinstance(owner_pid, int) or owner_pid <= 0:
+        return False
+    if owner_host and str(owner_host).strip() != socket.gethostname():
+        return False
+    if current_pid is not None and owner_pid == current_pid:
+        return False
+    ts = run.get("last_heartbeat_at") or run.get("claimed_at") or run.get("started_at")
+    if _is_timestamp_stale(ts, stale_after_s):
+        return False
+    return is_pid_alive(owner_pid, owner_host)
 
 
 def sanitize_id(raw: str) -> str:
@@ -178,8 +231,10 @@ def list_runs(root: Path) -> list[dict[str, Any]]:
 
 
 def write_run_pointer(repo_root: Path, run: Mapping[str, Any]) -> Path:
-    """Write per-worktree `.agent-os/run.json` or repo `.agent-os/active-run.json`."""
-    pointer = {k: run.get(k) for k in ("card_id", "role", "branch", "worktree_path")}
+    """Write per-worktree `.agent-os/run.json` or repo `.agent-os/active-run.json` with lease scope."""
+    pointer: dict[str, Any] = {k: run.get(k) for k in ("card_id", "role", "branch", "worktree_path", "service")}
+    raw_touches = run.get("touches")
+    pointer["touches"] = list(raw_touches) if isinstance(raw_touches, (list, tuple)) else []
     wt = run.get("worktree_path")
     target = (
         (Path(wt) / ".agent-os" / "run.json")
@@ -289,7 +344,7 @@ def emit_ledger_span(
 
 
 def pause_run(root: Path, card_id: str, reset_at: str | None, *, reason: str = "quota_pause") -> dict[str, Any]:
-    """Mark an active run as `quota_pause` with reset timestamp under exclusive lock."""
+    """Mark an active run as `quota_pause` with reset timestamp under exclusive lock and clear pointers."""
     with card_lock(root, card_id):
         run = load_run(root, card_id)
         if run is None or run.get("status") != "in_progress":
@@ -297,6 +352,7 @@ def pause_run(root: Path, card_id: str, reset_at: str | None, *, reason: str = "
             raise LedgerError(f"cannot pause card '{card_id}' with status '{status}'")
         run.update({"status": "quota_pause", "reset_at": reset_at, "pause_reason": reason, "paused_at": utc_now()})
         save_run(root, run)
+        clear_run_pointers(root, run)
     emit_ledger_span("quota_pause", run, message=f"{reason} (reset_at={reset_at})")
     return run
 
@@ -315,6 +371,7 @@ def resume_run(root: Path, card_id: str) -> dict[str, Any]:
             "last_heartbeat_at": now,
             "reset_at": None,
             "pause_reason": None,
+            **current_owner_metadata(now),
         })
         save_run(root, run)
         write_run_pointer(root, run)
