@@ -388,29 +388,59 @@ def check_stage_env_prefixes(raw_stage: list[str]) -> str | None:
     return None
 
 
-_RO_MUTATING_BINS = frozenset({
-    "rm", "rmdir", "mv", "cp", "chmod", "chown", "chgrp", "touch", "mkdir",
-    "ln", "unlink", "install", "truncate", "dd", "tee", "patch", "sponge", "mktemp",
+_RO_ALLOWED_PURE_BINS = frozenset({
+    "cat", "head", "tail", "ls", "dir", "tree", "wc", "stat", "file", "pwd",
+    "which", "type", "readlink", "realpath", "basename", "dirname", "nl",
+    "cut", "tr", "uniq", "comm", "diff", "cmp", "md5", "md5sum", "shasum",
+    "sha256sum", "echo", "printf", "true", "false", "test", "[", "rg",
+    "grep", "egrep", "fgrep", "ag", "fd", "jq",
 })
-_RO_SHELL_WRAPPERS = frozenset({
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "pwsh",
+_RO_ALLOWED_GIT = frozenset({
+    "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree",
+    "cat-file", "describe", "shortlog", "blame", "grep", "merge-base",
+    "rev-list", "name-rev", "check-ignore", "ls-remote", "count-objects",
 })
-_RO_EXEC_BUILTINS = frozenset({"eval", "exec", "source", "."})
-_RO_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl", "php", "lua"})
-_RO_PY_VERSIONED_RE = re.compile(r"^python3?(?:\.\d+)*$")
-_RO_FIND_MUTATE_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"})
-_RO_INTERP_EXEC_FLAGS = frozenset({"-c", "-e", "-r", "--eval", "--print", "-p", "-n", "-i", "-"})
-_RO_MUTATING_GIT = frozenset({
-    "add", "am", "apply", "checkout", "cherry-pick", "clean", "clone", "commit",
-    "config", "fetch", "init", "merge", "mv", "pull", "push", "rebase", "reset",
-    "restore", "revert", "rm", "stash", "switch", "tag", "worktree",
+_RO_ALLOWED_AGENT_OS = frozenset({
+    "--version", "-v", "version", "doctor", "audit", "catalog", "telemetry",
+    "validate", "verify",
+})
+_RO_ALLOWED_AGENT_OS_PAIR = frozenset({
+    ("build", "plan"), ("build", "status"), ("build", "report"),
+    ("airlock", "status"), ("airlock", "profile"),
+})
+_RO_ALLOWED_REPO_GUARD = frozenset({
+    "--version", "-v", "version", "doctor", "check", "contracts",
+    "test-tampering", "arch-health", "value-stream", "iac", "hotspots", "query",
+})
+_RO_FIND_MUTATE_FLAGS = frozenset({
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 })
 _RO_REDIR_RE = re.compile(r"(?:\d*)(?:>>?|>\||<>|&>>?)\s*(\S*)")
-_RO_INLINE_WRITE_RE = re.compile(
-    r"(?:\bopen\s*\([^)]*['\"][wax+]|write_text|write_bytes|os\.(?:remove|unlink|rename|replace|chmod|mkdir|makedirs)"
-    r"|shutil\.(?:rmtree|move|copy|copy2|copytree)|fs\.(?:write|append|rm|unlink|rename|mkdir)|writeFile|appendFile|rmSync)",
-    re.IGNORECASE,
-)
+_RO_SED_DANGEROUS_CMD_RE = re.compile(r"(?:^|[;\s0-9$,/!])(?:[wW]\s+\S|e(?:\s|$|;))")
+_RO_SUBSHELL_RE = re.compile(r"(?:\$\(|`|[<>]\()")
+
+
+def _strip_single_quoted(text: str) -> str:
+    """Remove single-quoted literal segments (where `$(...)` and backticks are NOT evaluated)."""
+    out: list[str] = []
+    in_s = in_d = False
+    idx = 0
+    while idx < len(text):
+        ch = text[idx]
+        if not in_s and ch == "\\" and idx + 1 < len(text):
+            out.append(ch)
+            out.append(text[idx + 1])
+            idx += 2
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+            out.append(ch)
+        elif not in_s:
+            out.append(ch)
+        idx += 1
+    return "".join(out)
 
 
 def _strip_quoted_strings(text: str) -> str:
@@ -442,52 +472,86 @@ def _has_file_redirection(command: str) -> bool:
     return False
 
 
-def _is_ro_interpreter(base: str) -> bool:
-    return base in _RO_INTERPRETERS or bool(_RO_PY_VERSIONED_RE.match(base))
+_RO_GIT_BRANCH_MUTATE = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy",
+    "--force", "--set-upstream-to", "-u", "--unset-upstream", "--edit-description",
+})
 
 
-def _is_interp_exec_flag(tok: str) -> bool:
-    if tok in _RO_INTERP_EXEC_FLAGS:
-        return True
-    return tok.startswith("-") and not tok.startswith("--") and any(c in tok[1:] for c in ("c", "e", "r"))
-
-
-def _check_ro_interpreter(base: str, rest: list[str]) -> str | None:
-    if not rest:
-        return f"stdin/interactive execution via `{base}`"
-    if any(_is_interp_exec_flag(t) for t in rest):
-        return f"inline code execution via `{base}`"
-    if _RO_INLINE_WRITE_RE.search(" ".join(rest)):
-        return f"inline file write via `{base}`"
+def _check_ro_git_branch(after: list[str]) -> str | None:
+    if any(t in _RO_GIT_BRANCH_MUTATE for t in after) or any(not t.startswith("-") for t in after):
+        return "mutating `git branch`"
     return None
 
 
-def _is_inplace_or_pkg_mutation(base: str, rest: list[str]) -> str | None:
-    if base in ("sed", "perl", "ruby") and any(t == "-i" or t.startswith(("-i", "--in-place")) for t in rest):
-        return f"in-place edit `{base} -i`"
-    if base in ("npm", "pnpm", "yarn", "pip", "pip3", "uv", "cargo") and rest and rest[0] in ("install", "add", "remove", "uninstall", "ci"):
-        return f"package mutation `{base} {rest[0]}`"
+def _check_ro_git(rest: list[str]) -> str | None:
+    sub, after = _parse_git_subcommand(rest)
+    if not sub:
+        return None if any(t in ("--version", "-v", "--help", "-h") for t in rest) else "unrecognized `git` invocation"
+    if sub in _RO_ALLOWED_GIT:
+        return None
+    if sub == "branch":
+        return _check_ro_git_branch(after)
+    if sub == "config":
+        return None if any(t in ("--get", "--get-all", "--list", "-l", "--show-origin") for t in after) else "mutating `git config`"
+    if sub == "worktree":
+        return None if (after and after[0] == "list") else "mutating `git worktree`"
+    return f"non-read-only `git {sub}`"
+
+
+def _check_ro_sed(rest: list[str]) -> str | None:
+    for tok in rest:
+        if tok in ("-i", "-f", "--file") or tok.startswith(("-i", "--in-place", "--file=")):
+            return f"mutating `sed` flag `{tok}`"
+        if _RO_SED_DANGEROUS_CMD_RE.search(tok):
+            return "mutating `sed` write/exec command"
     return None
+
+
+def _check_ro_sort(rest: list[str]) -> str | None:
+    bad = any(t in ("-o", "--output") or t.startswith(("-o", "--output=")) for t in rest)
+    return "mutating `sort -o`" if bad else None
+
+
+def _check_ro_yq(rest: list[str]) -> str | None:
+    bad = any(t in ("-i", "--inplace") or t.startswith("--inplace=") for t in rest)
+    return "mutating `yq -i`" if bad else None
+
+
+def _check_ro_find(rest: list[str]) -> str | None:
+    return "mutating `find` action" if any(t in _RO_FIND_MUTATE_FLAGS for t in rest) else None
+
+
+def _check_ro_cli_tool(base: str, rest: list[str]) -> str | None:
+    if not rest or rest[0] in ("--help", "-h", "--version", "-v"):
+        return None
+    if base == "agent-os":
+        if rest[0] in _RO_ALLOWED_AGENT_OS or (len(rest) >= 2 and (rest[0], rest[1]) in _RO_ALLOWED_AGENT_OS_PAIR):
+            return None
+        return f"non-read-only `agent-os {rest[0]}`"
+    return None if rest[0] in _RO_ALLOWED_REPO_GUARD else f"non-read-only `repo-guard {rest[0]}`"
+
+
+_RO_SPECIAL_HANDLERS = {
+    "sort": _check_ro_sort,
+    "yq": _check_ro_yq,
+    "find": _check_ro_find,
+    "sed": _check_ro_sed,
+    "git": _check_ro_git,
+}
 
 
 def _is_ro_mutating_stage(stage: list[str]) -> str | None:
     if not stage:
         return None
     base, rest = os.path.basename(stage[0]).lower(), stage[1:]
-    if base in _RO_MUTATING_BINS:
-        return f"mutating command `{base}`"
-    if base in _RO_SHELL_WRAPPERS:
-        return f"subshell wrapper `{base}`"
-    if base in _RO_EXEC_BUILTINS:
-        return f"shell execution builtin `{base}`"
-    if base == "find" and any(t in _RO_FIND_MUTATE_FLAGS for t in rest):
-        return "mutating `find` action"
-    if base == "git":
-        sub, _ = _parse_git_subcommand(rest)
-        return f"mutating `git {sub}`" if sub in _RO_MUTATING_GIT else None
-    if _is_ro_interpreter(base):
-        return _check_ro_interpreter(base, rest)
-    return _is_inplace_or_pkg_mutation(base, rest)
+    if base in _RO_ALLOWED_PURE_BINS:
+        return None
+    if handler := _RO_SPECIAL_HANDLERS.get(base):
+        return handler(rest)
+    if base in ("agent-os", "repo-guard"):
+        return _check_ro_cli_tool(base, rest)
+    return f"non-read-only command `{base}`"
 
 
 def _split_ro_segments(command: str) -> list[list[str]]:
@@ -509,30 +573,23 @@ def _split_ro_segments(command: str) -> list[list[str]]:
     return segments
 
 
-def _strip_ro_wrappers(seg: list[str]) -> list[str]:
-    wrappers = frozenset({"env", "sudo", "command", "time", "nohup", "builtin", "xargs"})
+def _strip_ro_env_prefixes(seg: list[str]) -> list[str]:
     idx = 0
-    while idx < len(seg):
-        tok = seg[idx]
-        base = os.path.basename(tok).lower()
-        if base in wrappers or ("=" in tok and not tok.startswith("-")):
-            idx += 1
-        elif idx > 0 and tok.startswith("-") and tok != "-":
-            idx += 1
-        else:
-            break
+    while idx < len(seg) and _PREFIX_ENV_ASSIGN_RE.match(seg[idx]):
+        idx += 1
     return seg[idx:]
 
 
 def check_read_only_shell_command(role: str, command: str) -> str | None:
-    """Deny shell commands that perform file writes/mutations when invoked by a read-only role."""
+    """Enforce a strict positive read-only shell allowlist for read-only roles."""
     if not command or not command.strip():
         return None
     if _has_file_redirection(command):
         return f"Blocked shell write redirection for read-only role '{role}'."
+    if _RO_SUBSHELL_RE.search(_strip_single_quoted(command)):
+        return f"Blocked subshell or command substitution for read-only role '{role}'."
     for seg in _split_ro_segments(command):
-        if hit := _is_ro_mutating_stage(_strip_ro_wrappers(seg)):
+        stripped = _strip_ro_env_prefixes(seg)
+        if hit := _is_ro_mutating_stage(stripped):
             return f"Blocked {hit} for read-only role '{role}'."
-    if _RO_INLINE_WRITE_RE.search(command):
-        return f"Blocked inline file write in shell command for read-only role '{role}'."
     return None
