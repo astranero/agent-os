@@ -24,7 +24,8 @@ def _make_repo(root: Path, topology: str = "microservices", *, with_flow: bool =
         flows = root / "flows"
         flows.mkdir(parents=True, exist_ok=True)
         (flows / "smoke.arazzo.yaml").write_text(
-            "arazzo: 1.1.0\ninfo:\n  title: Smoke\n  version: 0.1.0\nsourceDescriptions: []\nworkflows: []\n",
+            "arazzo: 1.1.0\ninfo:\n  title: Smoke\n  version: 0.1.0\nsourceDescriptions: []\n"
+            "workflows:\n  - workflowId: smoke-flow\n    steps: []\n",
             encoding="utf-8",
         )
 
@@ -436,7 +437,10 @@ class ServiceIntegrateTests(unittest.TestCase):
         self.assertIn("50", st_cmd)
         self.assertIn("--workers", st_cmd)
         self.assertIn("2", st_cmd)
-        self.assertIn("run", ar_cmd)
+        self.assertIn("execute-workflow", ar_cmd)
+        self.assertIn("--workflow-id", ar_cmd)
+        self.assertIn("smoke-flow", ar_cmd)
+        self.assertNotIn("run", ar_cmd)
         # AsyncAPI and gRPC APIs MUST appear explicitly in unverified_surfaces
         joined_uv = "\n".join(rec.unverified_surfaces).lower()
         self.assertEqual(rec.status, "UNVERIFIED")
@@ -538,6 +542,48 @@ class ServiceIntegrateTests(unittest.TestCase):
                     break
             time.sleep(0.05)
         self.assertFalse(alive, f"grandchild PID {child_pid} leaked as orphan after teardown!")
+
+    def test_arazzo_runner_preferred_over_uvx_emits_execute_workflow_and_flags_empty_flows(self) -> None:
+        import shutil
+        from agent_os import service_integrate as si, service_integrate_spec as spec
+
+        _make_repo(self.root, "modular-monolith", with_flow=False)
+        flows = self.root / "flows"
+        flows.mkdir(parents=True, exist_ok=True)
+        multi = flows / "checkout.arazzo.yaml"
+        multi.write_text(
+            "arazzo: 1.1.0\ninfo:\n  title: Checkout\n  version: 0.1.0\nsourceDescriptions: []\n"
+            "workflows:\n  - workflowId: wf-alpha\n    steps: []\n  - workflowId: wf-beta\n    steps: []\n",
+            encoding="utf-8",
+        )
+        # 1) arazzo-runner on PATH is preferred over uvx and emits one execute-workflow command per workflowId
+        both = {"arazzo-runner": "/usr/local/bin/arazzo-runner", "uvx": "/usr/bin/uvx"}
+        st = spec.build_arazzo_spec(self.root, both.get)
+        self.assertEqual(len(st.items), 2)
+        self.assertEqual(st.items[0][1], ("/usr/local/bin/arazzo-runner", "execute-workflow", "--workflow-id", "wf-alpha", str(multi)))
+        self.assertEqual(st.items[1][1], ("/usr/local/bin/arazzo-runner", "execute-workflow", "--workflow-id", "wf-beta", str(multi)))
+
+        # 2) Flow without workflows/workflowId records clear unverified item instead of invalid `run`
+        multi.unlink()
+        (flows / "empty.arazzo.yaml").write_text("arazzo: 1.1.0\nworkflows: []\n", encoding="utf-8")
+        ran_cmds: list[list[str]] = []
+        rec = si.run_integration(
+            self.root,
+            health_url="http://127.0.0.1:8080/health",
+            health_probe=lambda _u, _t: True,
+            runner=lambda cmd, *a: (ran_cmds.append(list(cmd)), si.CommandResult(0, '{"passed": true}', ""))[1],
+            which={"arazzo-runner": "/usr/local/bin/arazzo-runner", "repo-guard": "/usr/bin/repo-guard"}.get,
+        )
+        ar_stage = next(s for s in rec.stages if s.name == "arazzo")
+        self.assertEqual((ar_stage.status, rec.status, rec.passed), ("unverified", "UNVERIFIED", False))
+        self.assertTrue(any("workflow" in u.lower() for u in rec.unverified_surfaces))
+        self.assertFalse(any("arazzo-runner" in c[0] for c in ran_cmds))
+
+        # 3) Live arazzo-runner CLI syntax check when installed on PATH
+        if live_bin := shutil.which("arazzo-runner"):
+            help_proc = subprocess.run([live_bin, "execute-workflow", "--help"], capture_output=True, text=True, check=False)
+            self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+            self.assertIn("--workflow-id", help_proc.stdout)
 
 
 if __name__ == "__main__":

@@ -186,8 +186,28 @@ def _private_node_audit_cmds(stack: RepoCiStack) -> list[str]:
     return cmds
 
 
+def _py_audit_cmds_for(target: RepoCiStack | ServiceCiTarget, dir_expr: str) -> list[str]:
+    req_flags: list[str] = []
+    if target.has_requirements:
+        req_flags.extend(("-r", f'"{dir_expr}/requirements.txt"'))
+    if target.has_requirements_dev:
+        req_flags.extend(("-r", f'"{dir_expr}/requirements-dev.txt"'))
+    if req_flags:
+        return [f"pip-audit {' '.join(req_flags)}"]
+    if target.has_pyproject:
+        return [f'pip-audit "{dir_expr}"']
+    return []
+
+
+def _private_python_audit_cmds(stack: RepoCiStack) -> list[str]:
+    cmds = _py_audit_cmds_for(stack, "$RUNNER_TEMP/repo")
+    for svc in stack.services:
+        cmds.extend(_py_audit_cmds_for(svc, f"$RUNNER_TEMP/repo/{svc.rel_dir}"))
+    return cmds
+
+
 def _private_dep_fallback_steps(stack: RepoCiStack) -> list[str]:
-    any_py = stack.has_python or any(s.has_python for s in stack.services)
+    py_cmds = _private_python_audit_cmds(stack)
     node_cmds = _private_node_audit_cmds(stack)
     cmds = [
         'echo "::notice::Running OSS dependency audit fallback on private repo (set repository variable ENABLE_GHAS=true if GitHub Advanced Security is enabled)."',
@@ -195,11 +215,11 @@ def _private_dep_fallback_steps(stack: RepoCiStack) -> list[str]:
         'git -C "$RUNNER_TEMP/repo" fetch --depth 1 origin "${GITHUB_SHA}"',
         'git -C "$RUNNER_TEMP/repo" checkout --detach "${GITHUB_SHA}"',
     ]
-    if any_py:
-        req_flag = '-r "$RUNNER_TEMP/repo/requirements.txt"' if stack.has_requirements else ""
-        cmds.extend((f"python3 -m pip install --no-cache-dir {tpl.PINNED_PIP_AUDIT}", f"pip-audit {req_flag}".strip()))
+    if py_cmds:
+        cmds.append(f"python3 -m pip install --no-cache-dir {tpl.PINNED_PIP_AUDIT}")
+        cmds.extend(py_cmds)
     cmds.extend(node_cmds)
-    if not any_py and not node_cmds:
+    if not py_cmds and not node_cmds:
         cmds.append('echo "::notice::No Python or Node lockfiles detected for OSS dependency audit; enable GHAS or add stack-specific audit."')
     body = "\n".join(f"          {line}" for line in cmds)
     return [

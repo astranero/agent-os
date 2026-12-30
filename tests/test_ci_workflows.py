@@ -383,6 +383,64 @@ class CiInitCommandTests(unittest.TestCase):
             ci_workflows.init_ci_workflows(target)
         self.assertFalse((outside / "dependabot.yml").exists())
 
+    def test_private_repo_fallbacks_audit_all_python_targets_run_real_secret_scan_and_rust_clippy(self) -> None:
+        import subprocess
+
+        # 1) Root requirements + service requirements + service pyproject all audited (never bare `pip-audit`)
+        _write(self.root, "requirements.txt", "PyYAML==6.0.3\n")
+        _write(self.root, "services/billing/requirements.txt", "pydantic==2.10.0\n")
+        _write(self.root, "services/orders/pyproject.toml", "[project]\nname = 'orders'\nversion = '0.1.0'\n")
+        stack = ci_workflows.detect_repo_ci_stack(self.root)
+        wf = ci_workflows.render_standalone_ci_workflow(stack, version="0.5.0")
+        parsed = _assert_all_actions_pinned_and_safe(self, wf)
+        dep_run = next(
+            s["run"] for s in parsed["jobs"]["dependency-review"]["steps"] if "run" in s
+        )
+        self.assertIn('pip-audit -r "$RUNNER_TEMP/repo/requirements.txt"', dep_run)
+        self.assertIn('pip-audit -r "$RUNNER_TEMP/repo/services/billing/requirements.txt"', dep_run)
+        self.assertIn('pip-audit "$RUNNER_TEMP/repo/services/orders"', dep_run)
+        for line in dep_run.splitlines():
+            self.assertNotEqual(line.strip(), "pip-audit", "bare global pip-audit must never be emitted")
+
+        # 2) GITLEAKS_FALLBACK_YAML runs real inline Python regex secret scan (no silent exit-0 notice)
+        codeql_fallback = next(s["run"] for s in parsed["jobs"]["codeql"]["steps"] if "run" in s)
+        self.assertNotIn("Install gitleaks or repo-guard on runner", codeql_fallback)
+        self.assertIn("python3", codeql_fallback)
+        self.assertIn("AKIA", codeql_fallback)
+        # Execute the embedded Python fallback against a temp repo with a live secret pattern -> MUST exit 1!
+        py_match = re.search(r"python3 - [^\n]+<<'PY'\n(.*?)\nPY", codeql_fallback, re.DOTALL)
+        self.assertIsNotNone(py_match, "expected inline Python secret scanner heredoc")
+        scan_repo = self.root / "scan-repo"
+        scan_repo.mkdir()
+        for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@e"], ["git", "config", "user.name", "t"]):
+            subprocess.run(cmd, cwd=scan_repo, check=True)
+        (scan_repo / "app.py").write_text("KEY = 'AKIA" + "1234567890ABCDEF'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=scan_repo, check=True)
+        bad_scan = subprocess.run(
+            [sys.executable, "-", str(scan_repo)],
+            input=py_match.group(1), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_scan.returncode, 1, f"secret scan should fail: {bad_scan.stdout} {bad_scan.stderr}")
+        (scan_repo / "app.py").write_text("VALUE = 'clean'\n", encoding="utf-8")
+        ok_scan = subprocess.run(
+            [sys.executable, "-", str(scan_repo)],
+            input=py_match.group(1), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_scan.returncode, 0, f"clean scan should pass: {ok_scan.stdout} {ok_scan.stderr}")
+
+        # 3) Rust-only CodeQL job runs real cargo clippy / cargo audit + secret scan (no silent no-op)
+        rust_dir = self.root / "rust-check"
+        _write(rust_dir, "Cargo.toml", "[package]\nname = 'r'\nversion = '0.1.0'\n")
+        r_wf = ci_workflows.render_standalone_ci_workflow(ci_workflows.detect_repo_ci_stack(rust_dir))
+        r_parsed = _assert_all_actions_pinned_and_safe(self, r_wf)
+        rust_run = next(s["run"] for s in r_parsed["jobs"]["codeql"]["steps"] if "run" in s)
+        self.assertIn("cargo clippy", rust_run)
+        self.assertIn("-D warnings", rust_run)
+        self.assertNotIn("CodeQL skipped for Rust-only repo; install", rust_run)
+        for script_body in (dep_run, codeql_fallback, rust_run):
+            chk = subprocess.run(["bash", "-n"], input=script_body, capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, f"invalid bash syntax: {chk.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

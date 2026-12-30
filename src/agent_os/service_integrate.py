@@ -296,30 +296,56 @@ def _boot_monolith(ctx: _ExecCtx, opts: IntegrationOptions, state: _BootState) -
         state.stage = StageResult("compose_up", "passed", cmd_t, 0, _ms(start), "monolith ready")
 
 
+def _exec_spec_item(
+    ctx: _ExecCtx, st: spec.SpecStage, item: tuple[str, tuple[str, ...], dict[str, Any]],
+) -> tuple[dict[str, Any], tuple[str, ...], tuple[str, tuple[str, ...], int, str, str] | None, str | None]:
+    label, cmd, meta = item
+    if uv_reason := meta.get("unverified_reason"):
+        return {**meta, "returncode": None, "passed": False}, (), None, str(uv_reason)
+    if not cmd:
+        return {**meta, "returncode": None, "passed": False}, (), None, st.missing_msg
+    safe_cmd = spec.redact_command(cmd)
+    out = _invoke(ctx, cmd, "contract_break")
+    failed = bool(out.failure_category)
+    detail = {**meta, "returncode": out.result.returncode, "passed": not failed}
+    if not failed:
+        return detail, safe_cmd, None, None
+    raw_msg = (out.result.stderr or out.result.stdout or f"exit {out.result.returncode}").strip()
+    return detail, safe_cmd, (label, safe_cmd, out.result.returncode, telemetry.redact_secrets(raw_msg)[:300], out.failure_category), None
+
+
+def _spec_stage_precheck(st: spec.SpecStage, ready: bool) -> tuple[StageResult, list[str]] | None:
+    if not st.items:
+        return StageResult(st.name, "skipped", summary=st.empty_msg), []
+    if not ready:
+        msg = f"{st.name}: runtime not started"
+        return StageResult(st.name, "unverified", summary=msg), [msg]
+    if all(not cmd and not meta.get("unverified_reason") for _, cmd, meta in st.items):
+        return StageResult(st.name, "unverified", summary=st.missing_msg), [st.missing_msg]
+    return None
+
+
 def _run_spec_stage(ctx: _ExecCtx, st: spec.SpecStage, ready: bool) -> tuple[StageResult, list[str]]:
     start = time.monotonic()
     with telemetry.span(st.span_name) as sp:
-        if not st.items:
-            return StageResult(st.name, "skipped", summary=st.empty_msg), []
-        if not ready or not st.items[0][1]:
-            msg = f"{st.name}: runtime not started" if not ready else st.missing_msg
-            return StageResult(st.name, "unverified", summary=msg), [msg]
-        details, last_cmd, first_fail = [], (), None
-        for label, cmd, meta in st.items:
-            safe_cmd = spec.redact_command(cmd)
-            last_cmd = safe_cmd
-            out = _invoke(ctx, cmd, "contract_break")
-            failed = bool(out.failure_category)
-            details.append({**meta, "returncode": out.result.returncode, "passed": not failed})
-            if failed and first_fail is None:
-                raw_msg = (out.result.stderr or out.result.stdout or f"exit {out.result.returncode}").strip()
-                first_fail = (label, safe_cmd, out.result.returncode, telemetry.redact_secrets(raw_msg)[:300], out.failure_category)
+        if (early := _spec_stage_precheck(st, ready)) is not None:
+            return early
+        details, last_cmd, first_fail, unverified = [], (), None, []
+        for item in st.items:
+            det, safe_cmd, fail_info, uv = _exec_spec_item(ctx, st, item)
+            details.append(det)
+            last_cmd = safe_cmd or last_cmd
+            if uv:
+                unverified.append(uv)
+            if fail_info and first_fail is None:
+                first_fail = fail_info
         if first_fail is not None:
             label, cmd, rc, msg, cat = first_fail
             sp.fail(cat, error_type=st.fail_type, message=f"{label}: {msg}")
-            return StageResult(st.name, "failed", cmd, rc, _ms(start), msg, cat, tuple(details)), []
-        ok = StageResult(st.name, "passed", last_cmd, 0, _ms(start), f"{len(st.items)} verified", details=tuple(details))
-        return ok, []
+            return StageResult(st.name, "failed", cmd, rc, _ms(start), msg, cat, tuple(details)), unverified
+        if unverified:
+            return StageResult(st.name, "unverified", last_cmd, None, _ms(start), "; ".join(unverified), details=tuple(details)), unverified
+        return StageResult(st.name, "passed", last_cmd, 0, _ms(start), f"{len(st.items)} verified", details=tuple(details)), []
 
 
 def _run_state_reset(ctx: _ExecCtx, reset_cmd: Sequence[str]) -> StageResult:

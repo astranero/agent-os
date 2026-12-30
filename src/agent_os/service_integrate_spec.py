@@ -183,16 +183,57 @@ def build_schemathesis_spec(
     )
 
 
-def _arazzo_cmd(which: WhichFn, flow: Path) -> tuple[str, ...]:
-    for tool, args in (
-        ("arazzo-cli", ("run", str(flow))),
-        ("respect", (str(flow), "--coverage")),
-        ("redocly", ("respect", str(flow), "--coverage")),
-        ("uvx", (PINNED_ARAZZO_RUNNER, "run", str(flow))),
+def _extract_arazzo_workflow_ids(flow: Path) -> tuple[list[str], str | None]:
+    """Parse `workflows[].workflowId` entries from an Arazzo YAML specification."""
+    try:
+        data = yaml.safe_load(flow.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        return [], f"{flow.name}: failed to parse Arazzo YAML ({exc})"
+    wfs = data.get("workflows") if isinstance(data, dict) else None
+    if not isinstance(wfs, list) or not wfs:
+        return [], f"{flow.name}: no workflows declared in Arazzo spec"
+    ids = [
+        wf_id for wf in wfs
+        if isinstance(wf, dict) and (wf_id := str(wf.get("workflowId") or "").strip())
+    ]
+    if not ids:
+        return [], f"{flow.name}: no workflowId declared in workflows[]"
+    return ids, None
+
+
+def _resolve_arazzo_runner(which: WhichFn) -> tuple[str, tuple[str, ...]]:
+    for kind, tool, extra in (
+        ("arazzo-runner", "arazzo-runner", ()),
+        ("arazzo-cli", "arazzo-cli", ("run",)),
+        ("respect", "respect", ()),
+        ("redocly", "redocly", ("respect",)),
+        ("arazzo-runner", "uvx", (PINNED_ARAZZO_RUNNER,)),
     ):
-        if (binary := which(tool)):
-            return (binary, *args)
-    return ()
+        if binary := which(tool):
+            return kind, (binary, *extra)
+    return "", ()
+
+
+def _arazzo_flow_items(
+    flow: Path, kind: str, prefix: tuple[str, ...],
+) -> list[tuple[str, tuple[str, ...], dict[str, Any]]]:
+    if not kind:
+        return [(flow.name, (), {"flow": flow.name})]
+    if kind == "arazzo-runner":
+        wf_ids, err = _extract_arazzo_workflow_ids(flow)
+        if err or not wf_ids:
+            return [(flow.name, (), {"flow": flow.name, "unverified_reason": f"arazzo: {err}"})]
+        return [
+            (
+                f"{flow.name}:{wf_id}",
+                (*prefix, "execute-workflow", "--workflow-id", wf_id, str(flow)),
+                {"flow": flow.name, "workflow_id": wf_id},
+            )
+            for wf_id in wf_ids
+        ]
+    if kind in ("respect", "redocly"):
+        return [(flow.name, (*prefix, str(flow), "--coverage"), {"flow": flow.name})]
+    return [(flow.name, (*prefix, str(flow)), {"flow": flow.name})]
 
 
 def build_arazzo_spec(root: Path, which: WhichFn) -> SpecStage:
@@ -202,7 +243,8 @@ def build_arazzo_spec(root: Path, which: WhichFn) -> SpecStage:
     for flow in flows:
         if not paths.is_within_root(flow, root):
             raise IntegrationError(f"Arazzo flow escapes repository root: {flow}")
-    items = tuple((f.name, _arazzo_cmd(which, f), {"flow": f.name}) for f in flows)
+    kind, prefix = _resolve_arazzo_runner(which)
+    items = tuple(item for f in flows for item in _arazzo_flow_items(f, kind, prefix))
     return SpecStage(
         "arazzo", "integrate.arazzo", items,
         "no flows/*.arazzo.yaml files", "arazzo: no Arazzo 1.1.0 CLI runner on PATH", "ArazzoFailed",

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from agent_os import shell_safety_rules
+
 ACTION_CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 ACTION_SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0"
 ACTION_SETUP_NODE = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0"
@@ -147,6 +149,34 @@ __INSTALL_AGENT_OS__
             "${{label_args[@]}}"
 """
 
+_SCAN_PATTERNS_JSON = json.dumps([[lbl, rx.pattern] for lbl, rx in shell_safety_rules.SECRET_PATTERNS])
+_INLINE_CRED_SCAN_PY = f"""\
+import json, pathlib, re, subprocess, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+pats = [(lbl, re.compile(rx)) for lbl, rx in json.loads({json.dumps(_SCAN_PATTERNS_JSON)})]
+files = subprocess.check_output(["git", "-C", str(root), "ls-files"], text=True).splitlines()
+hits = []
+for rel in files:
+    if rel.startswith("tests/"):
+        continue
+    p = root / rel
+    if not p.is_file():
+        continue
+    raw = p.read_bytes()
+    if b"\\x00" in raw[:4096]:
+        continue
+    text = raw.decode("utf-8", errors="ignore")
+    for label, rx in pats:
+        if rx.search(text):
+            hits.append(f"{{rel}}: {{label}}")
+            break
+if hits:
+    print("\\n".join(hits), file=sys.stderr)
+    sys.exit(1)
+print(f"OK: secret scan clean ({{len(files)}} tracked files)")"""
+
+_INDENTED_CRED_SCAN = "\n".join(f"          {ln}" for ln in _INLINE_CRED_SCAN_PY.splitlines())
+
 GITLEAKS_FALLBACK_YAML = f"""\
       - name: OSS security and secret scan fallback on private repos without GHAS
         if: {GHAS_SKIP_GUARD}
@@ -162,7 +192,9 @@ GITLEAKS_FALLBACK_YAML = f"""\
           elif command -v repo-guard >/dev/null 2>&1; then
             repo-guard check "$RUNNER_TEMP/repo" --no-sca --only-secrets
           else
-            echo "::notice::Install gitleaks or repo-guard on runner (or enable ENABLE_GHAS=true) for full static/secret scanning."
+            python3 - "$RUNNER_TEMP/repo" <<'PY'
+{_INDENTED_CRED_SCAN}
+          PY
           fi
 """
 
@@ -178,15 +210,22 @@ CODEQL_RUST_ONLY_YAML = f"""\
         with:
           persist-credentials: false
 
-      - name: Skip CodeQL for unsupported Rust-only stack and run OSS secret check
+      - name: Run Rust static analysis and OSS secret check (CodeQL unsupported for Rust)
         run: |
-          echo "::notice::CodeQL does not analyze Rust-only repositories; running OSS secret check instead."
+          echo "::notice::CodeQL does not analyze Rust-only repositories; running cargo clippy/audit and OSS secret scan instead."
+          if command -v cargo-audit >/dev/null 2>&1; then
+            if [ -f Cargo.toml ]; then cargo audit; fi
+            for mf in services/*/Cargo.toml; do [ -f "$mf" ] && (cd "$(dirname "$mf")" && cargo audit); done
+          else
+            if [ -f Cargo.toml ]; then cargo clippy --all-targets -- -D warnings; fi
+            for mf in services/*/Cargo.toml; do [ -f "$mf" ] && cargo clippy --manifest-path "$mf" --all-targets -- -D warnings; done
+          fi
           if command -v gitleaks >/dev/null 2>&1; then
             gitleaks detect --source . --no-git --redact
-          elif command -v cargo-audit >/dev/null 2>&1; then
-            cargo audit
           else
-            echo "::notice::CodeQL skipped for Rust-only repo; install gitleaks or cargo-audit for additional checks."
+            python3 - . <<'PY'
+{_INDENTED_CRED_SCAN}
+          PY
           fi
 """
 
