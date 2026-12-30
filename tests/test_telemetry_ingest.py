@@ -178,6 +178,106 @@ class TelemetryIngestTests(unittest.TestCase):
         res2 = telemetry_ingest.ingest_transcript(tr)
         self.assertEqual((res2["ingested"], res2["skipped"]), (0, 3))
 
+    def test_ingest_response_model_and_claude_code_otlp_events(self) -> None:
+        tr = self.root / "served-model" / "transcript_full.jsonl"
+        tr.parent.mkdir(parents=True)
+        tr.write_text(
+            json.dumps({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-30T10:00:00Z",
+                "model": "claude-sonnet-4-6",
+                "served_model": "claude-haiku-4-5",
+                "input_tokens": 1200,
+                "output_tokens": 300,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        res = telemetry_ingest.ingest_transcript(tr, trace_id="c" * 32)
+        self.assertEqual(res["ingested"], 1)
+        sp = telemetry.read_spans()[0]
+        self.assertEqual(sp["attributes"]["gen_ai.request.model"], "claude-sonnet-4-6")
+        self.assertEqual(sp["attributes"]["gen_ai.response.model"], "claude-haiku-4-5")
+
+        # Claude Code OTLP JSONL + stream-json assistant events
+        claude_log = self.root / "claude-events.jsonl"
+        claude_lines = [
+            json.dumps({
+                "resourceSpans": [{
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": "d" * 32,
+                            "spanId": "1" * 16,
+                            "name": "claude_code.api_request",
+                            "startTimeUnixNano": "1798624800000000000",
+                            "endTimeUnixNano": "1798624802000000000",
+                            "attributes": [
+                                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-6"}},
+                                {"key": "gen_ai.response.model", "value": {"stringValue": "claude-sonnet-4-6-20260514"}},
+                                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "8000"}},
+                                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "5000"}},
+                                {"key": "gen_ai.usage.cache_creation_input_tokens", "value": {"intValue": "1000"}},
+                                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "400"}},
+                            ],
+                        }]
+                    }]
+                }]
+            }),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-30T10:01:00Z",
+                "message": {
+                    "id": "msg_abc123",
+                    "model": "claude-opus-4-6",
+                    "content": [{"type": "text", "text": "SECRET PROMPT RESPONSE MUST NOT LEAK"}],
+                    "usage": {
+                        "input_tokens": 1500,
+                        "cache_creation_input_tokens": 500,
+                        "cache_read_input_tokens": 10000,
+                        "output_tokens": 250,
+                    },
+                },
+            }),
+            json.dumps({
+                "resourceLogs": [{
+                    "scopeLogs": [{
+                        "logRecords": [{
+                            "timeUnixNano": "1798624900000000000",
+                            "body": {"stringValue": "claude_code.api_request"},
+                            "attributes": [
+                                {"key": "model", "value": {"stringValue": "claude-sonnet-4-6"}},
+                                {"key": "input_tokens", "value": {"intValue": "900"}},
+                                {"key": "cache_read_tokens", "value": {"intValue": "3000"}},
+                                {"key": "cache_creation_tokens", "value": {"intValue": "200"}},
+                                {"key": "output_tokens", "value": {"intValue": "120"}},
+                                {"key": "duration_ms", "value": {"intValue": "1500"}},
+                            ],
+                        }]
+                    }]
+                }]
+            }),
+        ]
+        claude_log.write_text("\n".join(claude_lines) + "\n", encoding="utf-8")
+        c_res = telemetry_ingest.ingest_claude_otlp(
+            claude_log, trace_id="e" * 32, run_attrs={"card_id": "CL-1", "service": "api"}
+        )
+        self.assertEqual(c_res["ingested"], 3)
+        self.assertEqual(c_res["skipped"], 0)
+        c_spans = [s for s in telemetry.read_spans() if s["trace_id"] == "e" * 32]
+        self.assertEqual(len(c_spans), 3)
+        for csp in c_spans:
+            self.assertEqual(telemetry.validate_span(csp), [])
+            self.assertEqual(csp["attributes"]["gen_ai.provider.name"], "anthropic")
+            self.assertEqual(csp["attributes"]["agent_os.card_id"], "CL-1")
+            self.assertNotIn("SECRET PROMPT RESPONSE", json.dumps(csp))
+        models = [s["attributes"]["gen_ai.request.model"] for s in c_spans]
+        self.assertIn("claude-sonnet-4-6", models)
+        self.assertIn("claude-opus-4-6", models)
+        # Re-ingesting is strictly idempotent
+        c_res2 = telemetry_ingest.ingest_claude_otlp(claude_log, trace_id="e" * 32)
+        self.assertEqual((c_res2["ingested"], c_res2["skipped"]), (0, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

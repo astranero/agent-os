@@ -262,6 +262,60 @@ class TelemetryCliTests(unittest.TestCase):
         self.assertIn("baseline", out_lev_txt)
         self.assertIn("pass=100.0%", out_lev_txt)
 
+    def test_where_inclusive_input_tokens_no_double_count_and_effective_input(self) -> None:
+        now = telemetry.time.time_ns()
+        sp = telemetry.Span("chat", "chat", ("f" * 32, "")).set_timing(now - 100, now, span_id="7" * 16)
+        sp.update({
+            "gen_ai.operation.name": "chat",
+            "gen_ai.request.model": "claude-sonnet-4-6",
+            # OTel-inclusive input_tokens (non_cached_input_tokens omitted)
+            "gen_ai.usage.input_tokens": 10000,
+            "gen_ai.usage.cache_read_input_tokens": 7000,
+            "gen_ai.usage.cache_write_input_tokens": 1000,
+            "gen_ai.usage.output_tokens": 500,
+        })
+        telemetry.write_otlp_spans([sp.to_otlp()])
+        code, out, err = self._run_cli(["telemetry", "where", "--since", "all", "--json"])
+        self.assertEqual(code, 0, err)
+        tok = json.loads(out)["tokens"]
+        self.assertEqual(tok["total_input_tokens"], 2000)
+        self.assertEqual(tok["total_cache_read_tokens"], 7000)
+        self.assertEqual(tok["total_cache_write_tokens"], 1000)
+        self.assertEqual(tok["effective_input_tokens"], 3950.0)
+        self.assertEqual(tok["top"][0]["total"], 10500)
+
+    def test_telemetry_prune_keep_days_and_dry_run(self) -> None:
+        today = telemetry.time.strftime("%Y%m%d")
+        s_old = telemetry.Span("verify", "verify", ("1" * 32, "")).to_otlp()
+        s_new = telemetry.Span("verify", "verify", ("2" * 32, "")).to_otlp()
+        telemetry.write_otlp_spans([s_old], file_date="20200101")
+        telemetry.write_otlp_spans([s_old], file_date="20250101")
+        telemetry.write_otlp_spans([s_new], file_date=today)
+        keep_other = self.store / "notes.txt"
+        keep_other.write_text("keep", encoding="utf-8")
+
+        code_dry, out_dry, err_dry = self._run_cli(["telemetry", "prune", "--keep-days", "30", "--dry-run", "--json"])
+        self.assertEqual(code_dry, 0, err_dry)
+        dry_data = json.loads(out_dry)
+        self.assertEqual(len(dry_data["pruned_files"]), 2)
+        self.assertTrue((self.store / "spans-20200101.jsonl").is_file())
+
+        code_run, out_run, err_run = self._run_cli(["telemetry", "prune", "--keep-days", "30", "--json"])
+        self.assertEqual(code_run, 0, err_run)
+        run_data = json.loads(out_run)
+        self.assertEqual(len(run_data["pruned_files"]), 2)
+        self.assertEqual(run_data["kept_files"], 1)
+        self.assertGreater(run_data["freed_bytes"], 0)
+        self.assertFalse((self.store / "spans-20200101.jsonl").exists())
+        self.assertFalse((self.store / "spans-20250101.jsonl").exists())
+        self.assertTrue((self.store / f"spans-{today}.jsonl").is_file())
+        self.assertTrue(keep_other.is_file())
+        self.assertEqual(len(telemetry.read_spans()), 1)
+
+        bad_code, _, bad_err = self._run_cli(["telemetry", "prune", "--keep-days", "-5"])
+        self.assertEqual(bad_code, 2)
+        self.assertIn("keep-days", bad_err.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

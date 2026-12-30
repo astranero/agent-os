@@ -356,3 +356,49 @@ def eligible_span_files(store: Path, since_ns: int | None) -> list[Path]:
     """Return sorted `spans-*.jsonl` files in `store` (never skips files by filename date)."""
     _ = since_ns
     return sorted(store.glob("spans-*.jsonl")) if store.is_dir() else []
+
+
+def _parse_span_file_date(filename: str) -> Any | None:
+    import datetime
+    import re
+
+    match = re.match(r"^spans-(\d{8})\.jsonl$", filename)
+    if not match:
+        return None
+    raw = match.group(1)
+    try:
+        return datetime.date.fromisoformat(f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}")
+    except ValueError:
+        return None
+
+
+def prune_span_files(
+    store: Path,
+    *,
+    keep_days: int = 30,
+    dry_run: bool = False,
+    now_s: float | None = None,
+) -> dict[str, Any]:
+    """Delete `spans-YYYYMMDD.jsonl` files strictly older than `keep_days`."""
+    if isinstance(keep_days, bool) or keep_days < 0:
+        raise ValueError(f"invalid --keep-days value '{keep_days}' (must be >= 0)")
+    import datetime
+
+    ts = datetime.datetime.now(datetime.timezone.utc).timestamp() if now_s is None else now_s
+    cutoff = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).date() - datetime.timedelta(days=keep_days)
+    pruned: list[str] = []
+    kept = freed = 0
+    files = [p for p in sorted(store.glob("spans-*.jsonl")) if p.is_file() and not p.is_symlink()] if store.is_dir() else []
+    for path in files:
+        fdate = _parse_span_file_date(path.name)
+        if fdate is None or fdate >= cutoff:
+            kept += 1
+            continue
+        freed += path.stat().st_size
+        if not dry_run:
+            path.unlink()
+        pruned.append(path.name)
+    return {
+        "directory": str(store), "keep_days": keep_days, "dry_run": dry_run,
+        "cutoff_date": cutoff.isoformat(), "pruned_files": pruned, "kept_files": kept, "freed_bytes": freed,
+    }

@@ -133,8 +133,13 @@ class PropagationTests(TelemetryTestCase):
         os.environ["TRACEPARENT"] = parent
         script = "import os; print(os.environ.get('TRACEPARENT', ''))"
         with telemetry.span("repo_guard.check") as sp:
+            self.assertEqual(os.environ["TRACEPARENT"], parent)
             child_seen = subprocess.run(
-                [sys.executable, "-c", script], capture_output=True, text=True, check=True
+                [sys.executable, "-c", script],
+                env=telemetry.child_env(),
+                capture_output=True,
+                text=True,
+                check=True,
             ).stdout.strip()
             explicit = telemetry.child_env({"PATH": "/bin"})
         self.assertEqual(sp.trace_id, "a" * 32)
@@ -204,6 +209,67 @@ class PropagationTests(TelemetryTestCase):
         self.assertEqual(parents, [("e" * 32, "f" * 16), ("e" * 32, "f" * 16)])
         self.assertEqual(os.environ.get("TRACEPARENT"), external)
 
+    def test_four_parallel_threads_produce_disjoint_traces_without_env_mutation(self) -> None:
+        import threading
+
+        barrier = threading.Barrier(4)
+        results: dict[int, tuple[str, str, str, str, str, str | None]] = {}
+        lock = threading.Lock()
+
+        def worker(idx: int) -> None:
+            with telemetry.span(f"root-{idx}") as root:
+                barrier.wait(timeout=5)
+                env_during_root = os.environ.get("TRACEPARENT")
+                with telemetry.span(f"child-{idx}") as child:
+                    barrier.wait(timeout=5)
+                    child_tp = telemetry.child_env()["TRACEPARENT"]
+                with lock:
+                    results[idx] = (
+                        root.trace_id,
+                        root.parent_span_id,
+                        child.trace_id,
+                        child.parent_span_id,
+                        child_tp,
+                        env_during_root,
+                    )
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5)
+
+        self.assertEqual(len(results), 4)
+        trace_ids = {row[0] for row in results.values()}
+        self.assertEqual(len(trace_ids), 4)
+        for idx, (r_tid, r_pid, c_tid, c_pid, child_tp, env_during) in results.items():
+            self.assertEqual(r_pid, "", f"thread {idx} root must have no parent")
+            self.assertEqual(c_tid, r_tid, f"thread {idx} child must inherit own root trace")
+            self.assertTrue(c_pid, f"thread {idx} child must point to own root span")
+            self.assertTrue(child_tp.startswith(f"00-{r_tid}-"), f"thread {idx} child_env mismatch")
+            self.assertIsNone(env_during, "os.environ['TRACEPARENT'] must never be mutated")
+        self.assertNotIn("TRACEPARENT", os.environ)
+
+    def test_to_otlp_omits_null_and_nan_attributes_while_reader_preserves_schema_defaults(self) -> None:
+        with telemetry.span("verify", service="billing") as sp:
+            sp.set("agent_os.score", float("nan"))
+            sp.set("agent_os.empty", None)
+        raw_spans = telemetry.read_raw_otlp_spans()
+        self.assertEqual(len(raw_spans), 1)
+        otlp_attrs = raw_spans[0]["attributes"]
+        self.assertTrue(otlp_attrs)
+        for item in otlp_attrs:
+            self.assertTrue(item["value"], f"empty AnyValue emitted for key {item['key']!r}")
+        raw_keys = {item["key"] for item in otlp_attrs}
+        self.assertNotIn("agent_os.score", raw_keys)
+        self.assertNotIn("agent_os.empty", raw_keys)
+        self.assertNotIn("agent_os.peak_context_tokens", raw_keys)
+        flat = telemetry.read_spans()[0]
+        for key in telemetry.SCHEMA_KEYS:
+            self.assertIn(key, flat["attributes"])
+        self.assertIsNone(flat["attributes"]["agent_os.peak_context_tokens"])
+        self.assertEqual(telemetry.validate_span(flat), [])
+
 
 class FailOpenTests(TelemetryTestCase):
     def test_read_only_store_never_raises_and_warns_once(self) -> None:
@@ -266,7 +332,7 @@ class FailOpenTests(TelemetryTestCase):
         self.assertEqual(by_name["corrupt"]["attributes"]["gen_ai.provider.name"], "anthropic")
         self.assertEqual(by_name["corrupt"]["attributes"]["gen_ai.usage.input_tokens"], 420)
         self.assertEqual(by_name["corrupt"]["attributes"]["gen_ai.usage.cache_write_input_tokens"], 75)
-        self.assertIsNone(by_name["verify"]["attributes"]["agent_os.score"])
+        self.assertIsNone(by_name["verify"]["attributes"].get("agent_os.score"))
         for file_path in self.store.glob("spans-*.jsonl"):
             self.assertNotIn("NaN", file_path.read_text(encoding="utf-8"))
 
@@ -359,6 +425,59 @@ class OtlpHttpExportTests(TelemetryTestCase):
         self.assertEqual(telemetry.parse_iso_ns("  2026-12-30T05:00:00  "), expected_ns)
         for bad in (None, "", "   ", 12345, "not-a-timestamp", "2026-13-45T99:00:00Z"):
             self.assertIsNone(telemetry.parse_iso_ns(bad))
+
+    def test_otlp_headers_parsed_sent_and_redacted_in_errors(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen_headers: list[dict[str, str]] = []
+        secret_tok = "Bearer secret_mlflow_token_xyz123456"
+
+        class HeaderHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        parsed_hdrs = telemetry.parse_otlp_headers(
+            f"x-mlflow-experiment-id=7, Authorization={secret_tok}, bad\r\nkey=x, noequals"
+        )
+        self.assertEqual(parsed_hdrs, {"x-mlflow-experiment-id": "7", "Authorization": secret_tok})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), HeaderHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            endpoint = f"http://127.0.0.1:{port}/v1/traces"
+            env = {
+                "AGENT_OS_OTLP_ENDPOINT": endpoint,
+                "AGENT_OS_OTLP_HEADERS": f"x-mlflow-experiment-id=7,Authorization={secret_tok}",
+            }
+            with mock.patch.dict(os.environ, env):
+                with telemetry.span("verify", service="billing"):
+                    pass
+            self.assertEqual(len(seen_headers), 1)
+            self.assertEqual(seen_headers[0].get("x-mlflow-experiment-id"), "7")
+            self.assertEqual(seen_headers[0].get("authorization"), secret_tok)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        stderr = io.StringIO()
+        telemetry.reset_warning_state()
+        sp = telemetry.Span("verify", "verify", None).to_otlp()
+        with mock.patch.dict(os.environ, {"AGENT_OS_OTLP_HEADERS": f"Authorization={secret_tok}"}):
+            with mock.patch("agent_os.telemetry.http.client.HTTPSConnection") as https_cls:
+                https_cls.return_value.request.side_effect = OSError(f"upstream rejected {secret_tok}")
+                with redirect_stderr(stderr):
+                    self.assertFalse(telemetry.export_otlp_http([sp], "https://otel.local:4318/v1/traces"))
+        self.assertIn("[REDACTED]", stderr.getvalue())
+        self.assertNotIn("secret_mlflow_token_xyz123456", stderr.getvalue())
 
 
 if __name__ == "__main__":

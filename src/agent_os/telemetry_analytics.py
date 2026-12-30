@@ -26,6 +26,41 @@ _TOKEN_KEYS = (
     "gen_ai.usage.output_tokens", "gen_ai.usage.reasoning_output_tokens",
 )
 _NON_LLM_STAGE_PREFIXES = ("gate.", "quota.", "card.", "ledger.")
+DEFAULT_CACHE_PRICING: dict[str, float] = {"write_5m": 1.25, "write_1h": 2.0, "read": 0.10}
+
+
+def compute_effective_input_tokens(
+    non_cached: float,
+    cache_write: float,
+    cache_read: float,
+    *,
+    provider: str | None = None,
+    cache_ttl: str = "5m",
+    cache_pricing: Mapping[str, Mapping[str, float]] | None = None,
+) -> float:
+    """Compute cache-weighted effective input tokens (`nc + w_write*cw + w_read*cr`)."""
+    prov_key = (provider or "").strip().lower()
+    cfg = DEFAULT_CACHE_PRICING
+    if isinstance(cache_pricing, Mapping):
+        raw = cache_pricing.get(prov_key) or cache_pricing.get("default")
+        if isinstance(raw, Mapping):
+            cfg = {**DEFAULT_CACHE_PRICING, **{str(k): float(v) for k, v in raw.items()}}
+    write_mult = cfg["write_1h"] if str(cache_ttl).strip().lower() == "1h" else cfg["write_5m"]
+    return non_cached + write_mult * cache_write + cfg["read"] * cache_read
+
+
+def _split_input_tokens(attrs: Mapping[str, Any]) -> tuple[float, float, float]:
+    """Return `(non_cached, cache_read, cache_write)` without double-counting OTel inclusive `input_tokens`."""
+    cr_t = _num(attrs.get("gen_ai.usage.cache_read_input_tokens")) or 0.0
+    cw_t = _num(attrs.get("gen_ai.usage.cache_write_input_tokens")) or 0.0
+    nc_raw = _num(attrs.get("gen_ai.usage.non_cached_input_tokens"))
+    if nc_raw is not None:
+        return max(0.0, nc_raw), cr_t, cw_t
+    in_raw = _num(attrs.get("gen_ai.usage.input_tokens")) or 0.0
+    cached_total = cr_t + cw_t
+    if cached_total > 0 and in_raw >= cached_total:
+        return max(0.0, in_raw - cached_total), cr_t, cw_t
+    return max(0.0, in_raw), cr_t, cw_t
 
 
 def compute_wilson_ci(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -155,31 +190,43 @@ def _llm_leaves(group: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(leaves, key=lambda s: (int(s.get("start_ns") or 0), int(s.get("end_ns") or 0)))
 
 
-def _leaf_token_sums(group: Sequence[dict[str, Any]]) -> tuple[float, float, float, list[float]]:
-    nc = cr = tot = 0.0
+def _leaf_token_sums(
+    group: Sequence[dict[str, Any]],
+    *,
+    cache_ttl: str = "5m",
+    cache_pricing: Mapping[str, Mapping[str, float]] | None = None,
+) -> tuple[float, float, float, float, float, list[float]]:
+    nc = cr = cw = eff_in = tot = 0.0
     turns: list[float] = []
     for sp in _llm_leaves(group):
         a = sp.get("attributes") or {}
-        in_t = _first(a.get("gen_ai.usage.non_cached_input_tokens"), a.get("gen_ai.usage.input_tokens")) or 0.0
-        cr_t = _num(a.get("gen_ai.usage.cache_read_input_tokens")) or 0.0
-        cw_t = _num(a.get("gen_ai.usage.cache_write_input_tokens")) or 0.0
+        in_t, cr_t, cw_t = _split_input_tokens(a)
         out_t = _num(a.get("gen_ai.usage.output_tokens")) or 0.0
         reason_t = _num(a.get("gen_ai.usage.reasoning_output_tokens")) or 0.0
+        ttl = str(a.get("agent_os.cache_ttl") or cache_ttl)
+        prov = str(a.get("gen_ai.provider.name") or "") or None
+        eff_in += compute_effective_input_tokens(in_t, cw_t, cr_t, provider=prov, cache_ttl=ttl, cache_pricing=cache_pricing)
         tot += in_t + cr_t + cw_t + out_t + reason_t
-        nc, cr = nc + in_t, cr + cr_t
-        if in_t + cr_t > 0:
-            turns.append(in_t + cr_t)
-    return nc, cr, tot, turns
+        nc, cr, cw = nc + in_t, cr + cr_t, cw + cw_t
+        turn_in = in_t + cr_t + cw_t
+        if turn_in > 0:
+            turns.append(turn_in)
+    return nc, cr, cw, eff_in, tot, turns
 
 
 def _make_row(cid: str, att: int, vals: dict[str, Any]) -> dict[str, Any]:
     it, pt = vals["init_t"], vals["peak_t"]
     bucket = "unknown" if it is None else next((lbl for lim, lbl in ((25_000, "0-25k"), (50_000, "25k-50k"), (75_000, "50k-75k")) if it <= lim), ">75k")
     ratio = (pt / it) if (it is not None and it > 0 and pt is not None) else None
+    cw = float(vals.get("cw", 0.0))
+    eff_in = vals.get("eff_in")
+    if eff_in is None:
+        eff_in = compute_effective_input_tokens(float(vals["nc"]), cw, float(vals["cr"]))
     return {
         "card_id": cid, "attempt": att, "passed": bool(vals["passed"]), "card_finished": bool(vals["finished"]),
         "initial_tokens": it, "peak_tokens": pt, "growth_ratio": ratio, "non_cached": vals["nc"],
-        "cache_read": vals["cr"], "total_tokens": vals["tot"], "quota_pct": vals["quota"],
+        "cache_read": vals["cr"], "cache_write": cw, "effective_input": float(eff_in),
+        "total_tokens": vals["tot"], "quota_pct": vals["quota"],
         "bucket": bucket, "complexity": _bucket_cx(vals["loc"], vals["files"]),
     }
 
@@ -199,9 +246,16 @@ def _extract_context_bounds(attrs: Sequence[dict[str, Any]], la: dict[str, Any],
     return init_t, peak_t
 
 
-def _span_attempt_row(key: tuple[str, int], group: list[dict[str, Any]], la: dict[str, Any], card: dict[str, Any], has_card_id: bool) -> dict[str, Any]:
+def _span_attempt_row(
+    key: tuple[str, int],
+    group: list[dict[str, Any]],
+    la: dict[str, Any],
+    card: dict[str, Any],
+    has_card_id: bool,
+    cache_cfg: tuple[str, Mapping[str, Mapping[str, float]] | None] = ("5m", None),
+) -> dict[str, Any]:
     ordered = sorted(group, key=lambda s: (int(s.get("start_ns") or 0), int(s.get("end_ns") or 0)))
-    nc, cr, tot, turns = _leaf_token_sums(ordered)
+    nc, cr, cw, eff_in, tot, turns = _leaf_token_sums(ordered, cache_ttl=cache_cfg[0], cache_pricing=cache_cfg[1])
     attrs = [s.get("attributes") or {} for s in ordered]
     init_t, peak_t = _extract_context_bounds(attrs, la, turns)
     passed = _resolve_passed(la, card, ordered)
@@ -209,18 +263,27 @@ def _span_attempt_row(key: tuple[str, int], group: list[dict[str, Any]], la: dic
     quota = _first(la.get("quota_pct_used"), *_attr_values(attrs, "agent_os.quota_pct"), *_attr_values(attrs, "agent_os.quota_pct_used"))
     return _make_row(key[0], key[1], {
         "passed": passed, "finished": finished, "init_t": init_t, "peak_t": peak_t,
-        "nc": nc, "cr": cr, "tot": tot, "quota": quota,
+        "nc": nc, "cr": cr, "cw": cw, "eff_in": eff_in, "tot": tot, "quota": quota,
         "loc": _first(la.get("net_loc"), card.get("net_loc")), "files": _first(la.get("files_touched"), card.get("files_touched")),
     })
 
 
-def _ledger_row(cid: str, num: int, att: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
+def _ledger_row(
+    cid: str,
+    num: int,
+    att: dict[str, Any],
+    card: dict[str, Any],
+    cache_cfg: tuple[str, Mapping[str, Mapping[str, float]] | None] = ("5m", None),
+) -> dict[str, Any]:
     nc, cr = _num(att.get("non_cached_input_tokens")) or 0.0, _num(att.get("cache_read_tokens")) or 0.0
-    tot = nc + cr + (_num(att.get("cache_write_tokens")) or 0.0) + (_num(att.get("output_tokens")) or 0.0) + (_num(att.get("reasoning_output_tokens")) or 0.0)
+    cw = _num(att.get("cache_write_tokens")) or 0.0
+    eff_in = compute_effective_input_tokens(nc, cw, cr, cache_ttl=cache_cfg[0], cache_pricing=cache_cfg[1])
+    tot = nc + cr + cw + (_num(att.get("output_tokens")) or 0.0) + (_num(att.get("reasoning_output_tokens")) or 0.0)
     return _make_row(cid, num, {
         "passed": _resolve_passed(att, card, ()), "finished": card.get("status") == "completed",
         "init_t": _num(att.get("initial_context_tokens")), "peak_t": _num(att.get("peak_context_tokens")),
-        "nc": nc, "cr": cr, "tot": tot, "quota": _first(att.get("quota_pct_used"), card.get("quota_pct_used")),
+        "nc": nc, "cr": cr, "cw": cw, "eff_in": eff_in, "tot": tot,
+        "quota": _first(att.get("quota_pct_used"), card.get("quota_pct_used")),
         "loc": _first(att.get("net_loc"), card.get("net_loc")), "files": _first(att.get("files_touched"), card.get("files_touched")),
     })
 
@@ -237,7 +300,14 @@ def _has_context_or_llm_signal(sp: dict[str, Any]) -> bool:
     return attrs.get("agent_os.initial_context_tokens") is not None or attrs.get("agent_os.peak_context_tokens") is not None
 
 
-def _join_attempts(spans: Sequence[dict[str, Any]], ledgers: Sequence[dict[str, Any]], cutoff_ns: int | None = None) -> list[dict[str, Any]]:
+def _join_attempts(
+    spans: Sequence[dict[str, Any]],
+    ledgers: Sequence[dict[str, Any]],
+    cutoff_ns: int | None = None,
+    *,
+    cache_ttl: str = "5m",
+    cache_pricing: Mapping[str, Mapping[str, float]] | None = None,
+) -> list[dict[str, Any]]:
     cards, lmap = _index_ledgers(ledgers)
     index = _span_index(spans)
     groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
@@ -251,8 +321,16 @@ def _join_attempts(spans: Sequence[dict[str, Any]], ledgers: Sequence[dict[str, 
         groups[(cid, att)].append(sp)
         if cid_raw:
             explicit_card.add((cid, att))
-    span_rows = [_span_attempt_row(k, g, lmap.get(k, {}), cards.get(k[0], {}), k in explicit_card) for k, g in sorted(groups.items())]
-    ledger_rows = [_ledger_row(cid, num, att, cards[cid]) for (cid, num), att in sorted(lmap.items()) if (cid, num) not in groups and _ledger_in_window(att, cards[cid], cutoff_ns)]
+    cache_cfg = (cache_ttl, cache_pricing)
+    span_rows = [
+        _span_attempt_row(k, g, lmap.get(k, {}), cards.get(k[0], {}), k in explicit_card, cache_cfg)
+        for k, g in sorted(groups.items())
+    ]
+    ledger_rows = [
+        _ledger_row(cid, num, att, cards[cid], cache_cfg)
+        for (cid, num), att in sorted(lmap.items())
+        if (cid, num) not in groups and _ledger_in_window(att, cards[cid], cutoff_ns)
+    ]
     return [*span_rows, *ledger_rows]
 
 
@@ -260,44 +338,80 @@ def _group_rows_duckdb(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     import duckdb
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE attempts (bucket VARCHAR, complexity VARCHAR, passed BOOLEAN, init_t DOUBLE, peak_t DOUBLE, ratio DOUBLE, nc DOUBLE, cr DOUBLE)")
+        con.execute("CREATE TABLE attempts (bucket VARCHAR, complexity VARCHAR, passed BOOLEAN, init_t DOUBLE, peak_t DOUBLE, ratio DOUBLE, nc DOUBLE, cr DOUBLE, cw DOUBLE, eff_in DOUBLE)")
         params = [
-            [r["bucket"], r["complexity"], bool(r["passed"]), r["initial_tokens"], r["peak_tokens"], r["growth_ratio"], r["non_cached"], r["cache_read"]]
+            [r["bucket"], r["complexity"], bool(r["passed"]), r["initial_tokens"], r["peak_tokens"], r["growth_ratio"], r["non_cached"], r["cache_read"], r["cache_write"], r["effective_input"]]
             for r in rows
         ]
         if hasattr(con, "executemany"):
-            con.executemany("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params)
+            con.executemany("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params)
         else:
             for p in params:
-                con.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", p)
-        return list(con.execute("SELECT bucket, complexity, COUNT(*), SUM(CASE WHEN passed THEN 1 ELSE 0 END), MEDIAN(init_t), MEDIAN(peak_t), MEDIAN(ratio), SUM(nc), SUM(cr) FROM attempts GROUP BY bucket, complexity").fetchall())
+                con.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p)
+        return list(con.execute("SELECT bucket, complexity, COUNT(*), SUM(CASE WHEN passed THEN 1 ELSE 0 END), MEDIAN(init_t), MEDIAN(peak_t), MEDIAN(ratio), SUM(nc), SUM(cr), SUM(cw), SUM(eff_in) FROM attempts GROUP BY bucket, complexity").fetchall())
     finally:
         con.close()
 
 
-def _group_rows(rows: list[dict[str, Any]], use_db: bool) -> list[tuple[Any, ...]]:
-    if use_db:
-        return _group_rows_duckdb(rows)
+def _group_rows_stdlib(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         grouped[(r["bucket"], r["complexity"])].append(r)
-    return [(b, c, len(rs), sum(1 for x in rs if x["passed"]), _med([x["initial_tokens"] for x in rs]), _med([x["peak_tokens"] for x in rs]), _med([x["growth_ratio"] for x in rs]), sum(x["non_cached"] for x in rs), sum(x["cache_read"] for x in rs)) for (b, c), rs in grouped.items()]
+    return [
+        (
+            b, c, len(rs), sum(1 for x in rs if x["passed"]),
+            _med([x["initial_tokens"] for x in rs]), _med([x["peak_tokens"] for x in rs]),
+            _med([x["growth_ratio"] for x in rs]), sum(x["non_cached"] for x in rs),
+            sum(x["cache_read"] for x in rs), sum(x["cache_write"] for x in rs),
+            sum(x["effective_input"] for x in rs),
+        )
+        for (b, c), rs in grouped.items()
+    ]
+
+
+def _group_rows_with_engine(rows: list[dict[str, Any]], use_db: bool) -> tuple[list[tuple[Any, ...]], str]:
+    if use_db:
+        try:
+            import duckdb
+            duck_err = getattr(duckdb, "Error", RuntimeError)
+            err_types = (ImportError, OSError, RuntimeError, AttributeError, ValueError, duck_err) if isinstance(duck_err, type) and issubclass(duck_err, BaseException) else (ImportError, OSError, RuntimeError, AttributeError, ValueError)
+            try:
+                return _group_rows_duckdb(rows), "duckdb"
+            except err_types:
+                pass
+        except (ImportError, OSError):
+            pass
+    return _group_rows_stdlib(rows), "stdlib"
+
+
+def _bucket_cache_metrics(row: tuple[Any, ...]) -> tuple[float | None, float]:
+    nc = _num(row[7]) or 0.0
+    cr = _num(row[8]) or 0.0
+    cw = (_num(row[9]) or 0.0) if len(row) > 9 else 0.0
+    raw_eff = _num(row[10]) if len(row) > 10 else None
+    eff = compute_effective_input_tokens(nc, cw, cr) if raw_eff is None else raw_eff
+    return _div(cr, nc + cw + cr), round(eff, 1)
+
+
+def _round_opt(value: Any, digits: int) -> float | None:
+    parsed = _num(value)
+    return None if parsed is None else round(parsed, digits)
 
 
 def _format_one_bucket(row: tuple[Any, ...], min_warn: int, min_recal: int) -> dict[str, Any]:
-    b, c, raw_n, raw_succ, raw_init, raw_peak, raw_ratio, raw_nc, raw_cr = row
-    n, succ = int(raw_n), int(raw_succ or 0)
-    m_init, m_peak, m_ratio = _num(raw_init), _num(raw_peak), _num(raw_ratio)
-    nc, cr = _num(raw_nc) or 0.0, _num(raw_cr) or 0.0
+    n, succ = int(row[2]), int(row[3] or 0)
     lo, hi = compute_wilson_ci(succ, n)
+    hit_rate, eff_in = _bucket_cache_metrics(row)
+    tier = "calibrated_recommendation" if n >= min_recal else ("directional_warning" if n >= min_warn else "suppressed")
     return {
-        "initial_context_bucket": str(b), "complexity": str(c), "n": n, "successes": succ,
+        "initial_context_bucket": str(row[0]), "complexity": str(row[1]), "n": n, "successes": succ,
         "pass_rate": _div(succ, n) or 0.0, "wilson_ci_95": [round(lo, 4), round(hi, 4)],
-        "median_initial_tokens": None if m_init is None else round(m_init, 1),
-        "median_peak_tokens": None if m_peak is None else round(m_peak, 1),
-        "median_growth_ratio": None if m_ratio is None else round(m_ratio, 2),
-        "cache_hit_rate": _div(cr, nc + cr),
-        "recommendation_tier": "calibrated_recommendation" if n >= min_recal else ("directional_warning" if n >= min_warn else "suppressed"),
+        "median_initial_tokens": _round_opt(row[4], 1),
+        "median_peak_tokens": _round_opt(row[5], 1),
+        "median_growth_ratio": _round_opt(row[6], 2),
+        "cache_hit_rate": hit_rate,
+        "effective_input_tokens": eff_in,
+        "recommendation_tier": tier,
     }
 
 
@@ -311,16 +425,61 @@ def _build_recommendations(buckets: list[dict[str, Any]], min_warn: int, min_rec
     return recs
 
 
+def _aggregate_overall_totals(rows: list[dict[str, Any]]) -> tuple[int, dict[str, float], list[float], list[float | None]]:
+    finished_ids: set[str] = set()
+    totals = {"nc": 0.0, "cr": 0.0, "cw": 0.0, "eff_in": 0.0, "tot": 0.0}
+    quotas: list[float] = []
+    ratios: list[float | None] = []
+    for r in rows:
+        if r["card_finished"] and r["card_id"]:
+            finished_ids.add(str(r["card_id"]))
+        totals["nc"] += r["non_cached"]
+        totals["cr"] += r["cache_read"]
+        totals["cw"] += r["cache_write"]
+        totals["eff_in"] += r["effective_input"]
+        totals["tot"] += r["total_tokens"]
+        if r["quota_pct"] is not None:
+            quotas.append(r["quota_pct"])
+        ratios.append(r["growth_ratio"])
+    return len(finished_ids), totals, quotas, ratios
+
+
 def _overall_metrics(rows: list[dict[str, Any]]) -> tuple[int, dict[str, Any]]:
-    fin_n = len({r["card_id"] for r in rows if r["card_finished"] and r["card_id"]})
-    nc, cr = sum(r["non_cached"] for r in rows), sum(r["cache_read"] for r in rows)
-    quotas, med_r = [r["quota_pct"] for r in rows if r["quota_pct"] is not None], _med([r["growth_ratio"] for r in rows])
+    fin_n, totals, quotas, ratios = _aggregate_overall_totals(rows)
+    med_r = _med(ratios)
     return fin_n, {
-        "cache_hit_rate": _div(cr, nc + cr),
+        "cache_hit_rate": _div(totals["cr"], totals["nc"] + totals["cw"] + totals["cr"]),
+        "effective_input_tokens": round(totals["eff_in"], 1),
+        "effective_input_per_finished_card": _div(totals["eff_in"], fin_n, 1),
         "median_growth_ratio": None if med_r is None else round(med_r, 2),
-        "tokens_per_finished_card": _div(sum(r["total_tokens"] for r in rows), fin_n, 1),
+        "tokens_per_finished_card": _div(totals["tot"], fin_n, 1),
         "quota_per_finished_card": _div(sum(quotas), fin_n, 2) if quotas else None,
     }
+
+
+def _collect_model_drift(spans: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    index = _span_index(spans)
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    cards_by_pair: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for sp in spans:
+        attrs = sp.get("attributes") or {}
+        req = str(attrs.get("gen_ai.request.model") or "").strip()
+        resp = str(attrs.get("gen_ai.response.model") or "").strip()
+        if req and resp and req != resp:
+            pair = (req, resp)
+            counts[pair] += 1
+            if (cid := _inherited_attr(sp, "agent_os.card_id", index)):
+                cards_by_pair[pair].add(str(cid))
+    return [
+        {
+            "request_model": req,
+            "response_model": resp,
+            "count": cnt,
+            "cards": sorted(cards_by_pair[(req, resp)]),
+            "message": f"[model_drift] requested '{req}' but served '{resp}' ({cnt} span(s))",
+        }
+        for (req, resp), cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
 
 
 def _thrash_diag(rows: list[dict[str, Any]]) -> dict[str, int]:
@@ -345,12 +504,21 @@ def _filtered_spans(spans: Sequence[dict[str, Any]] | None, cutoff_ns: int | Non
 def build_calibration_report(spans: Sequence[dict[str, Any]] | None = None, ledgers: Sequence[dict[str, Any]] | None = None, *, since: str = "30d", telemetry_dir: Path | str | None = None, runs_dir: Path | str | None = None, **opts: Any) -> dict[str, Any]:
     """Compute stratified exogenous context-rot calibration report (callable by CLI and `build report`)."""
     cutoff_ns = _window_bounds(since, opts.get("now_ns"))
-    rows = _join_attempts(_filtered_spans(spans, cutoff_ns, telemetry_dir), _load_ledgers(runs_dir) if ledgers is None else list(ledgers), cutoff_ns)
+    filtered = _filtered_spans(spans, cutoff_ns, telemetry_dir)
+    cache_ttl = str(opts.get("cache_ttl") or "5m")
+    cache_pricing = opts.get("cache_pricing")
+    rows = _join_attempts(filtered, _load_ledgers(runs_dir) if ledgers is None else list(ledgers), cutoff_ns, cache_ttl=cache_ttl, cache_pricing=cache_pricing)
     min_warn, min_recal = _load_sample_floors(opts.get("policy_root"))
     use_db = bool(opts.get("use_duckdb", True)) and bool(rows) and duckdb_available()
-    buckets = [_format_one_bucket(r, min_warn, min_recal) for r in sorted(_group_rows(rows, use_db), key=lambda t: (t[1], _BUCKET_ORDER.index(t[0]) if t[0] in _BUCKET_ORDER else 9))]
+    grouped, engine = _group_rows_with_engine(rows, use_db)
+    buckets = [_format_one_bucket(r, min_warn, min_recal) for r in sorted(grouped, key=lambda t: (t[1], _BUCKET_ORDER.index(t[0]) if t[0] in _BUCKET_ORDER else 9))]
     fin_n, overall = _overall_metrics(rows)
-    return {"since": since, "engine": "duckdb" if use_db else "stdlib", "attempts_count": len(rows), "finished_cards": fin_n, "sample_floors": {"directional_warning": min_warn, "calibrated_recommendation": min_recal}, "overall": overall, "buckets": buckets, "recommendations": _build_recommendations(buckets, min_warn, min_recal), "thrashing_diagnostics": _thrash_diag(rows)}
+    return {
+        "since": since, "engine": engine, "attempts_count": len(rows), "finished_cards": fin_n,
+        "sample_floors": {"directional_warning": min_warn, "calibrated_recommendation": min_recal},
+        "overall": overall, "buckets": buckets, "recommendations": _build_recommendations(buckets, min_warn, min_recal),
+        "model_drift": _collect_model_drift(filtered), "thrashing_diagnostics": _thrash_diag(rows),
+    }
 
 
 def _fmt_opt(value: Any, suffix: str = "") -> str:
@@ -363,14 +531,18 @@ def render_calibration_report(report: Mapping[str, Any]) -> str:
     floors = report.get("sample_floors") or {}
     min_w, min_r = floors.get("directional_warning", DEFAULT_MIN_WARN), floors.get("calibrated_recommendation", DEFAULT_MIN_RECALIBRATE)
     chr_txt = f"{ov['cache_hit_rate'] * 100:.1f}%" if ov["cache_hit_rate"] is not None else "n/a"
-    return "\n".join([
+    lines = [
         f"Context calibration (--since {report['since']}, engine={report['engine']}) | {report['attempts_count']} attempt(s), {report['finished_cards']} finished card(s)",
-        f"Overall: cache_hit={chr_txt}  median_growth={_fmt_opt(ov['median_growth_ratio'], 'x')}  tokens/card={_fmt_opt(ov['tokens_per_finished_card'])}  quota/card={_fmt_opt(ov['quota_per_finished_card'])}",
+        f"Overall: cache_hit={chr_txt}  eff_in={_fmt_opt(ov.get('effective_input_tokens'))}  median_growth={_fmt_opt(ov['median_growth_ratio'], 'x')}  tokens/card={_fmt_opt(ov['tokens_per_finished_card'])}  quota/card={_fmt_opt(ov['quota_per_finished_card'])}",
         f"Thrashing diagnostics (endogenous peak): high_growth(>=2.5x)={td['high_growth_attempts']}  peak>100k={td['peak_over_100k_attempts']}",
         "Stratified pass rates (initial_context_tokens x complexity, Wilson 95% CI):",
         *(f"  {b['initial_context_bucket']:<8} {b['complexity']:<8} n={b['n']:<4} pass={b['pass_rate'] * 100:5.1f}%  Wilson 95% CI=[{b['wilson_ci_95'][0] * 100:4.1f}%, {b['wilson_ci_95'][1] * 100:4.1f}%]  growth={_fmt_opt(b['median_growth_ratio'], 'x')}  [{b['recommendation_tier']}]" for b in report["buckets"]),
         "Recommendations: " + (f"suppressed (need n>={min_w} directional / n>={min_r} calibrated per stratum)" if not report["recommendations"] else "\n" + "\n".join(f"  - {r['message']}" for r in report["recommendations"])),
-    ])
+    ]
+    drift = report.get("model_drift") or []
+    if drift:
+        lines.append("Model drift alerts:\n" + "\n".join(f"  - {d['message']}" for d in drift))
+    return "\n".join(lines)
 
 
 def run_context_cli(options: Any) -> int:
