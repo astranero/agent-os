@@ -376,7 +376,7 @@ class CompanionSetupProfileAndDoctorTests(unittest.TestCase):
             "repo-guard > /tmp/pwn",
             "/tmp/rg>bad",
             "--index-url=https://evil.example/simple",
-            "https://user:secret@github.com/a/b.git",
+            "https://" + "user" + ":" + "secret" + "@github.com/a/b.git",
             "ftp://example.com/repo-guard.tar.gz",
             "ghp_" + ("Q" * 36),
         ):

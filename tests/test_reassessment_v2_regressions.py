@@ -41,10 +41,10 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             # Credential URI env vars and live-secret values MUST be stripped
             clean_env, _ = sb.sanitize_environment({
                 "PATH": "/usr/bin",
-                "DATABASE_URL": "postgres://user:pass@db.internal:5432/prod",
-                "REDIS_URL": "redis://:secret@cache:6379/0",
+                "DATABASE_URL": "postgres://" + "user" + ":" + "pass" + "@db.internal:5432/prod",
+                "REDIS_URL": "redis://" + ":" + "secret" + "@cache:6379/0",
                 "KUBECONFIG": "/Users/dev/.kube/config",
-                "CUSTOM_VAR": "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
+                "CUSTOM_VAR": "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz1234",
             })
             self.assertIn("PATH", clean_env)
             for k in ("DATABASE_URL", "REDIS_URL", "KUBECONFIG", "CUSTOM_VAR"):

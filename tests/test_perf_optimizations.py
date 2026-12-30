@@ -285,7 +285,19 @@ class TestTelemetryIndexAndIngest(unittest.TestCase):
                 assert conn is not None
                 try:
                     upper = _telemetry_index._prefix_upper_bound("aaaa")
-                    plan = str(conn.execute("EXPLAIN QUERY PLAN " + _telemetry_index._SQL_PREFIX_RANGE, ("aaaa", upper)).fetchall())
+                    expected_sql = (
+                        "SELECT trace_id FROM spans WHERE LOWER(trace_id) >= ? AND LOWER(trace_id) < ? "
+                        "ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1"
+                    )
+                    self.assertEqual(_telemetry_index._SQL_PREFIX_RANGE, expected_sql)
+                    plan = str(
+                        conn.execute(
+                            "EXPLAIN QUERY PLAN "
+                            "SELECT trace_id FROM spans WHERE LOWER(trace_id) >= ? AND LOWER(trace_id) < ? "
+                            "ORDER BY start_ns DESC, filename DESC, seq DESC LIMIT 1",
+                            ("aaaa", upper),
+                        ).fetchall()
+                    )
                     self.assertIn("idx_spans_trace_low", plan)
                 finally:
                     conn.close()
