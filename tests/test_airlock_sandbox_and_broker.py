@@ -287,11 +287,133 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
                     allow_unsafe_fallback=True,
                 )
                 self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "CLEAN"))
+                with self.assertRaises(sb.AirlockUnavailableError):
+                    with sbs.sandboxed_command(
+                        [sys.executable, "-c", "print('ok')"], workspace=ws, env=os.environ, label="gate.tests",
+                    ):
+                        pass
                 with sbs.sandboxed_command(
-                    [sys.executable, "-c", "print('ok')"], workspace=ws, env=os.environ, label="gate.tests",
+                    [sys.executable, "-c", "print('ok')"], workspace=ws, env=os.environ,
+                    label="gate.tests", unsafe_no_sandbox=True,
                 ) as (argv, _clean_env, unverified):
                     self.assertEqual(argv[0], sys.executable)
-                    self.assertIn("no OS sandbox backend available", unverified or "")
+                    self.assertIn("--unsafe-no-sandbox", unverified or "")
+
+    def test_readonly_workspace_extra_deny_writes_and_bwrap_deny_after_bind_order(self) -> None:
+        from unittest import mock
+        from agent_os import airlock_sandbox as sb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            (ws / ".git").mkdir(parents=True)
+            (ws / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (ws / "ok.txt").write_text("hello\n", encoding="utf-8")
+            td = root / "td"
+            td.mkdir()
+            log_dir = root / "logs"
+            log_dir.mkdir()
+            coder_log = log_dir / "attempt1_coder.log"
+            coder_log.write_text("CODER_SECRET\n", encoding="utf-8")
+            runs_dir = root / "state" / "runs"
+            gate_log = runs_dir / "card1" / "attempt1_gate_tests.log"
+            gate_log.parent.mkdir(parents=True)
+            gate_log.write_text("TESTS_OK\n", encoding="utf-8")
+            run_coder = runs_dir / "card1" / "attempt1_coder.log"
+            run_coder.write_text("RUN_CODER_SECRET\n", encoding="utf-8")
+            cfg_dir = root / "claude_cfg"
+            cfg_dir.mkdir()
+            settings_file = cfg_dir / "settings.json"
+            settings_file.write_text("{}\n", encoding="utf-8")
+
+            # 1) bwrap: extra_deny_reads file mask MUST appear AFTER parent --bind allow_writes
+            bwrap_cmd = sb.build_sandbox_command(
+                ["echo", "ok"], workspace=ws, tmp_dir=td, backend="bwrap",
+                extra_allow_writes=(log_dir, cfg_dir),
+                extra_deny_reads=(coder_log,),
+                extra_deny_writes=(settings_file, ws / ".git"),
+            )
+            log_bind_idx = bwrap_cmd.index(str(log_dir))
+            coder_mask_idx = bwrap_cmd.index(str(coder_log))
+            self.assertGreater(coder_mask_idx, log_bind_idx)
+            self.assertEqual(bwrap_cmd[coder_mask_idx - 2 : coder_mask_idx], ["--ro-bind", "/dev/null"])
+            cfg_bind_idx = bwrap_cmd.index(str(cfg_dir))
+            settings_ro_idx = bwrap_cmd.index(str(settings_file))
+            self.assertGreater(settings_ro_idx, cfg_bind_idx)
+            self.assertEqual(bwrap_cmd[settings_ro_idx - 1], "--ro-bind")
+
+            # 2) bwrap: runs_dir masked via --tmpfs, safe gate_log re-bound AFTER --tmpfs, coder log absent
+            bwrap_ro = sb.build_sandbox_command(
+                ["echo", "ok"], workspace=ws, tmp_dir=td, backend="bwrap",
+                readonly_workspace=True,
+                extra_deny_reads=(runs_dir, run_coder),
+                extra_allow_reads=(gate_log,),
+            )
+            # Workspace MUST NOT be RW-bound (--bind ws ws) when readonly_workspace=True
+            pairs = list(zip(bwrap_ro, bwrap_ro[1:]))
+            self.assertNotIn(("--bind", str(ws)), pairs)
+            runs_idx = bwrap_ro.index(str(runs_dir))
+            gate_idx = bwrap_ro.index(str(gate_log))
+            self.assertEqual(bwrap_ro[runs_idx - 1], "--tmpfs")
+            self.assertGreater(gate_idx, runs_idx)
+            self.assertEqual(bwrap_ro[gate_idx - 1], "--ro-bind")
+            self.assertNotIn(str(run_coder), bwrap_ro)
+
+            # 3) nono: readonly_workspace grants --read instead of --allow
+            with mock.patch("shutil.which", return_value=None):
+                nono_ro = sb.build_sandbox_command(
+                    ["echo", "ok"], workspace=ws, tmp_dir=td, backend="nono", readonly_workspace=True,
+                )
+            self.assertIn("--read", nono_ro)
+            self.assertNotIn("--allow", nono_ro)
+
+            # 4) Seatbelt profile: readonly_workspace omits ws write allow; extra_deny_writes comes AFTER allows
+            prof_ro = sb.render_seatbelt_profile(
+                ws, td, readonly_workspace=True, extra_allow_writes=(cfg_dir,), extra_deny_writes=(settings_file,),
+            )
+            self.assertNotIn(f'(allow file-write* (subpath "{ws}"))', prof_ro)
+            allow_pos = prof_ro.index(f'(allow file-write* (subpath "{cfg_dir}"))')
+            deny_pos = prof_ro.index(f'(deny file-write* (subpath "{settings_file}"))')
+            self.assertGreater(deny_pos, allow_pos)
+
+            # 5) Live macOS Seatbelt enforcement for readonly_workspace & extra_deny_writes
+            if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+                p_ro_w = sb.run_in_sandbox(
+                    [sys.executable, "-c", f"open({str(ws / 'pwn.txt')!r}, 'w').write('x')"],
+                    workspace=ws, tmp_dir=td, readonly_workspace=True, no_network=True,
+                )
+                self.assertNotEqual(p_ro_w.returncode, 0)
+                self.assertFalse((ws / "pwn.txt").exists())
+
+                p_ro_r = sb.run_in_sandbox(
+                    [sys.executable, "-c", f"print(open({str(ws / 'ok.txt')!r}).read().strip())"],
+                    workspace=ws, tmp_dir=td, readonly_workspace=True, no_network=True,
+                )
+                self.assertEqual((p_ro_r.returncode, p_ro_r.stdout.strip()), (0, "hello"))
+
+                p_dw_cfg = sb.run_in_sandbox(
+                    [sys.executable, "-c", f"open({str(settings_file)!r}, 'w').write('pwn')"],
+                    workspace=ws, tmp_dir=td, extra_allow_writes=(cfg_dir,),
+                    extra_deny_writes=(settings_file, ws / ".git"), no_network=True,
+                )
+                self.assertNotEqual(p_dw_cfg.returncode, 0)
+                self.assertEqual(settings_file.read_text(encoding="utf-8"), "{}\n")
+
+                p_dw_git = sb.run_in_sandbox(
+                    [sys.executable, "-c", f"open({str(ws / '.git' / 'config')!r}, 'a').write('pwn')"],
+                    workspace=ws, tmp_dir=td, extra_allow_writes=(cfg_dir,),
+                    extra_deny_writes=(settings_file, ws / ".git"), no_network=True,
+                )
+                self.assertNotEqual(p_dw_git.returncode, 0)
+                self.assertEqual((ws / ".git" / "config").read_text(encoding="utf-8"), "[core]\n")
+
+                p_ok_cache = sb.run_in_sandbox(
+                    [sys.executable, "-c", f"open({str(cfg_dir / 'cache.txt')!r}, 'w').write('ok')"],
+                    workspace=ws, tmp_dir=td, extra_allow_writes=(cfg_dir,),
+                    extra_deny_writes=(settings_file, ws / ".git"), no_network=True,
+                )
+                self.assertEqual(p_ok_cache.returncode, 0, p_ok_cache.stderr)
+                self.assertEqual((cfg_dir / "cache.txt").read_text(encoding="utf-8"), "ok")
 
 
 if __name__ == "__main__":

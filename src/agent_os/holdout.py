@@ -190,12 +190,10 @@ def _execute_overlay(worktree: Path, holdout_root: Path, timeout_s: int, *, unsa
                 unverified_surf = "Holdout tests ran unsandboxed (--unsafe-no-sandbox)"
                 proc = subprocess.run(cmd, cwd=str(ws), env=clean_env, capture_output=True, text=True, timeout=max(1, int(timeout_s)), check=False)
             else:
-                if airlock_sandbox.resolve_backend("auto") is None:
-                    unverified_surf = "Holdout tests ran unsandboxed (no OS sandbox backend available)"
                 proc = airlock_sandbox.run_in_sandbox(
                     cmd, workspace=ws, tmp_dir=tmp_dir, env=clean_env, pre_sanitized=True,
                     no_network=True, extra_deny_reads=deny_reads,
-                    extra_allow_reads=(Path(__file__).resolve(),), allow_unsafe_fallback=True,
+                    extra_allow_reads=(Path(__file__).resolve(),), allow_unsafe_fallback=False,
                     timeout=max(1, int(timeout_s)),
                 )
         except subprocess.TimeoutExpired:

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -101,9 +102,46 @@ def build_runner_deny_reads(
 ) -> tuple[Path, ...]:
     """Compute kernel read-denial paths (holdout, runs, sibling services, and coder logs for verifier)."""
     extra: list[Path] = []
-    if not is_coder and log_path.parent.is_dir():
-        extra.extend(sorted(log_path.parent.glob("attempt*_coder*.log")))
+    if not is_coder:
+        for cand_dir in (log_path.parent, log_path.parent.parent):
+            if cand_dir.is_dir():
+                extra.extend(sorted(cand_dir.glob("attempt*_coder*.log")))
     return service_build_sandbox.build_default_deny_reads(cwd, service, extra=extra)
+
+
+def build_runner_deny_writes(cwd: Path, *, is_coder: bool) -> tuple[Path, ...]:
+    """Compute kernel write-denial paths protecting CLI settings, plugins, hooks, and worktree `.git`."""
+    home = Path.home()
+    paths_out: list[Path] = [
+        home / ".claude" / "settings.json",
+        home / ".claude" / "settings.local.json",
+        home / ".gemini" / "config" / "plugins",
+        home / ".gemini" / "config" / "mcp_config.json",
+        home / ".agent-os" / "hooks",
+    ]
+    if is_coder:
+        paths_out.append(Path(cwd).resolve() / ".git")
+    return tuple(paths_out)
+
+
+def _rewrite_log_file_arg(cmd: Sequence[str], log_path: Path, scratch_log: Path) -> list[str]:
+    out = list(cmd)
+    resolved_log = log_path.expanduser().resolve()
+    resolved_parent = resolved_log.parent
+    for idx, tok in enumerate(out[:-1]):
+        if tok == "--log-file":
+            cand = Path(out[idx + 1]).expanduser().resolve()
+            if cand == resolved_log or cand.parent == resolved_parent:
+                out[idx + 1] = str(scratch_log)
+    return out
+
+
+def _persist_runner_log(log_path: Path, scratch_log: Path, proc: subprocess.CompletedProcess[str]) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if scratch_log.is_file() and scratch_log.stat().st_size > 0:
+        shutil.copyfile(scratch_log, log_path)
+    elif proc.stdout or proc.stderr:
+        log_path.write_text((proc.stdout or "") + "\n" + (proc.stderr or ""), encoding="utf-8")
 
 
 def execute_sandboxed_runner_proc(
@@ -120,17 +158,24 @@ def execute_sandboxed_runner_proc(
     unsafe_no_sandbox: bool = False,
     preserve_env_keys: Sequence[str] = (),
 ) -> tuple[subprocess.CompletedProcess[str], tuple[str, ...]]:
-    """Run a headless agent CLI inside Airlock kernel sandbox with process-group timeout cleanup."""
+    """Run a headless agent CLI inside Airlock kernel sandbox with parent-side log capture."""
     deny_reads = build_runner_deny_reads(cwd, service, log_path, is_coder=is_coder)
+    deny_writes = build_runner_deny_writes(cwd, is_coder=is_coder)
     allow_reads = tuple(Path(p) for p in gate_log_paths if is_safe_verifier_log(p)) if not is_coder else ()
-    allow_writes = (log_path.parent, Path.home() / ".gemini", Path.home() / ".claude")
-    with service_build_sandbox.sandboxed_command(
-        cmd, workspace=cwd, env=env, label=label, no_network=False,
-        unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny_reads,
-        extra_allow_reads=allow_reads, extra_allow_writes=allow_writes,
-        preserve_env_keys=preserve_env_keys,
-    ) as (eff_cmd, clean_env, surf):
-        proc = run_subprocess_with_pg_cleanup(eff_cmd, cwd, clean_env, timeout_s)
+    with tempfile.TemporaryDirectory(prefix="agent-os-rlog-") as rlog_tmp:
+        scratch_dir = Path(rlog_tmp).resolve()
+        scratch_log = scratch_dir / log_path.name
+        eff_in_cmd = _rewrite_log_file_arg(cmd, log_path, scratch_log)
+        allow_writes = (scratch_dir, Path.home() / ".gemini", Path.home() / ".claude")
+        with service_build_sandbox.sandboxed_command(
+            eff_in_cmd, workspace=cwd, env=env, label=label, no_network=False,
+            unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny_reads,
+            extra_allow_reads=allow_reads, extra_allow_writes=allow_writes,
+            extra_deny_writes=deny_writes, readonly_workspace=(not is_coder),
+            preserve_env_keys=preserve_env_keys,
+        ) as (eff_cmd, clean_env, surf):
+            proc = run_subprocess_with_pg_cleanup(eff_cmd, cwd, clean_env, timeout_s)
+        _persist_runner_log(log_path, scratch_log, proc)
     return proc, ((surf,) if surf else ())
 
 

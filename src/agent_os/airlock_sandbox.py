@@ -90,6 +90,8 @@ class SandboxOptions:
     extra_deny_reads: tuple[Path, ...] = ()
     extra_allow_reads: tuple[Path, ...] = ()
     extra_allow_writes: tuple[Path, ...] = ()
+    extra_deny_writes: tuple[Path, ...] = ()
+    readonly_workspace: bool = False
     allow_unsafe_fallback: bool = False
 
 
@@ -256,6 +258,8 @@ def render_seatbelt_profile(
     extra_deny_reads: Sequence[Path | str] = (),
     extra_allow_reads: Sequence[Path | str] = (),
     extra_allow_writes: Sequence[Path | str] = (),
+    extra_deny_writes: Sequence[Path | str] = (),
+    readonly_workspace: bool = False,
     no_network: bool = False,
     broker_port: int | None = None,
 ) -> str:
@@ -275,10 +279,13 @@ def render_seatbelt_profile(
 
     lines.append(";; Deny all filesystem writes outside workspace, session tmp, and standard devices")
     lines.append("(deny file-write*)")
-    for wpath in _path_variants((workspace, tmp_dir, *extra_allow_writes)):
+    write_roots: tuple[Path | str, ...] = (tmp_dir, *extra_allow_writes) if readonly_workspace else (workspace, tmp_dir, *extra_allow_writes)
+    for wpath in _path_variants(write_roots):
         lines.append(f'(allow file-write* (subpath "{_sbpl_quote(wpath)}"))')
     for dev in ("/dev/null", "/dev/tty", "/dev/dtracehelper", "/dev/stdout", "/dev/stderr"):
         lines.append(f'(allow file-write* (literal "{dev}"))')
+    for dwpath in _path_variants(extra_deny_writes):
+        lines.append(f'(deny file-write* (subpath "{_sbpl_quote(dwpath)}"))')
 
     if no_network:
         lines.append(";; Block outbound & inbound network sockets")
@@ -316,6 +323,19 @@ def _expand_nono_allows(cur: Path, denied: Sequence[Path], depth: int = 0) -> li
     return allowed
 
 
+def _nono_workspace_args(ws: Path, opts: SandboxOptions) -> list[str]:
+    denied = _workspace_denied_subpaths(ws, opts.extra_deny_reads)
+    deny_w = [] if opts.readonly_workspace else _workspace_denied_subpaths(ws, opts.extra_deny_writes)
+    excl = list(dict.fromkeys((*denied, *deny_w)))
+    allow_roots = _expand_nono_allows(ws, excl) if excl else [ws]
+    ws_flag = "--read" if opts.readonly_workspace else "--allow"
+    args = [tok for root in allow_roots for tok in (ws_flag, str(root))]
+    for ro_sub in deny_w:
+        if not _is_denied_path(ro_sub, denied):
+            args.extend(["--read", str(ro_sub)])
+    return args
+
+
 def _build_nono_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
     """Construct authentic `always-further/nono` (>= 0.55.0) CLI invocation."""
     exe = shutil.which("nono")
@@ -323,23 +343,16 @@ def _build_nono_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
         raise AirlockUnavailableError(
             "Installed `nono` is below 0.55.0 (vulnerable to CVE-2026-47128); upgrade `nono` or use `bwrap`."
         )
-    ws = opts.workspace.resolve()
-    denied_in_ws = _workspace_denied_subpaths(ws, opts.extra_deny_reads)
-    allow_roots = _expand_nono_allows(ws, denied_in_ws) if denied_in_ws else [ws]
-    cmd = ["nono", "run"]
-    for root in allow_roots:
-        cmd.extend(["--allow", str(root)])
-    cmd.extend(["--write", str(opts.tmp_dir.resolve())])
-    for wpath in opts.extra_allow_writes:
-        cmd.extend(["--write", str(Path(wpath).expanduser().resolve())])
-    for rpath in opts.extra_allow_reads:
-        cmd.extend(["--read", str(Path(rpath).expanduser().resolve())])
+    cmd = ["nono", "run", *_nono_workspace_args(opts.workspace.resolve(), opts), "--write", str(opts.tmp_dir.resolve())]
+    for flag, paths_in in (("--write", opts.extra_allow_writes), ("--read", opts.extra_allow_reads)):
+        for p in paths_in:
+            cmd.extend([flag, str(Path(p).expanduser().resolve())])
     if opts.no_network:
         cmd.append("--block-net")
     return [*cmd, "--", *command]
 
 
-def _append_bwrap_mask(cmd: list[str], pstr: str, seen: set[str]) -> None:
+def _append_bwrap_mask(cmd: list[str], pstr: str, seen: set[str], masked_dirs: list[Path]) -> None:
     try:
         target = Path(pstr)
         if not target.exists():
@@ -353,13 +366,20 @@ def _append_bwrap_mask(cmd: list[str], pstr: str, seen: set[str]) -> None:
         return
     if stat.S_ISDIR(st.st_mode):
         seen.add(rstr)
+        masked_dirs.append(resolved)
         cmd.extend(["--tmpfs", rstr])
     elif stat.S_ISREG(st.st_mode) and os.access(resolved, os.R_OK):
         seen.add(rstr)
         cmd.extend(["--ro-bind", "/dev/null", rstr])
 
 
-def _bwrap_rw_binds(ws_path: Path, td_path: Path) -> list[str]:
+def _bwrap_workspace_binds(ws_path: Path, td_path: Path, *, readonly_workspace: bool) -> list[str]:
+    if readonly_workspace:
+        binds = ["--bind", str(td_path), str(td_path)]
+        tmp_root = Path("/tmp").resolve()
+        if ws_path == td_path or ws_path.is_relative_to(td_path) or ws_path.is_relative_to(tmp_root):
+            binds.extend(["--ro-bind", str(ws_path), str(ws_path)])
+        return binds
     if ws_path == td_path or ws_path.is_relative_to(td_path):
         return ["--bind", str(td_path), str(td_path)]
     if td_path.is_relative_to(ws_path):
@@ -389,17 +409,22 @@ def _maybe_bind_resolv_conf(cmd: list[str]) -> None:
 
 def _append_bwrap_denies(
     cmd: list[str], extra_deny_reads: Sequence[Path], exposed: Sequence[Path], *, no_network: bool,
-) -> None:
+) -> list[Path]:
     masked_roots: list[Path] = [Path("/tmp")]
+    step_masked_dirs: list[Path] = []
     if Path("/run").exists():
         cmd.extend(["--tmpfs", "/run"])
         masked_roots.append(Path("/run"))
+        step_masked_dirs.append(Path("/run"))
         if not no_network:
             _maybe_bind_resolv_conf(cmd)
     seen: set[str] = set()
     for pstr in (*_linux_deny_unix_sockets(), *_all_deny_paths(extra_deny_reads)):
         if not _is_hidden_by_tmpfs(Path(pstr), exposed, masked_roots):
-            _append_bwrap_mask(cmd, pstr, seen)
+            _append_bwrap_mask(cmd, pstr, seen, step_masked_dirs)
+            if step_masked_dirs and step_masked_dirs[-1] not in masked_roots:
+                masked_roots.append(step_masked_dirs[-1])
+    return step_masked_dirs
 
 
 def _append_bwrap_allows(cmd: list[str], flag: str, paths_in: Sequence[Path]) -> None:
@@ -408,17 +433,42 @@ def _append_bwrap_allows(cmd: list[str], flag: str, paths_in: Sequence[Path]) ->
             cmd.extend([flag, str(item), str(item)])
 
 
+def _is_post_mount_read(item: Path, deny_dirs: Sequence[Path], deny_exact: set[Path]) -> bool:
+    if any(d != item and d.is_relative_to(item) for d in deny_exact):
+        return False
+    return any(item != d and item.is_relative_to(d) for d in deny_dirs)
+
+
+def _partition_allow_reads(
+    allow_reads: Sequence[Path], deny_strs: Sequence[str],
+) -> tuple[list[Path], list[Path]]:
+    resolved_denies = [Path(p).resolve() for p in deny_strs]
+    deny_exact = set(resolved_denies)
+    deny_dirs = [p for p in resolved_denies if p.is_dir()]
+    pre: list[Path] = []
+    post: list[Path] = []
+    for item in allow_reads:
+        if item not in deny_exact:
+            (post if _is_post_mount_read(item, deny_dirs, deny_exact) else pre).append(item)
+    return pre, post
+
+
 def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
     ws_path, td_path = opts.workspace.resolve(), opts.tmp_dir.resolve()
     cmd = [
         "bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp",
-        *_bwrap_rw_binds(ws_path, td_path), "--dev", "/dev", "--proc", "/proc", "--chdir", str(ws_path),
+        *_bwrap_workspace_binds(ws_path, td_path, readonly_workspace=opts.readonly_workspace),
+        "--dev", "/dev", "--proc", "/proc", "--chdir", str(ws_path),
     ]
     allow_reads = [Path(r).expanduser().resolve() for r in opts.extra_allow_reads]
     allow_writes = [Path(w).expanduser().resolve() for w in opts.extra_allow_writes]
-    _append_bwrap_denies(cmd, opts.extra_deny_reads, (ws_path, td_path, *allow_reads, *allow_writes), no_network=opts.no_network)
-    _append_bwrap_allows(cmd, "--ro-bind", allow_reads)
+    deny_writes = [Path(w).expanduser().resolve() for w in opts.extra_deny_writes]
+    pre_reads, post_reads = _partition_allow_reads(allow_reads, _all_deny_paths(opts.extra_deny_reads))
     _append_bwrap_allows(cmd, "--bind", allow_writes)
+    _append_bwrap_allows(cmd, "--ro-bind", pre_reads)
+    _append_bwrap_denies(cmd, opts.extra_deny_reads, (ws_path, td_path, *pre_reads, *allow_writes), no_network=opts.no_network)
+    _append_bwrap_allows(cmd, "--ro-bind", post_reads)
+    _append_bwrap_allows(cmd, "--ro-bind", deny_writes)
     if opts.broker_socket is not None and opts.broker_socket.exists():
         sock_s = str(opts.broker_socket.resolve())
         cmd.extend(["--bind", sock_s, sock_s])
@@ -444,6 +494,8 @@ def _sandbox_opts_from_extra(workspace: Path, tmp_dir: Path, backend: str, extra
         extra_deny_reads=_path_tuple(extra.get("extra_deny_reads")),
         extra_allow_reads=_path_tuple(extra.get("extra_allow_reads")),
         extra_allow_writes=_path_tuple(extra.get("extra_allow_writes")),
+        extra_deny_writes=_path_tuple(extra.get("extra_deny_writes")),
+        readonly_workspace=bool(extra.get("readonly_workspace", False)),
     )
 
 
@@ -478,6 +530,8 @@ def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[st
         extra_deny_reads=_path_tuple(options.get("extra_deny_reads")),
         extra_allow_reads=_path_tuple(options.get("extra_allow_reads")),
         extra_allow_writes=_path_tuple(options.get("extra_allow_writes")),
+        extra_deny_writes=_path_tuple(options.get("extra_deny_writes")),
+        readonly_workspace=bool(options.get("readonly_workspace", False)),
         no_network=bool(options.get("no_network", False)),
         broker_port=int(broker_port) if broker_port is not None else None,
     )
@@ -487,9 +541,12 @@ def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[st
     return Path(raw_path)
 
 
-def _select_run_backend(req_backend: str, workspace: Path, extra_deny: tuple[Path, ...]) -> str | None:
+def _select_run_backend(
+    req_backend: str, workspace: Path, extra_deny: tuple[Path, ...], extra_deny_writes: tuple[Path, ...] = (),
+) -> str | None:
     backend = resolve_backend(req_backend)
-    if req_backend == "auto" and backend == "nono" and _workspace_denied_subpaths(workspace.resolve(), extra_deny) and is_bwrap_supported():
+    needs_bwrap = bool(_workspace_denied_subpaths(workspace.resolve(), extra_deny) or extra_deny_writes)
+    if req_backend == "auto" and backend == "nono" and needs_bwrap and is_bwrap_supported():
         return "bwrap"
     return backend
 
@@ -512,9 +569,10 @@ def run_in_sandbox(
     """Execute `command` inside a kernel sandbox with sanitized environment and fail-closed defaults."""
     req_backend = str(options.get("backend") or "auto")
     extra_deny = _path_tuple(options.get("extra_deny_reads"))
+    extra_deny_w = _path_tuple(options.get("extra_deny_writes"))
     timeout = float(options.get("timeout") or 120.0)
     clean_env = _clean_run_env(env, options)
-    backend = _select_run_backend(req_backend, workspace, extra_deny)
+    backend = _select_run_backend(req_backend, workspace, extra_deny, extra_deny_w)
     if backend is None:
         if not bool(options.get("allow_unsafe_fallback", False)):
             raise AirlockUnavailableError(
@@ -532,6 +590,8 @@ def run_in_sandbox(
             extra_deny_reads=extra_deny,
             extra_allow_reads=_path_tuple(options.get("extra_allow_reads")),
             extra_allow_writes=_path_tuple(options.get("extra_allow_writes")),
+            extra_deny_writes=extra_deny_w,
+            readonly_workspace=bool(options.get("readonly_workspace", False)),
         )
         return subprocess.run(argv, cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
     finally:

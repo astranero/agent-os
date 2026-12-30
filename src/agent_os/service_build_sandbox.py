@@ -95,12 +95,15 @@ def _merge_preserved_env(clean_env: dict[str, str], raw_env: Mapping[str, str], 
             clean_env[key] = val
 
 
-def _resolve_sandbox_backend(workspace: Path, deny_paths: tuple[Path, ...]) -> str | None:
+def _resolve_sandbox_backend(
+    workspace: Path, deny_paths: tuple[Path, ...], deny_writes: tuple[Path, ...] = (),
+) -> str | None:
     backend = airlock_sandbox.resolve_backend("auto")
     if backend != "nono":
         return backend
     ws = workspace.resolve()
-    if any(p.resolve().is_relative_to(ws) for p in deny_paths) and airlock_sandbox.is_bwrap_supported():
+    needs_bwrap = bool(deny_writes) or any(p.resolve().is_relative_to(ws) for p in deny_paths)
+    if needs_bwrap and airlock_sandbox.is_bwrap_supported():
         return "bwrap"
     return backend
 
@@ -117,6 +120,8 @@ def sandboxed_command(
     extra_deny_reads: Sequence[Path | str] = (),
     extra_allow_reads: Sequence[Path | str] = (),
     extra_allow_writes: Sequence[Path | str] = (),
+    extra_deny_writes: Sequence[Path | str] = (),
+    readonly_workspace: bool = False,
     preserve_env_keys: Sequence[str] = (),
 ) -> Iterator[tuple[list[str], dict[str, str], str | None]]:
     """Yield `(argv, sanitized_env, unverified_surface)` wrapped in OS kernel sandbox when available."""
@@ -126,10 +131,12 @@ def sandboxed_command(
         yield list(command), clean_env, f"{label} ran unsandboxed (--unsafe-no-sandbox)"
         return
     deny_paths = tuple(Path(p) for p in extra_deny_reads)
-    backend = _resolve_sandbox_backend(workspace, deny_paths)
+    deny_writes = tuple(Path(p) for p in extra_deny_writes)
+    backend = _resolve_sandbox_backend(workspace, deny_paths, deny_writes)
     if backend is None:
-        yield list(command), clean_env, f"{label} ran unsandboxed (no OS sandbox backend available)"
-        return
+        raise airlock_sandbox.AirlockUnavailableError(
+            f"{label}: no usable OS kernel sandbox backend available; pass --unsafe-no-sandbox to override."
+        )
     with tempfile.TemporaryDirectory(prefix="agent-os-sb-") as tmp_str:
         tmp_dir = Path(tmp_str).resolve()
         clean_env["TMPDIR"] = str(tmp_dir)
@@ -138,7 +145,8 @@ def sandboxed_command(
             if backend == "seatbelt":
                 sbpl = airlock_sandbox.render_seatbelt_profile(
                     workspace, tmp_dir, extra_deny_reads=deny_paths,
-                    extra_allow_reads=extra_allow_reads, extra_allow_writes=extra_allow_writes, no_network=no_network,
+                    extra_allow_reads=extra_allow_reads, extra_allow_writes=extra_allow_writes,
+                    extra_deny_writes=deny_writes, readonly_workspace=readonly_workspace, no_network=no_network,
                 )
                 profile_file = tmp_dir / "airlock.sb"
                 profile_file.write_text(sbpl, encoding="utf-8")
@@ -146,6 +154,7 @@ def sandboxed_command(
                 command, workspace=workspace, tmp_dir=tmp_dir, backend=backend, profile_path=profile_file,
                 no_network=no_network, extra_deny_reads=deny_paths,
                 extra_allow_reads=extra_allow_reads, extra_allow_writes=extra_allow_writes,
+                extra_deny_writes=deny_writes, readonly_workspace=readonly_workspace,
             )
             yield argv, clean_env, None
         finally:

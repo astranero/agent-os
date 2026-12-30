@@ -470,6 +470,98 @@ class ServiceBuildRunnerTests(unittest.TestCase):
         self.assertIsInstance(runner_mod.resolve_runner("claude"), runner_mod.ClaudeHeadlessRunner)
         self.assertIsInstance(runner_mod.resolve_runner("agy"), runner_mod.AgyHeadlessRunner)
 
+    def test_execute_sandboxed_runner_isolates_verifier_protects_configs_and_copies_scratch_log(self) -> None:
+        import shutil
+        from unittest import mock
+        from agent_os import service_build_claude, service_build_sandbox
+
+        state_root = self.tmp / "state"
+        runs_logs = state_root / "runs" / "card1" / "logs"
+        runs_logs.mkdir(parents=True)
+        coder_log = runs_logs / "attempt1_coder.log"
+        coder_log.write_text("SECRET_CODER_TRANSCRIPT\n", encoding="utf-8")
+        gate_log = runs_logs / "attempt1_gate_tests.log"
+        gate_log.write_text("Ran 5 tests OK\n", encoding="utf-8")
+        verifier_log = runs_logs / "verifier" / "attempt1_verifier.log"
+
+        wt = self.tmp / "wt"
+        (wt / ".git").mkdir(parents=True)
+        (wt / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        (wt / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+        # 1) Inspect sandboxed_command kwargs for verifier and coder
+        captured_kw: list[dict[str, Any]] = []
+        real_sb = service_build_sandbox.sandboxed_command
+
+        def spy_sb(*args: Any, **kwargs: Any):
+            captured_kw.append(dict(kwargs))
+            return real_sb(*args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"AGENT_OS_STATE_DIR": str(state_root)}),
+            mock.patch.object(service_build_sandbox, "sandboxed_command", side_effect=spy_sb),
+        ):
+            # Verifier: readonly_workspace=True, no log_path.parent in allow_writes, denies config writes
+            v_script = (
+                "import pathlib, sys\n"
+                "idx = sys.argv.index('--log-file') + 1\n"
+                "pathlib.Path(sys.argv[idx]).write_text('VERIFIER_SCRATCH_LOG\\n', encoding='utf-8')\n"
+                f"print(open({str(gate_log)!r}).read().strip())\n"
+            )
+            proc_v, _ = service_build_claude.execute_sandboxed_runner_proc(
+                [sys.executable, "-c", v_script, "--log-file", str(verifier_log)],
+                wt, dict(os.environ), 15.0,
+                label="test-verifier", service=None, log_path=verifier_log,
+                is_coder=False, gate_log_paths=(str(gate_log),),
+            )
+            self.assertEqual(proc_v.returncode, 0, proc_v.stderr)
+            self.assertEqual(proc_v.stdout.strip(), "Ran 5 tests OK")
+            self.assertEqual(verifier_log.read_text(encoding="utf-8"), "VERIFIER_SCRATCH_LOG\n")
+
+            v_kw = captured_kw[-1]
+            self.assertTrue(v_kw["readonly_workspace"])
+            allow_w = [Path(p).resolve() for p in v_kw["extra_allow_writes"]]
+            self.assertNotIn(verifier_log.parent.resolve(), allow_w)
+            self.assertNotIn(runs_logs.resolve(), allow_w)
+            deny_w = {Path(p).resolve() for p in v_kw["extra_deny_writes"]}
+            for rel in (
+                ".claude/settings.json", ".claude/settings.local.json",
+                ".gemini/config/plugins", ".gemini/config/mcp_config.json", ".agent-os/hooks",
+            ):
+                self.assertIn((Path.home() / rel).resolve(), deny_w)
+
+            # Live macOS Seatbelt: verifier cannot write worktree or read coder log; coder cannot write .git
+            if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+                p_v_wt = service_build_claude.execute_sandboxed_runner_proc(
+                    [sys.executable, "-c", f"open({str(wt / 'pwn.py')!r}, 'w').write('x')"],
+                    wt, dict(os.environ), 15.0,
+                    label="test-verifier-w", service=None, log_path=verifier_log,
+                    is_coder=False, gate_log_paths=(str(gate_log),),
+                )[0]
+                self.assertNotEqual(p_v_wt.returncode, 0)
+                self.assertFalse((wt / "pwn.py").exists())
+
+                p_v_coder = service_build_claude.execute_sandboxed_runner_proc(
+                    [sys.executable, "-c", f"print(open({str(coder_log)!r}).read())"],
+                    wt, dict(os.environ), 15.0,
+                    label="test-verifier-r", service=None, log_path=verifier_log,
+                    is_coder=False, gate_log_paths=(str(gate_log),),
+                )[0]
+                self.assertNotEqual(p_v_coder.returncode, 0)
+                self.assertNotIn("SECRET_CODER_TRANSCRIPT", p_v_coder.stdout)
+
+                coder_out_log = runs_logs / "attempt2_coder.log"
+                p_c_git = service_build_claude.execute_sandboxed_runner_proc(
+                    [sys.executable, "-c", f"open({str(wt / '.git' / 'config')!r}, 'a').write('pwn')"],
+                    wt, dict(os.environ), 15.0,
+                    label="test-coder-git", service=None, log_path=coder_out_log,
+                    is_coder=True,
+                )[0]
+                self.assertNotEqual(p_c_git.returncode, 0)
+                self.assertEqual((wt / ".git" / "config").read_text(encoding="utf-8"), "[core]\n")
+                self.assertIn((wt / ".git").resolve(), {Path(p).resolve() for p in captured_kw[-1]["extra_deny_writes"]})
+                self.assertNotIn(runs_logs.resolve(), [Path(p).resolve() for p in captured_kw[-1]["extra_allow_writes"]])
+
 
 if __name__ == "__main__":
     unittest.main()

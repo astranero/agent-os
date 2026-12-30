@@ -152,6 +152,14 @@ class HoldoutTests(unittest.TestCase):
         self.assertIsNotNone(unsafe_res.unverified_surface)
         self.assertIn("unsandboxed", unsafe_res.unverified_surface or "")
 
+        from agent_os import airlock_sandbox
+        with mock.patch.object(airlock_sandbox, "resolve_backend", return_value=None):
+            with self.assertRaises(airlock_sandbox.AirlockUnavailableError):
+                holdout.run_holdout_tests(wt, hdir, card_id="C-SB")
+            explicit_unsafe = holdout.run_holdout_tests(wt, hdir, card_id="C-SB", unsafe_no_sandbox=True)
+            self.assertTrue(explicit_unsafe.passed)
+            self.assertIn("--unsafe-no-sandbox", explicit_unsafe.unverified_surface or "")
+
 
 if __name__ == "__main__":
     unittest.main()
