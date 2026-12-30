@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_os import hook_ir, paths
+from agent_os import hook_ir, path_leases, paths
 
 REPO_GUARD_POST_HOOK_RE = re.compile(r"\b(?:repo-guard|ai-repo)\s+hook\s+post-tool\b")
 REPO_GUARD_ENGINE_ARG_RE = re.compile(r"--mode(?:=|\s+)engine\b")
@@ -24,12 +26,14 @@ REPO_HOOK_CONFIG_RELS = (
     Path(".codex") / "hooks.json",
 )
 
-ALWAYS_PROTECTED_PREFIXES = (".github/workflows/",)
+ALWAYS_PROTECTED_PREFIXES = (".github/workflows/", ".git/hooks/")
 ALWAYS_PROTECTED_FILES = frozenset({
     ".ai/policies/main-branch-ruleset.json", ".ai/policies/role-permissions.yaml",
     ".agent-os/active-run.json", ".agent-os/run.json", ".agents/hook-policy.json", ".agents/hooks.json",
     ".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".github/CODEOWNERS",
+    ".git/config",
 })
+_GIT_CONTROL_SUFFIX_RE = re.compile(r"/(?:\.git/config|\.git/hooks(?:/|$)|\.git/(?:worktrees|modules)/[^/]+/config$)")
 PROD_CODE_PREFIXES = ("src/", "tools/", "app/", "lib/", "pkg/", "services/")
 READ_ONLY_ROLES = frozenset({"reviewer", "service-verifier", "contract-retriever"})
 DEPENDENCY_FILES = frozenset({"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml", "go.mod"})
@@ -75,16 +79,43 @@ def parse_role_permissions_stdlib(policy_path: Path) -> dict[str, dict[str, set[
     return roles
 
 
-def _read_role_file(path: Path) -> str | None:
-    """Read a non-empty `role` string from a JSON run pointer file, or return None."""
+def _read_pointer_dict(path: Path) -> dict[str, Any] | None:
+    """Read a JSON run pointer dict from `path`, or return None when absent/invalid."""
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    role = data.get("role") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def _read_role_file(path: Path) -> str | None:
+    """Read a non-empty `role` string from a JSON run pointer file, or return None."""
+    data = _read_pointer_dict(path)
+    role = data.get("role") if data is not None else None
     return str(role).strip() if isinstance(role, str) and role.strip() else None
+
+
+def _pointer_candidates(repo_root: Path, worktree_root: Path | None = None) -> list[Path]:
+    candidates: list[Path] = []
+    if worktree_root is not None:
+        candidates.append(worktree_root / ".agent-os" / "run.json")
+    candidates.append(repo_root / ".agent-os" / "run.json")
+    candidates.append(repo_root / ".agent-os" / "active-run.json")
+    main_root = _resolve_git_main_root(worktree_root or repo_root)
+    if main_root is not None and main_root != repo_root.resolve():
+        candidates.append(main_root / ".agent-os" / "active-run.json")
+    return candidates
+
+
+def read_active_run_pointer(repo_root: Path, worktree_root: Path | None = None) -> dict[str, Any] | None:
+    """Read the highest-precedence active run pointer dict (`run.json` -> `active-run.json`)."""
+    for pointer in _pointer_candidates(repo_root, worktree_root):
+        data = _read_pointer_dict(pointer)
+        if data is not None:
+            return data
+    return None
 
 
 def _resolve_worktree_commondir(gitdir: Path) -> Path | None:
@@ -138,15 +169,7 @@ def detect_active_role(repo_root: Path, worktree_root: Path | None = None) -> st
     env_role = os.environ.get("AGENT_OS_ROLE", "").strip()
     if env_role:
         return env_role
-    candidates: list[Path] = []
-    if worktree_root is not None:
-        candidates.append(worktree_root / ".agent-os" / "run.json")
-    candidates.append(repo_root / ".agent-os" / "run.json")
-    candidates.append(repo_root / ".agent-os" / "active-run.json")
-    main_root = _resolve_git_main_root(worktree_root or repo_root)
-    if main_root is not None and main_root != repo_root.resolve():
-        candidates.append(main_root / ".agent-os" / "active-run.json")
-    for pointer in candidates:
+    for pointer in _pointer_candidates(repo_root, worktree_root):
         role = _read_role_file(pointer)
         if role:
             return role
@@ -200,8 +223,10 @@ def _load_role_policy(role: str, repo_root: Path) -> tuple[dict[str, set[str]] |
 
 
 def _is_protected_rel(rel: str) -> bool:
-    """Return True if a repo-relative path matches an always-protected governance path."""
-    return rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES)
+    """Return True if a repo-relative path matches an always-protected governance or git-control path."""
+    if rel in ALWAYS_PROTECTED_FILES or rel.startswith(ALWAYS_PROTECTED_PREFIXES):
+        return True
+    return rel == ".git/hooks" or (rel.startswith(".git/modules/") and rel.endswith("/config"))
 
 
 def _is_symlink_escape(target_path: str, repo_root: Path, rel: str | None) -> bool:
@@ -216,12 +241,14 @@ def _is_symlink_escape(target_path: str, repo_root: Path, rel: str | None) -> bo
 
 
 def _matches_protected_suffix(target_path: str, repo_root: Path) -> str | None:
-    """Return matched governance path suffix if resolved target hits a control file in any worktree."""
+    """Return matched governance or git-control path suffix in any worktree."""
     candidate = Path(target_path)
     resolved = (candidate.resolve() if candidate.is_absolute() else (repo_root / candidate).resolve()).as_posix()
     for protected in ALWAYS_PROTECTED_FILES:
         if resolved.endswith(f"/{protected}"):
             return protected
+    if m := _GIT_CONTROL_SUFFIX_RE.search(resolved):
+        return m.group(0).lstrip("/")
     return None
 
 
@@ -244,20 +271,53 @@ def _check_protected_target(role: str, target_path: str, repo_root: Path, rel: s
     return None
 
 
+def lease_allows_file(rel_path: str, lease_pattern: str) -> bool:
+    """Return True iff concrete repo-relative `rel_path` is permitted by `lease_pattern`."""
+    clean_rel = posixpath.normpath(rel_path.strip().replace("\\", "/").lstrip("/"))
+    clean_pat = posixpath.normpath(lease_pattern.strip().replace("\\", "/").lstrip("/"))
+    if not clean_rel or clean_rel == "." or not clean_pat or clean_pat == ".":
+        return False
+    if clean_pat in ("*", "**"):
+        return True
+    if any(ch in clean_pat for ch in "*?["):
+        return path_leases.glob_matches(clean_rel, clean_pat)
+    return clean_rel == clean_pat or clean_rel.startswith(clean_pat + "/")
+
+
+def check_file_lease(rel_path: str, touches: Sequence[str], service: str | None = None) -> str | None:
+    """Return a denial reason if `rel_path` violates declared `touches` or `services/<svc>/` scope."""
+    leases = [str(p).strip() for p in touches if isinstance(p, str) and p.strip()]
+    if leases:
+        if any(lease_allows_file(rel_path, pat) for pat in leases):
+            return None
+        return f"'{rel_path}' is outside active card file leases ({', '.join(leases[:5])})."
+    svc = str(service).strip() if isinstance(service, str) and service.strip() else ""
+    if svc and not rel_path.startswith(f"services/{svc}/"):
+        return f"'{rel_path}' is outside active service boundary 'services/{svc}/'."
+    return None
+
+
+def _check_active_pointer_leases(role: str, rel: str, repo_root: Path) -> str | None:
+    pointer = read_active_run_pointer(repo_root)
+    if pointer is None:
+        return None
+    raw_touches = pointer.get("touches")
+    touches = [str(t).strip() for t in raw_touches if isinstance(t, str) and t.strip()] if isinstance(raw_touches, list) else []
+    service = str(pointer.get("service") or "").strip() or None
+    if not touches and not service:
+        return None
+    violation = check_file_lease(rel, touches, service)
+    return f"Blocked file-lease violation for role '{role}': {violation}" if violation else None
+
+
 def _check_role_path_caps(role: str, can: set[str], rel: str | None, target_path: str, repo_root: Path) -> str | None:
     if rel is None:
-        if "implement_feature_code" not in can:
-            return f"Blocked outside-repo write for restricted role '{role}': '{target_path}'."
-        main_root = _resolve_git_main_root(repo_root)
-        main_rel = relative_repo_path(target_path, main_root) if main_root is not None else None
-        if main_rel is not None and "add_runtime_dependency" not in can and Path(main_rel).name in DEPENDENCY_FILES:
-            return f"Blocked role-boundary write: role '{role}' lacks 'add_runtime_dependency' for '{main_rel}'."
-        return None
+        return f"Blocked outside-repo write for role '{role}': '{target_path}' is outside workspace root."
     if "implement_feature_code" not in can and rel.startswith(PROD_CODE_PREFIXES):
         return f"Blocked role-boundary write: role '{role}' lacks 'implement_feature_code' for '{rel}'."
     if "add_runtime_dependency" not in can and Path(rel).name in DEPENDENCY_FILES:
         return f"Blocked role-boundary write: role '{role}' lacks 'add_runtime_dependency' for '{rel}'."
-    return None
+    return _check_active_pointer_leases(role, rel, repo_root)
 
 
 def evaluate_role_write(role: str, target_path: str, repo_root: Path) -> str | None:

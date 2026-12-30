@@ -130,6 +130,53 @@ def _check_git_reset(sub_args: list[str]) -> str | None:
     return None
 
 
+def _check_git_config(sub_args: list[str]) -> str | None:
+    """Allow pure read-only `git config` queries while blocking all config mutations (CVE-2026-55607)."""
+    readonly_flags = frozenset({"--list", "-l", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool"})
+    mutate_flags = frozenset({
+        "--unset", "--unset-all", "--add", "--replace-all", "--remove-section", "--rename-section",
+        "--edit", "-e", "--global", "--system", "--local", "--worktree", "--file", "-f",
+    })
+    has_ro = False
+    positionals = 0
+    for tok in sub_args:
+        if tok == "--":
+            break
+        if tok in mutate_flags or tok.startswith(("--file=", "--blob=")):
+            return "Blocked trust-handoff mutation: `git config` write/edit flags are denied."
+        if tok in readonly_flags:
+            has_ro = True
+        elif not tok.startswith("-"):
+            positionals += 1
+    if has_ro and positionals <= 1:
+        return None
+    return "Blocked trust-handoff mutation: `git config` mutations are denied (read-only `--get`/`--list` only)."
+
+
+def _check_git_worktree(sub_args: list[str]) -> str | None:
+    """Allow `git worktree list` while blocking worktree add/remove/prune/move mutations."""
+    action = next((tok for tok in sub_args if not tok.startswith("-")), "")
+    if action == "list":
+        return None
+    return f"Blocked trust-handoff mutation: `git worktree {action or '<subcmd>'}` is denied."
+
+
+def _check_git_global_overrides(args: list[str]) -> str | None:
+    """Block inline `git -c` and `git --config-env` config injection (CVE-2026-55607)."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("-c", "--config-env") or tok.startswith(("-c", "--config-env=")):
+            return "Blocked trust-handoff mutation: inline `git -c`/`--config-env` overrides are denied."
+        if tok in GIT_GLOBAL_OPTS:
+            idx += 2
+        elif tok.startswith("-"):
+            idx += 1
+        else:
+            break
+    return None
+
+
 def _parse_git_subcommand(args: list[str]) -> tuple[str, list[str]]:
     """Return `(subcommand, sub_args)` skipping leading git global options."""
     idx = 0
@@ -145,9 +192,17 @@ def _parse_git_subcommand(args: list[str]) -> tuple[str, list[str]]:
 
 
 def check_git_stage(args: list[str]) -> str | None:
-    """Inspect a git command invocation for blocked destructive subcommands."""
+    """Inspect a git command invocation for blocked destructive or trust-handoff subcommands."""
+    if override_err := _check_git_global_overrides(args):
+        return override_err
     subcmd, sub_args = _parse_git_subcommand(args)
-    checkers = {"push": _check_git_push, "reset": _check_git_reset, "clean": _check_git_clean}
+    checkers = {
+        "push": _check_git_push,
+        "reset": _check_git_reset,
+        "clean": _check_git_clean,
+        "config": _check_git_config,
+        "worktree": _check_git_worktree,
+    }
     checker = checkers.get(subcmd)
     return checker(sub_args) if checker else None
 
@@ -251,4 +306,98 @@ def check_sql_pipeline(stages: list[list[str]], heredocs: dict[str, str]) -> str
         reason = _scan_stage_sql(st, heredocs)
         if reason:
             return reason
+    return None
+
+
+_RO_MUTATING_BINS = frozenset({
+    "rm", "rmdir", "mv", "cp", "chmod", "chown", "chgrp", "touch", "mkdir",
+    "ln", "unlink", "install", "truncate", "dd", "tee", "patch", "sponge", "mktemp",
+})
+_RO_MUTATING_GIT = frozenset({
+    "add", "am", "apply", "checkout", "cherry-pick", "clean", "clone", "commit",
+    "config", "fetch", "init", "merge", "mv", "pull", "push", "rebase", "reset",
+    "restore", "revert", "rm", "stash", "switch", "tag", "worktree",
+})
+_RO_REDIR_RE = re.compile(r"(?:^|[\s;|&(])(?:\d*)(?:>>?|>\||<>|&>>?)\s*(\S*)")
+_RO_INLINE_WRITE_RE = re.compile(
+    r"(?:\bopen\s*\([^)]*['\"][wax+]|write_text|write_bytes|os\.(?:remove|unlink|rename|replace|chmod|mkdir|makedirs)"
+    r"|shutil\.(?:rmtree|move|copy|copy2|copytree)|fs\.(?:write|append|rm|unlink|rename|mkdir)|writeFile|appendFile|rmSync)",
+    re.IGNORECASE,
+)
+
+
+def _strip_quoted_strings(text: str) -> str:
+    """Remove single- and double-quoted segments so unquoted shell redirections stand out cleanly."""
+    out: list[str] = []
+    in_s = in_d = False
+    idx = 0
+    while idx < len(text):
+        ch = text[idx]
+        if not in_s and ch == "\\" and idx + 1 < len(text):
+            idx += 2
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif not in_s and not in_d:
+            out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _has_file_redirection(command: str) -> bool:
+    unquoted = _strip_quoted_strings(command)
+    for match in _RO_REDIR_RE.finditer(unquoted):
+        target = match.group(1).strip()
+        if target not in ("/dev/null", "&1", "&2"):
+            return True
+    return False
+
+
+def _is_ro_mutating_stage(stage: list[str]) -> str | None:
+    if not stage:
+        return None
+    base = os.path.basename(stage[0]).lower()
+    rest = stage[1:]
+    if base in _RO_MUTATING_BINS:
+        return f"mutating command `{base}`"
+    if base == "git":
+        sub, _ = _parse_git_subcommand(rest)
+        if sub in _RO_MUTATING_GIT:
+            return f"mutating `git {sub}`"
+    if base in ("sed", "perl", "ruby") and any(t == "-i" or t.startswith(("-i", "--in-place")) for t in rest):
+        return f"in-place edit `{base} -i`"
+    if base in ("python", "python3", "node", "perl", "ruby") and _RO_INLINE_WRITE_RE.search(" ".join(rest)):
+        return f"inline file write via `{base}`"
+    if base in ("npm", "pnpm", "yarn", "pip", "pip3", "uv", "cargo") and rest and rest[0] in ("install", "add", "remove", "uninstall", "ci"):
+        return f"package mutation `{base} {rest[0]}`"
+    return None
+
+
+def check_read_only_shell_command(role: str, command: str) -> str | None:
+    """Deny shell commands that perform file writes/mutations when invoked by a read-only role."""
+    if not command or not command.strip():
+        return None
+    if _has_file_redirection(command):
+        return f"Blocked shell write redirection for read-only role '{role}'."
+    import shlex
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    segments: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok in ("|", "||", "&&", ";", "&"):
+            if segments[-1]:
+                segments.append([])
+        else:
+            segments[-1].append(tok)
+    for seg in segments:
+        while seg and (os.path.basename(seg[0]).lower() in ("env", "sudo", "command", "time", "nohup") or "=" in seg[0]):
+            seg = seg[1:]
+        if hit := _is_ro_mutating_stage(seg):
+            return f"Blocked {hit} for read-only role '{role}'."
+    if _RO_INLINE_WRITE_RE.search(command):
+        return f"Blocked inline file write in shell command for read-only role '{role}'."
     return None

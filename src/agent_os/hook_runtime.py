@@ -92,11 +92,17 @@ WRITE_TOOLS = frozenset(
         "write",
         "edit",
         "multiedit",
+        "notebookedit",
         "apply_patch",
         "replace",
         "afterfileedit",
     }
 )
+_MCP_WRITE_TOOL_RE = re.compile(r"^mcp__[^_]+__(?:write|edit|create|delete|update|patch|put|post|exec|run)", re.IGNORECASE)
+
+
+def _is_write_tool(tool_name: str) -> bool:
+    return tool_name in WRITE_TOOLS or bool(_MCP_WRITE_TOOL_RE.match(tool_name))
 COMMAND_ARG_KEYS = ("CommandLine", "commandLine", "command", "cmd")
 PATH_ARG_KEYS = ("Path", "TargetFile", "file_path", "path", "target_file", "filePath", "AbsolutePath")
 PATCH_ARG_KEYS = ("patch", "input", "diff", "content")
@@ -252,14 +258,23 @@ def evaluate_pre_tool(payload: dict[str, Any], repo_root: Path) -> str | None:
     """Evaluate PreToolUse payload and return a denial reason, or None to allow."""
     tool_name, args = extract_tool_info(payload)
     if tool_name in SHELL_TOOLS:
-        from agent_os import shell_safety
-        reason = shell_safety.evaluate_command(_first_string_arg(args, COMMAND_ARG_KEYS))
+        from agent_os import shell_safety, shell_safety_rules
+        cmd = _first_string_arg(args, COMMAND_ARG_KEYS)
+        reason = shell_safety.evaluate_command(cmd)
         if reason:
             return reason
-    if tool_name in WRITE_TOOLS:
+        role = detect_active_role(repo_root)
+        if role in hook_policy.READ_ONLY_ROLES:
+            ro_reason = shell_safety_rules.check_read_only_shell_command(role, cmd)
+            if ro_reason:
+                return ro_reason
+    if _is_write_tool(tool_name):
         role = detect_active_role(repo_root)
         if role:
-            for target_path in _extract_target_paths(tool_name, args):
+            targets = _extract_target_paths(tool_name, args)
+            if not targets and role in hook_policy.READ_ONLY_ROLES:
+                return f"Blocked write tool '{tool_name}' for read-only role '{role}'."
+            for target_path in targets:
                 reason = evaluate_role_write(role, target_path, repo_root)
                 if reason:
                     return reason
@@ -316,7 +331,7 @@ def handle_post_tool(
     new_alerts: list[str] = []
 
     if not _has_tool_error(payload):
-        if tool_name in WRITE_TOOLS:
+        if _is_write_tool(tool_name):
             dedupe = detect_repo_guard_engine_hook(repo_root, home=home)
             for target in _extract_target_paths(tool_name, args):
                 new_alerts.extend(_record_written_file(state, target, repo_root, dedupe_repo_guard=dedupe))

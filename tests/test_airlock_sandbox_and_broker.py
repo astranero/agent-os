@@ -194,6 +194,64 @@ class TestAirlockSandboxAndBroker(unittest.TestCase):
             self.assertNotIn("ghp_super_secret_token_987654321", data["body"])
             self.assertIn("[REDACTED:AIRLOCK_SECRET]", data["body"])
 
+    def test_default_denies_holdout_and_runs_enforces_nono_min_version_and_extra_deny_reads(self) -> None:
+        from unittest import mock
+        from agent_os import airlock_sandbox as sb
+
+        self.assertIn(".local/state/agent-os/holdout", sb.DEFAULT_DENY_HOME_RELS)
+        self.assertIn(".local/state/agent-os/runs", sb.DEFAULT_DENY_HOME_RELS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            (ws / "services" / "billing").mkdir(parents=True)
+            (ws / "services" / "orders").mkdir(parents=True)
+            (ws / "services" / "orders" / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+            td = root / "tmp"
+            td.mkdir()
+            sibling = ws / "services" / "orders"
+
+            # Seatbelt denies holdout, runs, and extra_deny_reads
+            profile = sb.render_seatbelt_profile(ws, td, extra_deny_reads=(sibling,))
+            self.assertIn(".local/state/agent-os/holdout", profile)
+            self.assertIn(".local/state/agent-os/runs", profile)
+            self.assertIn(str(sibling), profile)
+
+            # Linux bwrap masks sibling dir with --tmpfs
+            bwrap_cmd = sb.build_sandbox_command(
+                ["echo", "ok"], workspace=ws, tmp_dir=td, backend="bwrap", extra_deny_reads=(sibling,),
+            )
+            self.assertIn("--tmpfs", bwrap_cmd)
+            self.assertIn(str(sibling), bwrap_cmd)
+
+            # Linux nono excludes denied workspace child from --allow grants
+            with mock.patch("shutil.which", return_value=None):
+                nono_cmd = sb.build_sandbox_command(
+                    ["echo", "ok"], workspace=ws, tmp_dir=td, backend="nono", extra_deny_reads=(sibling,),
+                )
+            self.assertNotIn(str(sibling), nono_cmd)
+            self.assertIn(str(ws / "services" / "billing"), nono_cmd)
+
+            # nono < 0.55.0 (CVE-2026-47128) is refused and auto falls back to bwrap
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("nono", "bwrap") else None),
+                mock.patch.object(sb, "probe_nono_version", return_value=(0, 54, 9)),
+            ):
+                self.assertEqual(sb.resolve_backend("auto"), "bwrap")
+                self.assertIsNone(sb.resolve_backend("nono"))
+                with self.assertRaises(sb.AirlockUnavailableError):
+                    sb.build_sandbox_command(["echo", "ok"], workspace=ws, tmp_dir=td, backend="nono")
+
+            # nono >= 0.55.0 is accepted
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("nono", "bwrap") else None),
+                mock.patch.object(sb, "probe_nono_version", return_value=(0, 55, 0)),
+            ):
+                self.assertEqual(sb.resolve_backend("auto"), "nono")
+                self.assertEqual(sb.resolve_backend("nono"), "nono")
+
 
 if __name__ == "__main__":
     unittest.main()

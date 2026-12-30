@@ -44,7 +44,10 @@ DEFAULT_DENY_HOME_RELS: tuple[str, ...] = (
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".npmrc", ".pypirc",
     ".netrc", ".git-credentials", ".config/gh", ".config/gcloud",
     ".azure", ".terraform.d", "Library/Keychains",
+    ".local/state/agent-os/holdout", ".local/state/agent-os/runs",
 )
+MIN_NONO_VERSION: tuple[int, int, int] = (0, 55, 0)
+_SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 DEFAULT_DENY_ABS_PATHS: tuple[str, ...] = (
     "/etc/shadow", "/etc/master.passwd", "/Library/Keychains",
 )
@@ -82,21 +85,44 @@ class SandboxOptions:
     broker_port: int | None = None
     broker_socket: Path | None = None
     extra_deny_reads: tuple[Path, ...] = ()
+    extra_allow_reads: tuple[Path, ...] = ()
+    extra_allow_writes: tuple[Path, ...] = ()
     allow_unsafe_fallback: bool = False
 
 
+def probe_nono_version(binary: str = "nono") -> tuple[int, int, int] | None:
+    """Return installed `nono` `(major, minor, patch)` version, or None when unparseable/missing."""
+    try:
+        proc = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = _SEMVER_RE.search(f"{proc.stdout}\n{proc.stderr}")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def is_nono_supported(binary: str | None = None) -> bool:
+    """Return True iff `nono >= 0.55.0` (CVE-2026-47128 safe) is installed."""
+    exe = binary or shutil.which("nono")
+    if not exe:
+        return False
+    ver = probe_nono_version(exe)
+    return ver is not None and ver >= MIN_NONO_VERSION
+
+
 def resolve_backend(requested: str = "auto") -> str | None:
-    """Select an available OS kernel sandbox backend (`seatbelt`, `nono`, or `bwrap`)."""
+    """Select an available OS kernel sandbox backend (`seatbelt`, `nono >= 0.55`, or `bwrap`)."""
     choice = requested.strip().lower()
     if choice == "seatbelt":
         return "seatbelt" if (sys.platform == "darwin" and shutil.which("sandbox-exec")) else None
     if choice == "nono":
-        return "nono" if shutil.which("nono") else None
+        return "nono" if is_nono_supported() else None
     if choice == "bwrap":
         return "bwrap" if shutil.which("bwrap") else None
     if sys.platform == "darwin" and shutil.which("sandbox-exec"):
         return "seatbelt"
-    if shutil.which("nono"):
+    if is_nono_supported():
         return "nono"
     if shutil.which("bwrap"):
         return "bwrap"
@@ -195,6 +221,8 @@ def render_seatbelt_profile(
     tmp_dir: Path,
     *,
     extra_deny_reads: Sequence[Path | str] = (),
+    extra_allow_reads: Sequence[Path | str] = (),
+    extra_allow_writes: Sequence[Path | str] = (),
     no_network: bool = False,
     broker_port: int | None = None,
 ) -> str:
@@ -206,13 +234,15 @@ def render_seatbelt_profile(
     ]
     for pstr in _all_deny_paths(extra_deny_reads):
         lines.append(f'(deny file-read* (subpath "{_sbpl_quote(pstr)}"))')
+    for apath in _path_variants(extra_allow_reads):
+        lines.append(f'(allow file-read* (subpath "{_sbpl_quote(apath)}"))')
     lines.append(";; Deny Keychain & clipboard Mach IPC services")
     for svc in MACOS_DENY_MACH_SERVICES:
         lines.append(f'(deny mach-lookup (global-name "{svc}"))')
 
     lines.append(";; Deny all filesystem writes outside workspace, session tmp, and standard devices")
     lines.append("(deny file-write*)")
-    for wpath in _path_variants((workspace, tmp_dir)):
+    for wpath in _path_variants((workspace, tmp_dir, *extra_allow_writes)):
         lines.append(f'(allow file-write* (subpath "{_sbpl_quote(wpath)}"))')
     for dev in ("/dev/null", "/dev/tty", "/dev/dtracehelper", "/dev/stdout", "/dev/stderr"):
         lines.append(f'(allow file-write* (literal "{dev}"))')
@@ -227,13 +257,47 @@ def render_seatbelt_profile(
     return "\n".join(lines) + "\n"
 
 
+def _workspace_denied_subpaths(ws: Path, extra_deny_reads: Sequence[Path]) -> list[Path]:
+    denied: list[Path] = []
+    for raw in extra_deny_reads:
+        cand = Path(raw).expanduser().resolve()
+        if cand != ws and cand.is_relative_to(ws) and cand not in denied:
+            denied.append(cand)
+    return denied
+
+
+def _expand_nono_allows(cur: Path, denied: Sequence[Path], depth: int = 0) -> list[Path]:
+    if not any(d == cur or d.is_relative_to(cur) for d in denied):
+        return [cur]
+    if any(cur == d or cur.is_relative_to(d) for d in denied) or not cur.is_dir() or depth >= 6:
+        return []
+    allowed: list[Path] = []
+    for child in sorted(cur.iterdir()):
+        resolved = child.resolve()
+        if any(resolved == d or resolved.is_relative_to(d) for d in denied):
+            continue
+        allowed.extend(_expand_nono_allows(resolved, denied, depth + 1))
+    return allowed
+
+
 def _build_nono_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
-    """Construct authentic `always-further/nono` CLI invocation (deny-by-default capability sandbox)."""
-    cmd = [
-        "nono", "run",
-        "--allow", str(opts.workspace.resolve()),
-        "--write", str(opts.tmp_dir.resolve()),
-    ]
+    """Construct authentic `always-further/nono` (>= 0.55.0) CLI invocation."""
+    exe = shutil.which("nono")
+    if exe and not is_nono_supported(exe):
+        raise AirlockUnavailableError(
+            "Installed `nono` is below 0.55.0 (vulnerable to CVE-2026-47128); upgrade `nono` or use `bwrap`."
+        )
+    ws = opts.workspace.resolve()
+    denied_in_ws = _workspace_denied_subpaths(ws, opts.extra_deny_reads)
+    allow_roots = _expand_nono_allows(ws, denied_in_ws) if denied_in_ws else [ws]
+    cmd = ["nono", "run"]
+    for root in allow_roots:
+        cmd.extend(["--allow", str(root)])
+    cmd.extend(["--write", str(opts.tmp_dir.resolve())])
+    for wpath in opts.extra_allow_writes:
+        cmd.extend(["--write", str(Path(wpath).expanduser().resolve())])
+    for rpath in opts.extra_allow_reads:
+        cmd.extend(["--read", str(Path(rpath).expanduser().resolve())])
     if opts.no_network:
         cmd.append("--block-net")
     return [*cmd, "--", *command]
@@ -263,6 +327,14 @@ def _build_bwrap_cmd(command: Sequence[str], opts: SandboxOptions) -> list[str]:
         _append_bwrap_mask(cmd, sock)
     for pstr in _all_deny_paths(opts.extra_deny_reads):
         _append_bwrap_mask(cmd, pstr)
+    for rpath in opts.extra_allow_reads:
+        rp = Path(rpath).expanduser().resolve()
+        if rp.exists():
+            cmd.extend(["--ro-bind", str(rp), str(rp)])
+    for wpath in opts.extra_allow_writes:
+        wp = Path(wpath).expanduser().resolve()
+        if wp.exists():
+            cmd.extend(["--bind", str(wp), str(wp)])
     if opts.broker_socket is not None and opts.broker_socket.exists():
         sock_s = str(opts.broker_socket.resolve())
         cmd.extend(["--bind", sock_s, sock_s])
@@ -288,10 +360,12 @@ def build_sandbox_command(
     raw_sock = extra.get("broker_socket")
     broker_socket = Path(str(raw_sock)) if raw_sock is not None else None
     deny_tuple = tuple(Path(p) for p in (extra.get("extra_deny_reads") or ()))  # type: ignore[arg-type]
+    allow_r = tuple(Path(p) for p in (extra.get("extra_allow_reads") or ()))  # type: ignore[arg-type]
+    allow_w = tuple(Path(p) for p in (extra.get("extra_allow_writes") or ()))  # type: ignore[arg-type]
     opts = SandboxOptions(
         workspace=workspace, tmp_dir=tmp_dir, backend=resolved or backend,
         no_network=no_network, broker_port=broker_port, broker_socket=broker_socket,
-        extra_deny_reads=deny_tuple,
+        extra_deny_reads=deny_tuple, extra_allow_reads=allow_r, extra_allow_writes=allow_w,
     )
     if resolved == "seatbelt":
         exe = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
@@ -308,9 +382,13 @@ def build_sandbox_command(
 def _write_seatbelt_tempfile(workspace: Path, tmp_dir: Path, options: Mapping[str, object]) -> Path:
     broker_port = options.get("broker_port")
     extra_deny = tuple(options.get("extra_deny_reads") or ())  # type: ignore[arg-type]
+    extra_allow_r = tuple(options.get("extra_allow_reads") or ())  # type: ignore[arg-type]
+    extra_allow_w = tuple(options.get("extra_allow_writes") or ())  # type: ignore[arg-type]
     sbpl = render_seatbelt_profile(
         workspace, tmp_dir,
         extra_deny_reads=extra_deny,
+        extra_allow_reads=extra_allow_r,
+        extra_allow_writes=extra_allow_w,
         no_network=bool(options.get("no_network", False)),
         broker_port=int(broker_port) if broker_port is not None else None,
     )
@@ -331,7 +409,9 @@ def run_in_sandbox(
     """Execute `command` inside a kernel sandbox with sanitized environment and fail-closed defaults."""
     req_backend = str(options.get("backend") or "auto")
     no_network = bool(options.get("no_network", False))
-    extra_deny = tuple(options.get("extra_deny_reads") or ())  # type: ignore[arg-type]
+    extra_deny = tuple(Path(p) for p in (options.get("extra_deny_reads") or ()))  # type: ignore[arg-type]
+    extra_allow_r = tuple(Path(p) for p in (options.get("extra_allow_reads") or ()))  # type: ignore[arg-type]
+    extra_allow_w = tuple(Path(p) for p in (options.get("extra_allow_writes") or ()))  # type: ignore[arg-type]
     allow_unsafe = bool(options.get("allow_unsafe_fallback", False))
     secret_allowlist = options.get("secret_allowlist")  # type: ignore[arg-type]
     pre_sanitized = bool(options.get("pre_sanitized", False))
@@ -341,6 +421,8 @@ def run_in_sandbox(
     clean_env = dict(raw_env) if pre_sanitized else sanitize_environment(raw_env, secret_allowlist=secret_allowlist)[0]
 
     backend = resolve_backend(req_backend)
+    if req_backend == "auto" and backend == "nono" and _workspace_denied_subpaths(workspace.resolve(), extra_deny) and shutil.which("bwrap"):
+        backend = "bwrap"
     if backend is None:
         if not allow_unsafe:
             raise AirlockUnavailableError(
@@ -357,6 +439,7 @@ def run_in_sandbox(
         argv = build_sandbox_command(
             command, workspace=workspace, tmp_dir=tmp_dir, backend=backend,
             profile_path=profile_file, no_network=no_network, extra_deny_reads=extra_deny,
+            extra_allow_reads=extra_allow_r, extra_allow_writes=extra_allow_w,
         )
         return subprocess.run(argv, cwd=str(workspace), env=clean_env, capture_output=True, text=True, timeout=timeout)
     finally:

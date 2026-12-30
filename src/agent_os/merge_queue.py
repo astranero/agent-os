@@ -20,22 +20,27 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
-from agent_os import repo_guard_gates, run_ledger, telemetry
+from agent_os import hook_policy, repo_guard_gates, run_ledger, telemetry
 from agent_os.paths import is_within_root
 
+SAFE_GIT_PREFIX: tuple[str, ...] = (
+    "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
+)
 _MERGE_LOCK_GUARD = threading.Lock()
 _MERGE_THREAD_LOCKS: dict[str, threading.Lock] = {}
 
 
 @dataclass(frozen=True)
 class MergeOptions:
-    """Optional branch, telemetry, and post-rebase hooks for `merge_completed_worktree()`."""
+    """Optional branch, telemetry, lease, and post-rebase hooks for `merge_completed_worktree()`."""
 
     base_branch: str = "main"
     branch: str | None = None
     service: str | None = None
+    touches: tuple[str, ...] = ()
     reverify_fn: Callable[[Path], Any] | None = None
     regenerate_fn: Callable[[Path], Any] | None = None
+    enforce_leases: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,7 @@ class MergeResult:
     merged_sha: str | None = None
     regenerated: bool = False
     lock_wait_ms: int = 0
+    failure_category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,7 +70,7 @@ def _ns_to_ms(ns: int) -> int:
 
 
 def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+    return subprocess.run([*SAFE_GIT_PREFIX, *args], cwd=str(cwd), capture_output=True, text=True, check=False)
 
 
 def _acquire_thread_lock(tlock: threading.Lock) -> tuple[bool, int]:
@@ -196,9 +202,37 @@ def _apply_regenerate(target: Path, card_id: str, fn: Callable[[Path], Any]) -> 
 def _fail_result(
     sp: telemetry.Span, ctx: _MergeContext, reason: str, err_type: str, detail: str
 ) -> MergeResult:
-    category = "test_fail" if reason == "gate_failed" and err_type == "PostRebaseGateFailed" else "infra"
+    if reason == "lease_violation":
+        category = "boundary"
+    elif reason == "gate_failed" and err_type == "PostRebaseGateFailed":
+        category = "test_fail"
+    else:
+        category = "infra"
     sp.fail(category, error_type=err_type, message=detail or reason)
-    return MergeResult(ctx.card_id, ctx.branch, False, reason, detail, None, False, ctx.lock_wait_ms)
+    return MergeResult(ctx.card_id, ctx.branch, False, reason, detail, None, False, ctx.lock_wait_ms, category)
+
+
+def _should_enforce_leases(repo: Path, wt: Path, opts: MergeOptions) -> bool:
+    if opts.enforce_leases is not None:
+        return opts.enforce_leases
+    if opts.touches:
+        return True
+    if not opts.service:
+        return False
+    return (wt / "services" / opts.service).is_dir() or (repo / "catalog-info.yaml").is_file()
+
+
+def _check_merge_file_leases(repo: Path, wt: Path, base_sha: str, opts: MergeOptions) -> list[str]:
+    if not _should_enforce_leases(repo, wt, opts):
+        return []
+    diff = _run_git(wt, "diff", "--name-only", f"{base_sha}..HEAD")
+    changed = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()] if diff.returncode == 0 else []
+    untracked = [p for p in _untracked_paths(wt) if not p.startswith(".agent-os/") and p != "node_modules"]
+    violations = [
+        rel for rel in sorted(set(changed) | set(untracked))
+        if hook_policy.check_file_lease(rel, opts.touches, opts.service) is not None
+    ]
+    return violations
 
 
 def _ff_on_checked_out_base(
@@ -258,6 +292,10 @@ def _merge_steps(
     if rebase.returncode != 0:
         _run_git(wt, "rebase", "--abort")
         return _fail_result(sp, ctx, "merge_conflict", "MergeConflict", rebase.stderr.strip() or rebase.stdout.strip())
+    if violations := _check_merge_file_leases(repo, wt, base_sha, opts):
+        _run_git(wt, "reset", "--hard", orig_sha)
+        detail = f"file lease violation outside card scope: {', '.join(violations[:10])}"
+        return _fail_result(sp, ctx, "lease_violation", "FileLeaseViolation", detail)
     ok, detail = _eval_reverify(opts.reverify_fn, wt)
     if not ok:
         _run_git(wt, "reset", "--hard", orig_sha)
@@ -327,12 +365,14 @@ class MergeQueue:
         card_id: str,
         branch: str | None = None,
         service: str | None = None,
+        touches: Sequence[str] = (),
     ) -> MergeResult:
-        """Rebase, re-verify, regenerate, and fast-forward one completed card worktree."""
+        """Rebase, verify file leases, re-verify gates, regenerate, and fast-forward one worktree."""
         opts = MergeOptions(
             base_branch=self.base_branch,
             branch=branch,
             service=service,
+            touches=tuple(touches),
             reverify_fn=self.reverify_fn,
             regenerate_fn=self.regenerate_fn,
         )

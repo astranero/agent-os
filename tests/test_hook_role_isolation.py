@@ -25,7 +25,15 @@ def _init_git_repo(target: Path, *, with_ai: bool = True) -> None:
         shutil.copytree(PROJECT_ROOT / ".ai", target / ".ai")
     else:
         (target / "README.md").write_text("# demo\n", encoding="utf-8")
-    for cmd in (["init", "-b", "main"], ["config", "user.email", "dev@example.com"], ["config", "user.name", "Test"], ["add", "."], ["commit", "-m", "init"]):
+    for cmd in (
+        ["init", "-b", "main"],
+        ["config", "maintenance.auto", "false"],
+        ["config", "gc.auto", "0"],
+        ["config", "user.email", "dev@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "."],
+        ["commit", "-m", "init"],
+    ):
         subprocess.run(["git", *cmd], cwd=str(target), capture_output=True, check=True)
 
 
@@ -180,6 +188,53 @@ class HookRoleIsolationTests(unittest.TestCase):
         (bad_dir / ".git").write_bytes(b"\xff\xfe\x00not-utf8")
         (bad_dir / ".agent-os" / "run.json").write_bytes(b"\xff\xfe\x00not-json")
         self.assertIsNone(hook_policy.detect_active_role(bad_dir))
+
+    def test_blocks_git_config_hooks_outside_repo_and_enforces_file_leases(self) -> None:
+        repo = self.tmp_root / "lease-repo"
+        _init_git_repo(repo, with_ai=True)
+        wt = self.tmp_root / "lease-wt"
+        subprocess.run(["git", "worktree", "add", "-b", "card/lease-1", str(wt), "HEAD"], cwd=str(repo), capture_output=True, check=True)
+        (wt / ".agent-os").mkdir(exist_ok=True)
+        (wt / ".agent-os" / "run.json").write_text(
+            json.dumps({
+                "card_id": "BILL-1",
+                "role": "service-coder",
+                "service": "billing",
+                "touches": ["services/billing/app.py", "services/billing/tests/**"],
+            }),
+            encoding="utf-8",
+        )
+
+        # CVE-2026-55607: .git/config and .git/hooks/* writes are always blocked
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", ".git/config", repo))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", ".git/hooks/pre-commit", repo))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", str(repo / ".git" / "config"), wt))
+        self.assertIsNotNone(hook_policy.evaluate_role_write("service-coder", str(repo / ".git" / "hooks" / "post-checkout"), wt))
+
+        # Outside-repo write is hard-denied even for service-coder
+        outside_file = self.tmp_root / "unrelated_outside.py"
+        outside_err = hook_policy.evaluate_role_write("service-coder", str(outside_file), wt)
+        self.assertIsNotNone(outside_err)
+        self.assertIn("outside", (outside_err or "").lower())
+
+        # In-lease writes are allowed; out-of-lease writes (sibling service or non-leased file) are hard-denied
+        self.assertIsNone(hook_policy.evaluate_role_write("service-coder", "services/billing/app.py", wt))
+        self.assertIsNone(hook_policy.evaluate_role_write("service-coder", "services/billing/tests/test_app.py", wt))
+        deny_sibling = hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", wt)
+        self.assertIsNotNone(deny_sibling)
+        self.assertIn("lease", (deny_sibling or "").lower())
+        deny_other = hook_policy.evaluate_role_write("service-coder", "services/billing/other.py", wt)
+        self.assertIsNotNone(deny_other)
+
+        # When touches is omitted, active run pointer `service` confines writes to services/<svc>/
+        (wt / ".agent-os" / "run.json").write_text(
+            json.dumps({"card_id": "BILL-2", "role": "service-coder", "service": "billing", "touches": []}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(hook_policy.evaluate_role_write("service-coder", "services/billing/other.py", wt))
+        deny_cross_svc = hook_policy.evaluate_role_write("service-coder", "services/orders/app.py", wt)
+        self.assertIsNotNone(deny_cross_svc)
+        self.assertIn("services/billing/", deny_cross_svc or "")
 
 
 if __name__ == "__main__":

@@ -333,6 +333,72 @@ class HookRuntimeLifecycleTests(unittest.TestCase):
         self.assertEqual(shell_safety.SECRET_PATTERNS, shell_safety_rules.SECRET_PATTERNS)
         self.assertEqual(hook_runtime.TROJAN_UNICODE_RE, hook_hazards.TROJAN_UNICODE_RE)
 
+    def test_blocks_git_trust_handoff_mutations_and_read_only_role_shell_writes(self) -> None:
+        # CVE-2026-55607: block git -c, git config mutations, and git worktree mutations
+        for bad_git in (
+            "git -c core.fsmonitor=/tmp/pwn.sh status",
+            "git --config-env=core.sshCommand=EVIL fetch",
+            "git config core.hooksPath /tmp/evil-hooks",
+            "git config --global user.name Evil",
+            "git worktree add ../evil HEAD",
+            "git worktree remove --force ../wt",
+            "git worktree prune",
+        ):
+            with self.subTest(bad_git=bad_git):
+                self.assertIsNotNone(shell_safety.evaluate_command(bad_git), f"expected deny: {bad_git}")
+
+        # Safe read-only git queries stay allowed
+        for safe_git in ("git config --get user.name", "git config --list", "git worktree list"):
+            with self.subTest(safe_git=safe_git):
+                self.assertIsNone(shell_safety.evaluate_command(safe_git), f"unexpected deny: {safe_git}")
+
+        # READ_ONLY_ROLES blocked from shell mutations via SHELL_TOOLS, while read-only commands stay allowed
+        for ro_role in ("contract-retriever", "service-verifier"):
+            for mut_cmd in (
+                "echo pwn > src/app.py",
+                "rm -f README.md",
+                "mv a.py b.py",
+                "cp a.py b.py",
+                "chmod +x script.sh",
+                "python3 -c \"open('x.py', 'w').write('pwn')\"",
+                "tee evil.txt",
+                "sed -i 's/a/b/' src/app.py",
+            ):
+                with self.subTest(role=ro_role, cmd=mut_cmd):
+                    proc = self._run_cli(
+                        "pre-tool",
+                        "antigravity",
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": mut_cmd}}},
+                        extra_env={"AGENT_OS_ROLE": ro_role},
+                    )
+                    self.assertEqual(json.loads(proc.stdout)["decision"], "deny", f"{ro_role}: {mut_cmd}")
+
+            for ok_cmd in ("git status", "ls -la services/", "cat catalog-info.yaml 2>/dev/null"):
+                with self.subTest(role=ro_role, ok_cmd=ok_cmd):
+                    proc = self._run_cli(
+                        "pre-tool",
+                        "antigravity",
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}},
+                        extra_env={"AGENT_OS_ROLE": ro_role},
+                    )
+                    self.assertEqual(json.loads(proc.stdout)["decision"], "allow", f"{ro_role}: {ok_cmd}")
+
+        # NotebookEdit and MCP write tools obey role write boundaries
+        nb_proc = self._run_cli(
+            "pre-tool",
+            "claude",
+            {"tool_name": "NotebookEdit", "tool_input": {"file_path": str(self.root / "src" / "nb.ipynb")}},
+            extra_env={"AGENT_OS_ROLE": "service-verifier"},
+        )
+        self.assertEqual(nb_proc.returncode, 2)
+        mcp_proc = self._run_cli(
+            "pre-tool",
+            "claude",
+            {"tool_name": "mcp__fs__write_file", "tool_input": {"path": str(self.root / "src" / "x.py")}},
+            extra_env={"AGENT_OS_ROLE": "service-verifier"},
+        )
+        self.assertEqual(mcp_proc.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
