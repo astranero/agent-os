@@ -104,14 +104,7 @@ def _check_ro_git_branch(after: list[str]) -> str | None:
     return None
 
 
-def _check_ro_git(rest: list[str]) -> str | None:
-    from agent_os.shell_safety_rules import parse_git_subcommand
-
-    if any(t == "--output" or t.startswith("--output=") for t in rest):
-        return "mutating `git --output`"
-    sub, after = parse_git_subcommand(rest)
-    if not sub:
-        return None if any(t in ("--version", "-v", "--help", "-h") for t in rest) else "unrecognized `git` invocation"
+def _check_ro_git_sub(sub: str, after: list[str]) -> str | None:
     if sub in _RO_ALLOWED_GIT:
         return None
     if sub == "branch":
@@ -123,9 +116,38 @@ def _check_ro_git(rest: list[str]) -> str | None:
     return f"non-read-only `git {sub}`"
 
 
-def _check_ro_sed(rest: list[str]) -> str | None:
+def _check_ro_git(rest: list[str]) -> str | None:
+    from agent_os.shell_safety_rules import parse_git_subcommand
+
+    if any(t == "--output" or t.startswith("--output=") for t in rest):
+        return "mutating `git --output`"
+    sub, after = parse_git_subcommand(rest)
+    if not sub:
+        return None if any(t in ("--version", "-v", "--help", "-h") for t in rest) else "unrecognized `git` invocation"
+    return _check_ro_git_sub(sub, after)
+
+
+def _has_short_flag(rest: list[str], chars: str, *, skip_after: frozenset[str] = frozenset()) -> bool:
+    skip_next = False
     for tok in rest:
-        if tok in ("-i", "-f", "--file") or tok.startswith(("-i", "--in-place", "--file=")):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            break
+        if tok in skip_after:
+            skip_next = True
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and any(c in tok[1:] for c in chars):
+            return True
+    return False
+
+
+def _check_ro_sed(rest: list[str]) -> str | None:
+    if _has_short_flag(rest, "if", skip_after=frozenset({"-e"})):
+        return "mutating `sed` short flag (`-i`/`-f`)"
+    for tok in rest:
+        if tok in ("-i", "-f", "--file") or tok.startswith(("--in-place", "--file=")):
             return f"mutating `sed` flag `{tok}`"
         if _RO_SED_WRITE_OR_EXEC_RE.search(tok):
             return "mutating `sed` write/exec command"
@@ -133,12 +155,14 @@ def _check_ro_sed(rest: list[str]) -> str | None:
 
 
 def _check_ro_sort(rest: list[str]) -> str | None:
-    bad = any(t in ("-o", "--output") or t.startswith(("-o", "--output=")) for t in rest)
+    bad = _has_short_flag(rest, "o", skip_after=frozenset({"-t", "-k", "-T"})) or any(
+        t == "--output" or t.startswith("--output=") for t in rest
+    )
     return "mutating `sort -o`" if bad else None
 
 
 def _check_ro_tree(rest: list[str]) -> str | None:
-    bad = any(t == "-o" or t.startswith("-o") for t in rest)
+    bad = _has_short_flag(rest, "o", skip_after=frozenset({"-L", "-P", "-I"}))
     return "mutating `tree -o`" if bad else None
 
 
@@ -153,12 +177,14 @@ def _check_ro_rg(rest: list[str]) -> str | None:
 
 
 def _check_ro_fd(rest: list[str]) -> str | None:
-    bad = any(t in _RO_FD_MUTATE_FLAGS or t.startswith(("--exec=", "--exec-batch=")) for t in rest)
+    bad = _has_short_flag(rest, "xX", skip_after=frozenset({"-e", "-E", "-t", "-c", "-d"})) or any(
+        t in _RO_FD_MUTATE_FLAGS or t.startswith(("--exec=", "--exec-batch=")) for t in rest
+    )
     return "command-executing `fd -x/--exec`" if bad else None
 
 
 def _check_ro_yq(rest: list[str]) -> str | None:
-    bad = any(t in ("-i", "--inplace") or t.startswith("--inplace=") for t in rest)
+    bad = _has_short_flag(rest, "i") or any(t == "--inplace" or t.startswith("--inplace=") for t in rest)
     return "mutating `yq -i`" if bad else None
 
 
