@@ -13,7 +13,7 @@ inputs:
   agent_os_ref:
     description: "Pinned agent-os git ref (tag or commit SHA) to install"
     required: false
-    default: "v0.4.0"
+    default: "v0.5.0"
   jittest:
     description: "Run ACH diff-scoped JiTTest mutation gate"
     required: false
@@ -57,8 +57,7 @@ runs:
       env:
         AO_REF: ${{ inputs.agent_os_ref }}
       run: |
-        python3 -m pip install --upgrade pip
-        python3 -m pip install "git+https://github.com/astranero/agent-os.git@${AO_REF}"
+        python3 -m pip install --no-cache-dir "git+https://github.com/astranero/agent-os.git@${AO_REF}"
 
     - name: Run Agent OS Verification Gate
       id: gate

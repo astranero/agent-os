@@ -228,6 +228,20 @@ class RealRepositoryTests(unittest.TestCase):
         text = (PROJECT_ROOT / rules.CODEOWNERS_PATH).read_text(encoding="utf-8")
         self.assertIn("@astranero", text)
 
+    def test_small_team_ruleset_profile_validates_independently(self):
+        team_path = PROJECT_ROOT / ".ai" / "policies" / "main-branch-ruleset.small-team.json"
+        self.assertTrue(team_path.is_file(), "small-team ruleset profile must exist")
+        team_ruleset = json.loads(team_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            rules.find_ruleset_problems(team_ruleset, rules.workflow_job_names(PROJECT_ROOT), profile="small-team"),
+            [],
+        )
+        # Solo ruleset must fail small-team validation (requires >=1 approving review & codeowner review)
+        solo_ruleset = json.loads((PROJECT_ROOT / rules.RULESET_PATH).read_text(encoding="utf-8"))
+        team_errs = rules.find_ruleset_problems(solo_ruleset, rules.workflow_job_names(PROJECT_ROOT), profile="small-team")
+        self.assertTrue(team_errs)
+        self.assertIn("required_approving_review_count", "\n".join(team_errs))
+
 
 class CommandLineTests(unittest.TestCase):
     def run_check(self, root):
