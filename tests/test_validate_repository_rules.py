@@ -106,7 +106,7 @@ class RulesetTests(unittest.TestCase):
         for rule_type in ("deletion", "non_fast_forward"):
             with self.subTest(rule_type=rule_type):
                 ruleset = ruleset_with(
-                    lambda r: r.update(rules=[x for x in r["rules"] if x["type"] != rule_type])
+                    lambda r, rt=rule_type: r.update(rules=[x for x in r["rules"] if x["type"] != rt])
                 )
                 self.assertIn(rule_type, "\n".join(self.problems(ruleset)))
 
@@ -120,9 +120,9 @@ class RulesetTests(unittest.TestCase):
         for parameter, incompatible_value in incompatible_settings.items():
             with self.subTest(parameter=parameter):
                 ruleset = ruleset_with(
-                    lambda r: rule_of_type(r, "pull_request")["parameters"].update(
-                        {parameter: incompatible_value}
-                    )
+                    lambda r, param=parameter, val=incompatible_value: rule_of_type(r, "pull_request")[
+                        "parameters"
+                    ].update({param: val})
                 )
                 self.assertIn(parameter, "\n".join(self.problems(ruleset)))
 

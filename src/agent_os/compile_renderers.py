@@ -13,8 +13,6 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from agent_os import __version__, plugin_bundle, yaml_fast
 from agent_os import validate_constitution as constitution
 from agent_os.harness_templates import AGENTS_END_MARKER, AGENTS_START_MARKER

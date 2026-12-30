@@ -245,7 +245,8 @@ def __getattr__(name: str) -> Any:
 def _post_otlp_payload(parsed: Any, body: bytes, timeout_s: float) -> bool:
     http_mod = globals().get("http")
     if http_mod is None:
-        import http.client
+        import importlib
+        importlib.import_module("http.client")
         http_mod = sys.modules["http"]
         globals()["http"] = http_mod
     ssl_mod = globals().get("ssl")
@@ -558,6 +559,22 @@ def existing_span_keys(directory: Path | None, trace_id: str) -> set[tuple[str, 
     if indexed is not None:
         return indexed
     return {(str(s.get("traceId") or ""), str(s.get("spanId") or "")) for s in read_raw_otlp_spans(store, trace_id=trace_id)}
+
+
+def parse_iso_ns(value: Any) -> int | None:
+    """Parse an ISO-8601 timestamp string into Unix epoch nanoseconds, or None if invalid."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from datetime import datetime, timezone
+
+    dt: datetime | None = None
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1_000_000_000)
 
 
 def validate_span(flat: Mapping[str, Any]) -> list[str]:

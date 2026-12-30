@@ -10,7 +10,6 @@ import os
 import re
 import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,18 +30,6 @@ def _opt_int(value: Any) -> int | None:
     if isinstance(value, str) and _INT_STR_RE.match(value.strip()):
         return int(value.strip())
     return None
-
-
-def _parse_iso_ns(value: Any) -> int | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1_000_000_000)
 
 
 def _infer_provider_family(model: str | None) -> tuple[str | None, str | None]:
@@ -127,9 +114,9 @@ def _build_chat_span(
     step_index = _opt_int(step.get("step_index"))
     eff_index = idx if step_index is None else step_index
     created_raw = str(step.get("created_at") or "")
-    parsed_start = _parse_iso_ns(created_raw)
+    parsed_start = telemetry.parse_iso_ns(created_raw)
     start_ns = fallback_ns if parsed_start is None else parsed_start
-    parsed_end = _parse_iso_ns(step.get("completed_at"))
+    parsed_end = telemetry.parse_iso_ns(step.get("completed_at"))
     end_ns = start_ns if parsed_end is None else parsed_end
     model = str(step.get("model") or "").strip() or None
     provider, family = _infer_provider_family(model)

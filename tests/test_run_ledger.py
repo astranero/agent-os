@@ -46,10 +46,11 @@ class RunLedgerTests(unittest.TestCase):
     def test_state_and_worktree_defaults_avoid_tmp_and_support_env_override(self) -> None:
         self.assertEqual(run_ledger.state_dir(), self.state_dir.resolve())
         self.assertEqual(run_ledger.default_worktree_root(), (self.state_dir / "worktrees").resolve())
-        with mock.patch.dict(os.environ, {}, clear=False):
+        fake_home = Path("/opt/agent-os-test-home")
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
             os.environ.pop("AGENT_OS_STATE_DIR", None)
             os.environ.pop("XDG_STATE_HOME", None)
-            expected = (Path.home() / ".local" / "state" / "agent-os").resolve()
+            expected = (fake_home / ".local" / "state" / "agent-os").resolve()
             self.assertEqual(run_ledger.state_dir(), expected)
             self.assertEqual(run_ledger.default_worktree_root(), expected / "worktrees")
             self.assertFalse(str(run_ledger.default_worktree_root()).startswith(("/tmp/", "/private/tmp/")))

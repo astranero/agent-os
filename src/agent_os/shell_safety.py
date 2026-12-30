@@ -458,7 +458,7 @@ def _check_single_stage(stage: list[str], depth: int) -> str | None:
 
 def _check_xargs_rm_pipeline(raw_pipeline: list[list[str]], unwrapped: list[list[str]]) -> str | None:
     """Catch `echo .git | xargs rm -rf` where upstream feeds catastrophic targets into `xargs rm`."""
-    for idx, (raw_st, st) in enumerate(zip(raw_pipeline, unwrapped)):
+    for idx, (raw_st, st) in enumerate(zip(raw_pipeline, unwrapped, strict=True)):
         if idx == 0 or not st or os.path.basename(st[0]).lower() != "rm":
             continue
         if not any(os.path.basename(tok).lower() == "xargs" for tok in raw_st):

@@ -12,8 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from agent_os import resources, telemetry, yaml_fast
 
 POLICY_REL_PATH = ".ai/policies/cost-levers.yaml"

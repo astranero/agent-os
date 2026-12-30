@@ -22,7 +22,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_os import hook_policy, telemetry
 from agent_os.hook_policy import (
@@ -38,6 +38,16 @@ from agent_os.hook_policy import (
     evaluate_role_write,
 )
 from agent_os.paths import resolve_project_root
+
+if TYPE_CHECKING:
+    from agent_os.hook_hazards import (
+        JS_BLANKET_IGNORE_RE,
+        JS_TEST_SKIP_RE,
+        JS_TOKEN_RE,
+        PY_BLANKET_IGNORE_RE,
+        TROJAN_UNICODE_RE,
+        scan_file_hazards,
+    )
 
 _LAZY_HAZARD_EXPORTS = frozenset({
     "JS_BLANKET_IGNORE_RE", "JS_TEST_SKIP_RE", "JS_TOKEN_RE",

@@ -11,7 +11,6 @@ import sys
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -99,23 +98,11 @@ def _load_ledgers(runs_dir: Path | str | None) -> list[dict[str, Any]]:
     return out
 
 
-def _parse_iso_ns(raw: Any) -> int | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return int(dt.timestamp() * 1_000_000_000)
-
-
 def _ledger_in_window(att: dict[str, Any], card: dict[str, Any], cutoff_ns: int | None) -> bool:
     if cutoff_ns is None:
         return True
     for raw in (att.get("timestamp"), card.get("completed_at"), card.get("last_heartbeat_at"), card.get("started_at")):
-        if (ts := _parse_iso_ns(raw)) is not None:
+        if (ts := telemetry.parse_iso_ns(raw)) is not None:
             return ts >= cutoff_ns
     return True
 
