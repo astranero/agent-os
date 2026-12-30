@@ -18,3 +18,10 @@ vulnerabilities can remain undetected.
 Critical findings are never waived or downgraded by an agent. High findings
 require a named human decision with a reason and expiry before merge. The
 workflow has no finding-suppression step and uses least-privilege permissions.
+
+## Reporting a Vulnerability
+
+Please report suspected security vulnerabilities privately via
+[GitHub Security Advisories](https://github.com/astranero/agent-os/security/advisories/new)
+rather than opening a public issue. Include reproduction steps, affected version,
+and impact so a coordinated fix can be issued promptly.

@@ -162,6 +162,20 @@ class ReviewPacketTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no test case"):
             packet.build_packet(PR_BODY, CARD, "<testsuite />")
 
+    def test_packet_includes_verification_receipt(self):
+        receipt = (
+            "- Oracles run: `python3 -m unittest discover -s tests` (pass)\n"
+            "- Diff audit: 2 files, +40/-10 lines\n"
+            "- Unverified surface: none"
+        )
+        result = packet.build_packet(PR_BODY, CARD, verification_receipt=receipt)
+        self.assertIn("## Verification receipt", result)
+        self.assertIn("Unverified surface: none", result)
+
+    def test_empty_verification_receipt_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "verification receipt is empty"):
+            packet.build_packet(PR_BODY, CARD, verification_receipt="   \n")
+
 
 if __name__ == "__main__":
     unittest.main()

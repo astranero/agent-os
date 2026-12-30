@@ -206,10 +206,90 @@ class PublishedSchemaAgreementTests(unittest.TestCase):
         )
 
 
+class WorkflowAndTemplateValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.tree = ControlTree(self.temporary_directory.name)
+
+    def tearDown(self):
+        self.temporary_directory.cleanup()
+
+    def _valid_workflow(self, name="tdd", description=None, extra_lines=0):
+        desc = description or (
+            "Guides feature implementation and behavioral changes through a strict "
+            "RED-GREEN-REFACTOR loop: write a failing test first, verify it fails, "
+            "implement minimal passing code, then refactor while green. Do not use "
+            "for unknown bug debugging."
+        )
+        padding = "\n".join(f"Line {i}" for i in range(extra_lines))
+        return (
+            f"---\nname: {name}\nversion: 0.3.0\nstatus: accepted\n"
+            f"description: >-\n  {desc}\n---\n\n# Workflow\n\n{padding}\n\n"
+            "## Stop-and-Ask boundaries\n\nEscalate ambiguities.\n\n"
+            "## Verification gate\n\nRun tests.\n"
+        )
+
+    def test_valid_workflow_passes(self):
+        self.tree.write("workflows/tdd.md", self._valid_workflow("tdd"))
+        self.assertEqual(self.tree.validate(), [])
+
+    def test_workflow_name_mismatch_and_short_description_fail(self):
+        self.tree.write(
+            "workflows/tdd.md",
+            self._valid_workflow("wrong-name", description="Too short."),
+        )
+        errors = self.tree.validate()
+        self.assertTrue(any("must match filename stem" in e for e in errors), errors)
+        self.assertTrue(any("description length" in e for e in errors), errors)
+
+    def test_workflow_missing_required_section_or_over_line_limit_fails(self):
+        broken = self._valid_workflow("tdd", extra_lines=185).replace(
+            "## Verification gate", "## Notes"
+        )
+        self.tree.write("workflows/tdd.md", broken)
+        errors = self.tree.validate()
+        self.assertTrue(any("exceeds maximum" in e for e in errors), errors)
+        self.assertTrue(any("missing required section 'Verification gate'" in e for e in errors), errors)
+
+    def test_templates_directory_requires_all_canonical_templates_and_sections(self):
+        self.tree.write("templates/adr.md", "# ADR\n\n## Context\n\nOnly context.\n")
+        errors = self.tree.validate()
+        self.assertTrue(any("templates/threat-model.md is missing" in e for e in errors), errors)
+        self.assertTrue(any("templates/contract.md is missing" in e for e in errors), errors)
+        self.assertTrue(any("templates/adr.md: missing required section 'Reversibility'" in e for e in errors), errors)
+
+
 class RealControlTreeTests(unittest.TestCase):
     def test_project_control_tree_is_valid(self):
         errors = validator.validate_control_tree(PROJECT_ROOT / ".ai")
         self.assertEqual(errors, [], "\n" + textwrap.indent("\n".join(errors), "  "))
+
+    def test_project_ships_sixteen_canonical_workflows_and_all_templates(self):
+        workflow_names = sorted(p.stem for p in (PROJECT_ROOT / ".ai" / "workflows").glob("*.md"))
+        self.assertEqual(
+            workflow_names,
+            [
+                "code-review",
+                "contract-retrieval",
+                "documentation-and-adrs",
+                "harness-hardening",
+                "review-sweep",
+                "service-build",
+                "service-contracts",
+                "service-decomposition",
+                "skill-creator",
+                "skill-security-audit",
+                "small-batch-delivery",
+                "systematic-debugging",
+                "test-driven-development",
+                "using-git-worktrees",
+                "verification-harness",
+                "vsm-bottleneck-audit",
+            ],
+        )
+        for template_name in validator.REQUIRED_TEMPLATE_FILES:
+            with self.subTest(template=template_name):
+                self.assertTrue((PROJECT_ROOT / ".ai" / "templates" / template_name).is_file())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,28 @@
+# Quota-aware model routing policy for Antigravity subscription runs (Q1).
+version: 0.1.0
+status: accepted
+
+thresholds:
+  five_hour_pause_pct: 15
+  weekly_exhausted_pct: 0
+  max_parallel_default: 4
+
+families:
+  gemini: { opposite: claude, default_model: gemini-4-neon-medium }
+  claude: { opposite: gemini, default_model: claude-sonnet-5-5-medium }
+
+roles:
+  contract-retriever:
+    primary: { model: gemini-helium-medium, family: gemini }
+    fallback: { model: claude-haiku-4-5, family: claude }
+  service-coder:
+    primary: { model: gemini-4-neon-medium, family: gemini }
+    attempt_3_fallback: { model: claude-sonnet-5-5-medium, family: claude }
+  service-verifier:
+    strictly_opposite_of: service-coder
+    by_coder_family:
+      gemini: { model: claude-sonnet-5-5-medium, family: claude }
+      claude: { model: gemini-4-neon-medium, family: gemini }
+  architect:
+    primary: { model: gemini-4-neon-high, family: gemini }
+    fallback: { model: claude-opus-4-5, family: claude }

@@ -1,0 +1,42 @@
+{
+  "agent-os-guardrails": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/run_hook.py pre-tool --format antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/run_hook.py post-tool --format antigravity",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/run_hook.py pre-invocation --format antigravity",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/run_hook.py stop --format antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}

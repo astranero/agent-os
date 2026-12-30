@@ -55,6 +55,7 @@ VALID_RULESET = {
 VALID_CODEOWNERS = """\
 # Changes to the control tree need the project manager's review.
 /.ai/ @astranero
+/.agents/ @astranero
 /tools/ @astranero
 /.github/ @astranero
 """
@@ -62,7 +63,12 @@ VALID_CODEOWNERS = """\
 VALID_DEPENDABOT = {
     "version": 2,
     "updates": [
-        {"package-ecosystem": "github-actions", "directory": "/", "schedule": {"interval": "weekly"}},
+        {
+            "package-ecosystem": "github-actions",
+            "directory": "/",
+            "schedule": {"interval": "weekly"},
+            "groups": {"codeql-action": {"patterns": ["github/codeql-action*"]}},
+        },
         {"package-ecosystem": "pip", "directory": "/", "schedule": {"interval": "weekly"}},
     ],
 }
@@ -105,7 +111,7 @@ class RulesetTests(unittest.TestCase):
         for rule_type in ("deletion", "non_fast_forward"):
             with self.subTest(rule_type=rule_type):
                 ruleset = ruleset_with(
-                    lambda r: r.update(rules=[x for x in r["rules"] if x["type"] != rule_type])
+                    lambda r, rt=rule_type: r.update(rules=[x for x in r["rules"] if x["type"] != rt])
                 )
                 self.assertIn(rule_type, "\n".join(self.problems(ruleset)))
 
@@ -119,9 +125,9 @@ class RulesetTests(unittest.TestCase):
         for parameter, incompatible_value in incompatible_settings.items():
             with self.subTest(parameter=parameter):
                 ruleset = ruleset_with(
-                    lambda r: rule_of_type(r, "pull_request")["parameters"].update(
-                        {parameter: incompatible_value}
-                    )
+                    lambda r, param=parameter, val=incompatible_value: rule_of_type(r, "pull_request")[
+                        "parameters"
+                    ].update({param: val})
                 )
                 self.assertIn(parameter, "\n".join(self.problems(ruleset)))
 
@@ -153,8 +159,10 @@ class CodeownersTests(unittest.TestCase):
         self.assertEqual(rules.find_codeowners_problems(VALID_CODEOWNERS), [])
 
     def test_missing_protected_path_fails(self):
-        text = VALID_CODEOWNERS.replace("/tools/ @astranero\n", "")
-        self.assertIn("/tools/", "\n".join(rules.find_codeowners_problems(text)))
+        for protected in ("/.ai/", "/.agents/", "/tools/", "/.github/"):
+            with self.subTest(path=protected):
+                text = VALID_CODEOWNERS.replace(f"{protected} @astranero\n", "")
+                self.assertIn(protected, "\n".join(rules.find_codeowners_problems(text)))
 
     def test_placeholder_owner_fails(self):
         for placeholder in ("@username", "<owner>", "@TODO"):
@@ -186,6 +194,25 @@ class DependabotTests(unittest.TestCase):
         config = dict(VALID_DEPENDABOT, version=1)
         self.assertIn("version", "\n".join(rules.find_dependabot_problems(config)))
 
+    def test_ungrouped_codeql_action_in_dependabot_fails(self):
+        config = copy.deepcopy(VALID_DEPENDABOT)
+        config["updates"][0].pop("groups")
+        problems = rules.find_dependabot_problems(config)
+        self.assertIn("github/codeql-action*", "\n".join(problems))
+
+    def test_real_dependabot_groups_codeql_actions(self):
+        config = yaml.safe_load((PROJECT_ROOT / rules.DEPENDABOT_PATH).read_text(encoding="utf-8"))
+        gh_updates = [
+            u for u in config.get("updates", []) if u.get("package-ecosystem") == "github-actions"
+        ]
+        self.assertEqual(len(gh_updates), 1)
+        patterns = [
+            pattern
+            for group in (gh_updates[0].get("groups") or {}).values()
+            for pattern in (group.get("patterns") or [])
+        ]
+        self.assertIn("github/codeql-action*", patterns)
+
 
 class RealRepositoryTests(unittest.TestCase):
     def test_real_files_pass(self):
@@ -200,6 +227,20 @@ class RealRepositoryTests(unittest.TestCase):
     def test_real_codeowners_names_the_project_manager(self):
         text = (PROJECT_ROOT / rules.CODEOWNERS_PATH).read_text(encoding="utf-8")
         self.assertIn("@astranero", text)
+
+    def test_small_team_ruleset_profile_validates_independently(self):
+        team_path = PROJECT_ROOT / ".ai" / "policies" / "main-branch-ruleset.small-team.json"
+        self.assertTrue(team_path.is_file(), "small-team ruleset profile must exist")
+        team_ruleset = json.loads(team_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            rules.find_ruleset_problems(team_ruleset, rules.workflow_job_names(PROJECT_ROOT), profile="small-team"),
+            [],
+        )
+        # Solo ruleset must fail small-team validation (requires >=1 approving review & codeowner review)
+        solo_ruleset = json.loads((PROJECT_ROOT / rules.RULESET_PATH).read_text(encoding="utf-8"))
+        team_errs = rules.find_ruleset_problems(solo_ruleset, rules.workflow_job_names(PROJECT_ROOT), profile="small-team")
+        self.assertTrue(team_errs)
+        self.assertIn("required_approving_review_count", "\n".join(team_errs))
 
 
 class CommandLineTests(unittest.TestCase):
