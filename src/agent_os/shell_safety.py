@@ -536,9 +536,9 @@ def evaluate_command(command: str, depth: int = 0) -> str | None:
     """Return a denial reason if `command` violates any shell safety rule, else `None`."""
     if not command or not command.strip():
         return None
-    secret_label = find_live_secret(command)
-    if secret_label:
-        return f"Blocked command containing live secret material ({secret_label})."
+    matched_rule = shell_safety_rules.match_leak_rule(command)
+    if matched_rule:
+        return f"Blocked command containing live secret material ({matched_rule})."
     joined_cmd = re.sub(r"\\\r?\n", "", command)
     stripped, heredocs = _extract_heredocs(joined_cmd)
     no_comments = _strip_shell_comments(stripped)

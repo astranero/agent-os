@@ -85,6 +85,7 @@ def _open_pinned_connection(scheme: str, host: str, port: int, pinned_ip: str) -
     raw_sock = socket.create_connection((pinned_ip, port), timeout=15.0)
     if scheme == "https":
         ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         conn.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
     else:
         conn.sock = raw_sock

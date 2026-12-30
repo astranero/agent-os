@@ -189,10 +189,10 @@ class CoexistenceAndHookSplitTests(unittest.TestCase):
             artifacts.mkdir()
             shutil.copytree(PROJECT_ROOT / ".ai", repo / ".ai")
 
-            secret_val = "ghp_" + ("K" * 36)
+            canary_pat = "ghp_" + ("K" * 36)
             test_file = repo / "tests" / "test_leak.py"
             test_file.write_text(
-                f"import unittest\nTOKEN = '{secret_val}'\n# \u202e hidden\n\n"
+                f"import unittest\nTOKEN = '{canary_pat}'\n# \u202e hidden\n\n"
                 "class T(unittest.TestCase):\n"
                 "    @unittest.skip('temp')\n"
                 "    def test_demo(self):\n"
@@ -502,13 +502,13 @@ class CompanionSetupProfileAndDoctorTests(unittest.TestCase):
             plist_path = home / "Library" / "LaunchAgents" / f"{companion_setup.LAUNCHD_LABEL}.plist"
             plist_path.parent.mkdir(parents=True)
             plist_path.write_bytes(plistlib.dumps({"StartCalendarInterval": {"Hour": 9, "Minute": 0, "Weekday": 1}}))
-            secret_sentinel = "ghp_" + ("M" * 36)
+            canary_sentinel = "ghp_" + ("M" * 36)
             (home / ".gemini" / "config" / "mcp_config.json").write_text(
-                json.dumps({"mcpServers": {"repo-guard": {"env": {"TOKEN": secret_sentinel}}}}), encoding="utf-8"
+                json.dumps({"mcpServers": {"repo-guard": {"env": {"TOKEN": canary_sentinel}}}}), encoding="utf-8"
             )
 
             exported = profile.export_profile(home=home)
-            self.assertNotIn(secret_sentinel, exported)
+            self.assertNotIn(canary_sentinel, exported)
             parsed = yaml.safe_load(exported)
             self.assertTrue(parsed["repo_guard"]["install_plugin"])
             self.assertEqual(parsed["repo_guard"]["hook_mode"], "engine")

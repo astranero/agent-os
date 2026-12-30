@@ -27,7 +27,7 @@ _SHELL_TOOLS = frozenset({
 _SQL_CLIS = frozenset({"psql", "mysql", "mariadb", "sqlite", "sqlite3", "duckdb", "sqlcmd", "pgcli", "mycli", "turso"})
 _WRAPPERS = frozenset({"env", "sudo", "nice", "command", "time", "nohup", "exec"})
 _WRAPPER_VAL_OPTS = frozenset({"-u", "-g", "-p", "-C", "-S", "-n", "-k", "-s"})
-_SECRET_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+_LEAK_RULE_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
     ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
@@ -393,9 +393,9 @@ def _deny_segment(segment: str, depth: int) -> str | None:
 
 def _check_static_hazards(command: str) -> str | None:
     """Check command text for live secrets, pipe-to-shell, and destructive SQL CLIs."""
-    for label, pattern in _SECRET_RES:
+    for rule_name, pattern in _LEAK_RULE_RES:
         if pattern.search(command):
-            return f"Blocked command containing live secret material ({label})."
+            return f"Blocked command containing live secret material ({rule_name})."
     if _PIPE_SHELL_RE.search(command) or _SUBSHELL_FETCH_RE.search(command):
         return "Blocked remote pipe-to-shell execution."
     if _SQL_DANGER_RE.search(command):

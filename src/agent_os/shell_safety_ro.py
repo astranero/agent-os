@@ -44,9 +44,9 @@ _RO_FIND_MUTATE_FLAGS = frozenset({
 })
 _RO_FD_MUTATE_FLAGS = frozenset({"-x", "-X", "--exec", "--exec-batch"})
 _RO_REDIR_RE = re.compile(r"(?:\d*)(?:>>?|>\||<>|&>>?)\s*(\S*)")
-_RO_SED_WRITE_OR_EXEC_RE = re.compile(
-    r"(?:(?:^|[;\s0-9$,/!])[wW]\s*\S|(?:^|[;\s0-9$,/!])e(?:\s|$|;)|s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gpIiMm]*[wWe])"
-)
+_RO_SED_WRITE_OR_EXEC_RE = re.compile(r"(?:^|[;\s0-9$,/!])(?:[wW]\s*\S|e(?:\s|$|;))")
+_SED_ADDR_PRE = frozenset(";\n \t0123456789$,/!{}")
+_SED_SUBST_FLAGS = frozenset("0123456789gpIiMm")
 _RO_SUBSHELL_RE = re.compile(r"(?:\$\(|`|[<>]\()")
 _PREFIX_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
@@ -143,13 +143,42 @@ def _has_short_flag(rest: list[str], chars: str, *, skip_after: frozenset[str] =
     return False
 
 
+def _scan_sed_subst_end(expr: str, start: int, delim: str) -> int | None:
+    """Return index right after the 2nd unescaped `delim` in a `sed` `s` command, or None."""
+    j, n, hits = start, len(expr), 0
+    while j < n and hits < 2:
+        if expr[j] == "\\":
+            j += 2
+            continue
+        hits += int(expr[j] == delim)
+        j += 1
+    return j if hits == 2 else None
+
+
+def _has_sed_subst_write_or_exec(expr: str) -> bool:
+    """Linear-time scan for `sed` `s<d>..<d>..<d>[flags][wWe]` write/exec substitutions."""
+    i, n = 0, len(expr)
+    while i < n - 3:
+        if expr[i] == "s" and (i == 0 or expr[i - 1] in _SED_ADDR_PRE) and expr[i + 1] not in " \t\r\n\\":
+            end = _scan_sed_subst_end(expr, i + 2, expr[i + 1])
+            if end is not None:
+                while end < n and expr[end] in _SED_SUBST_FLAGS:
+                    end += 1
+                if end < n and expr[end] in "wWe":
+                    return True
+                i = end
+                continue
+        i += 1
+    return False
+
+
 def _check_ro_sed(rest: list[str]) -> str | None:
     if _has_short_flag(rest, "if", skip_after=frozenset({"-e"})):
         return "mutating `sed` short flag (`-i`/`-f`)"
     for tok in rest:
         if tok in ("-i", "-f", "--file") or tok.startswith(("--in-place", "--file=")):
             return f"mutating `sed` flag `{tok}`"
-        if _RO_SED_WRITE_OR_EXEC_RE.search(tok):
+        if _RO_SED_WRITE_OR_EXEC_RE.search(tok) or _has_sed_subst_write_or_exec(tok):
             return "mutating `sed` write/exec command"
     return None
 

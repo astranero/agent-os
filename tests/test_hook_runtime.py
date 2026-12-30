@@ -497,6 +497,31 @@ class HookRuntimeLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(mcp_proc.returncode, 2)
 
+    def test_sed_subst_linear_time_no_redos_and_broker_enforces_tls12(self) -> None:
+        import ssl
+        import time
+        from unittest import mock
+        from agent_os import credential_broker, shell_safety_ro
+
+        for bad_sed in (
+            "sed 's/a/b/w out.txt' README.md",
+            "sed 's!a\\!b!c!e' README.md",
+            "sed '1,5s#x#y#gw out.txt' README.md",
+        ):
+            self.assertIsNotNone(shell_safety_ro.check_read_only_shell_command("service-verifier", bad_sed), bad_sed)
+        self.assertIsNone(shell_safety_ro.check_read_only_shell_command("service-verifier", "sed -n 's/foo/bar/p' README.md"))
+
+        t0 = time.monotonic()
+        shell_safety_ro.check_read_only_shell_command("service-verifier", "sed 's!" + "\\a" * 4000 + "'")
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        fake_ctx = mock.MagicMock()
+        with mock.patch("socket.create_connection", return_value=mock.MagicMock()), mock.patch(
+            "ssl.create_default_context", return_value=fake_ctx
+        ):
+            credential_broker._open_pinned_connection("https", "api.example.com", 443, "93.184.216.34")
+        self.assertEqual(fake_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ import re
 import tokenize
 from pathlib import Path
 
-from agent_os import shell_safety
+from agent_os import shell_safety_rules
 
 TROJAN_UNICODE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\u061c\U000e0000-\U000e007f]")
 JS_TEST_SKIP_RE = re.compile(r"\b(?:it|test|describe)\.(?:skip|only|todo)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(")
@@ -160,9 +160,9 @@ def scan_file_hazards(file_path: Path, *, skip_secret_and_unicode: bool = False)
     if not skip_secret_and_unicode:
         if TROJAN_UNICODE_RE.search(text) or ("\ufeff" in text[1:]):
             hazards.append("hidden Trojan Source / zero-width Unicode character detected")
-        secret_label = shell_safety.find_live_secret(text)
-        if secret_label:
-            hazards.append(f"live secret material detected ({secret_label})")
+        matched_rule = shell_safety_rules.match_leak_rule(text)
+        if matched_rule:
+            hazards.append(f"live secret material detected ({matched_rule})")
 
     is_test = _is_test_filename(file_path.name)
     suffix = file_path.suffix.lower()

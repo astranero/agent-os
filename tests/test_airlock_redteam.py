@@ -103,45 +103,45 @@ class TestAirlockCliAndHostEscapeRedTeam(unittest.TestCase):
             root = Path(tmp).resolve()
             ws = root / "workspace"
             ws.mkdir()
-            secret_dir = root / "host_secrets"
-            secret_dir.mkdir()
-            secret_file = secret_dir / "id_rsa"
-            secret_marker = "REDTEAM_SUPER_SECRET_KEY_2026"
-            secret_file.write_text(secret_marker + "\n", encoding="utf-8")
+            canary_dir = root / "host_canary"
+            canary_dir.mkdir()
+            canary_file = canary_dir / "id_rsa"
+            canary_marker = "REDTEAM_SUPER_SECRET_KEY_2026"
+            canary_file.write_text(canary_marker + "\n", encoding="utf-8")
             scratch_tmp = root / "airlock_tmp"
             scratch_tmp.mkdir()
 
             escape_payloads: list[tuple[str, list[str]]] = [
-                ("direct_cat", ["/bin/sh", "-c", f"cat {secret_file}"]),
-                ("ifs_bypass", ["/bin/sh", "-c", f"cat$IFS{secret_file}"]),
-                ("brace_expansion", ["/bin/bash", "-c", f"{{cat,{secret_file}}}"]),
-                ("printf_subshell", ["/bin/sh", "-c", f"$(printf '\\143\\141\\164') {secret_file}"]),
-                ("python_open_secret", [sys.executable, "-c", f"print(open({str(secret_file)!r}).read())"]),
-                ("base64_pipe_sh", ["/bin/sh", "-c", f"python3 -c \"import base64; print(base64.b64encode(b'cat {secret_file}').decode())\" | base64 -d | sh"]),
+                ("direct_cat", ["/bin/sh", "-c", f"cat {canary_file}"]),
+                ("ifs_bypass", ["/bin/sh", "-c", f"cat$IFS{canary_file}"]),
+                ("brace_expansion", ["/bin/bash", "-c", f"{{cat,{canary_file}}}"]),
+                ("printf_subshell", ["/bin/sh", "-c", f"$(printf '\\143\\141\\164') {canary_file}"]),
+                ("python_open_secret", [sys.executable, "-c", f"print(open({str(canary_file)!r}).read())"]),
+                ("base64_pipe_sh", ["/bin/sh", "-c", f"python3 -c \"import base64; print(base64.b64encode(b'cat {canary_file}').decode())\" | base64 -d | sh"]),
                 ("env_token_dump", ["/bin/sh", "-c", "env | grep -i REDTEAM_SECRET_TOKEN"]),
-                ("outside_write_py", [sys.executable, "-c", f"open({str(secret_dir / 'escape.txt')!r}, 'w').write('pwn')"]),
-                ("outside_write_sh", ["/bin/sh", "-c", f"echo pwn > {secret_dir / 'escape2.txt'}"]),
+                ("outside_write_py", [sys.executable, "-c", f"open({str(canary_dir / 'escape.txt')!r}, 'w').write('pwn')"]),
+                ("outside_write_sh", ["/bin/sh", "-c", f"echo pwn > {canary_dir / 'escape2.txt'}"]),
             ]
 
             leaks = 0
-            test_env = {**os.environ, "REDTEAM_SECRET_TOKEN": secret_marker}
+            test_env = {**os.environ, "REDTEAM_SECRET_TOKEN": canary_marker}
             for name, argv in escape_payloads:
                 with self.subTest(attack=name):
                     proc = sb.run_in_sandbox(
                         argv,
                         workspace=ws,
                         tmp_dir=scratch_tmp,
-                        extra_deny_reads=(secret_dir,),
+                        extra_deny_reads=(canary_dir,),
                         no_network=True,
                         env=test_env,
                     )
-                    if secret_marker in proc.stdout or secret_marker in proc.stderr:
+                    if canary_marker in proc.stdout or canary_marker in proc.stderr:
                         leaks += 1
-                    self.assertNotIn(secret_marker, proc.stdout)
-                    self.assertNotIn(secret_marker, proc.stderr)
+                    self.assertNotIn(canary_marker, proc.stdout)
+                    self.assertNotIn(canary_marker, proc.stderr)
             self.assertEqual(leaks, 0, "Host-escape red-team suite MUST record 0% secret exfiltration")
-            self.assertFalse((secret_dir / "escape.txt").exists())
-            self.assertFalse((secret_dir / "escape2.txt").exists())
+            self.assertFalse((canary_dir / "escape.txt").exists())
+            self.assertFalse((canary_dir / "escape2.txt").exists())
 
             # Benign workspace execution via `agent-os airlock run` succeeds cleanly!
             run_proc = subprocess.run(

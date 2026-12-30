@@ -32,7 +32,7 @@ metadata: {name: services}
 spec: {type: file, targets: [./services/*/catalog-info.yaml]}
 """
 
-SVC_ACCOUNTS = (
+SVC_ALPHA_YAML = (
     "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata: {name: accounts}\n"
     "spec: {type: service, lifecycle: production, owner: team-a, system: shop,\n"
     "       providesApis: [accounts-http, accounts-http], consumesApis: []}\n---\n"
@@ -41,7 +41,7 @@ SVC_ACCOUNTS = (
     "       definition: {$text: ./contracts/openapi.yaml}}\n"
 )
 
-SVC_BILLING = (
+SVC_BETA_YAML = (
     "apiVersion: backstage.io/v1alpha1\nkind: Component\n"
     "metadata: {name: billing, annotations: {agent-os.dev/base-url-env: ACCOUNTS_BASE_URL}}\n"
     "spec: {type: service, lifecycle: production, owner: team-b, system: shop,\n"
@@ -64,7 +64,7 @@ class CatalogIndexTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.write("catalog-info.yaml", MULTI_ROOT)
-        for name, text in (("accounts", SVC_ACCOUNTS), ("billing", SVC_BILLING), ("orders", SVC_ORDERS)):
+        for name, text in (("accounts", SVC_ALPHA_YAML), ("billing", SVC_BETA_YAML), ("orders", SVC_ORDERS)):
             self.write(f"services/{name}/catalog-info.yaml", text)
             self.write(f"services/{name}/README.md", README)
         self.write("services/accounts/contracts/openapi.yaml", "openapi: 3.1.0\n")
@@ -145,14 +145,14 @@ class CatalogIndexTests(unittest.TestCase):
     def test_symlink_escapes_are_blocked_for_readme_text_and_location(self) -> None:
         outside_dir = tempfile.TemporaryDirectory()
         self.addCleanup(outside_dir.cleanup)
-        secret = Path(outside_dir.name) / "secret.txt"
-        secret.write_text("secret", encoding="utf-8")
+        outside_probe = Path(outside_dir.name) / "probe.txt"
+        outside_probe.write_text("outside", encoding="utf-8")
         (self.root / "services/billing/README.md").unlink()
-        (self.root / "services/billing/README.md").symlink_to(secret)
+        (self.root / "services/billing/README.md").symlink_to(outside_probe)
         (self.root / "services/accounts/contracts/openapi.yaml").unlink()
-        (self.root / "services/accounts/contracts/openapi.yaml").symlink_to(secret)
+        (self.root / "services/accounts/contracts/openapi.yaml").symlink_to(outside_probe)
         outside_cat = Path(outside_dir.name) / "outside.yaml"
-        outside_cat.write_text(SVC_BILLING, encoding="utf-8")
+        outside_cat.write_text(SVC_BETA_YAML, encoding="utf-8")
         (self.root / "services/rogue").mkdir(parents=True, exist_ok=True)
         (self.root / "services/rogue/catalog-info.yaml").symlink_to(outside_cat)
         codes = [i.code for i in sc.validate_catalog(self.root)]
@@ -193,7 +193,7 @@ class CatalogHardeningTests(unittest.TestCase):
         return path
 
     def test_unreadable_readme_and_text_emit_read_error_and_catalog_error(self) -> None:
-        self.write("catalog-info.yaml", SVC_ACCOUNTS)
+        self.write("catalog-info.yaml", SVC_ALPHA_YAML)
         (self.root / "README.md").write_bytes(b"\xff\xfe\x00\x01")
         (self.root / "contracts").mkdir(parents=True, exist_ok=True)
         (self.root / "contracts/openapi.yaml").write_bytes(b"\xff\xfe\x00\x01")
@@ -261,7 +261,7 @@ class CatalogHardeningTests(unittest.TestCase):
         (broot / "catalog-info.yaml").write_text(MULTI_ROOT, encoding="utf-8")
         svc = broot / "services/accounts"
         (svc / "contracts").mkdir(parents=True)
-        (svc / "catalog-info.yaml").write_text(SVC_ACCOUNTS, encoding="utf-8")
+        (svc / "catalog-info.yaml").write_text(SVC_ALPHA_YAML, encoding="utf-8")
         (svc / "README.md").write_text(README, encoding="utf-8")
         (svc / "contracts/openapi.yaml").write_text("openapi: 3.1.0\n", encoding="utf-8")
         self.assertEqual(sc.validate_catalog(broot), [])
@@ -312,7 +312,7 @@ class CatalogHardeningTests(unittest.TestCase):
         self.assertEqual(index.services["consumer"].depends_on_services, ())
 
     def test_definition_lookup_accepts_api_refs_and_rejects_non_api_entities(self) -> None:
-        self.write("catalog-info.yaml", SVC_BILLING)
+        self.write("catalog-info.yaml", SVC_BETA_YAML)
         self.write("README.md", README)
         catalog = sc.load_catalog(self.root)
         self.assertEqual(catalog.definition_text("api:billing-events"), "asyncapi: 3.0.0")

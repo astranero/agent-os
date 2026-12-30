@@ -314,7 +314,7 @@ class ProfileTests(unittest.TestCase):
     def test_profile_export_never_reads_secrets_and_example_template_is_valid(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            home = base / "secret-home"
+            home = base / "isolated-home"
             home.mkdir()
             setup_cli.run_setup(harness="antigravity,claude", scope="user", home=home)
             _make_valid_skill(home / ".claude" / "skills", "my-extra-skill")
@@ -322,20 +322,20 @@ class ProfileTests(unittest.TestCase):
             extra_plugin.mkdir(parents=True)
             (extra_plugin / "plugin.json").write_text('{"name": "subagent-watchdog", "version": "0.2.0"}\n', encoding="utf-8")
 
-            # Plant synthetic secrets in MCP & credential files that export MUST NEVER read
-            secret_sentinel = "ghp_" + ("S" * 36)
-            aws_sentinel = "AKIA" + ("9" * 16)
+            # Plant synthetic fixtures in MCP & credential files that export MUST NEVER read
+            canary_pat = "ghp_" + ("S" * 36)
+            canary_aws = "AKIA" + ("9" * 16)
             (home / ".gemini" / "config" / "mcp_config.json").write_text(
-                json.dumps({"mcpServers": {"gh": {"env": {"TOKEN": secret_sentinel}}}}), encoding="utf-8"
+                json.dumps({"mcpServers": {"gh": {"env": {"TOKEN": canary_pat}}}}), encoding="utf-8"
             )
             (home / ".claude" / "settings.json").write_text(
-                json.dumps({"env": {"AWS_KEY": aws_sentinel}}), encoding="utf-8"
+                json.dumps({"env": {"AWS_KEY": canary_aws}}), encoding="utf-8"
             )
 
             out_file = base / "exported.yaml"
             rendered = profile.export_profile(home=home, output=out_file)
-            self.assertNotIn(secret_sentinel, rendered)
-            self.assertNotIn(aws_sentinel, rendered)
+            self.assertNotIn(canary_pat, rendered)
+            self.assertNotIn(canary_aws, rendered)
             self.assertNotIn("mcp_config", rendered)
             parsed = yaml.safe_load(rendered)
             self.assertIn("antigravity", parsed["harnesses"])

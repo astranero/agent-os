@@ -43,7 +43,7 @@ spec:
   targets: [./services/*/catalog-info.yaml]
 """
 
-ACCOUNTS = """\
+ALPHA_SVC_YAML = """\
 apiVersion: backstage.io/v1alpha1
 kind: Component
 metadata: {name: accounts}
@@ -61,7 +61,7 @@ spec:
   definition: {$text: ./contracts/openapi.yaml}
 """
 
-BILLING = """\
+BETA_SVC_YAML = """\
 apiVersion: backstage.io/v1alpha1
 kind: Component
 metadata:
@@ -78,7 +78,7 @@ class CatalogFixture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.write("catalog-info.yaml", ROOT_CATALOG)
-        for svc, text in (("accounts", ACCOUNTS), ("billing", BILLING)):
+        for svc, text in (("accounts", ALPHA_SVC_YAML), ("billing", BETA_SVC_YAML)):
             self.write(f"services/{svc}/catalog-info.yaml", text)
             self.write(f"services/{svc}/README.md", README)
         self.write("services/accounts/contracts/openapi.yaml", "openapi: 3.1.0\n")
@@ -154,13 +154,13 @@ class LocationAndTextIssueTests(CatalogFixture):
 
     def test_text_escaping_root_is_rejected(self) -> None:
         self.write("services/accounts/catalog-info.yaml",
-                   ACCOUNTS.replace("./contracts/openapi.yaml", "../../../etc/passwd"))
+                   ALPHA_SVC_YAML.replace("./contracts/openapi.yaml", "../../../etc/passwd"))
         self.assertIn("path-outside-root", self.codes())
 
 
 class CrossReferenceIssueTests(CatalogFixture):
     def test_duplicate_names_within_a_kind_are_reported(self) -> None:
-        self.write("services/billing/catalog-info.yaml", BILLING.replace("name: billing", "name: accounts"))
+        self.write("services/billing/catalog-info.yaml", BETA_SVC_YAML.replace("name: billing", "name: accounts"))
         issues = sc.validate_catalog(self.root)
         dup = [i for i in issues if i.code == "duplicate-name"]
         self.assertEqual(len(dup), 1)
@@ -168,21 +168,21 @@ class CrossReferenceIssueTests(CatalogFixture):
 
     def test_unresolved_consumed_and_provided_apis_are_reported(self) -> None:
         self.write("services/billing/catalog-info.yaml",
-                   BILLING.replace("providesApis: []", "providesApis: [billing-http]")
+                   BETA_SVC_YAML.replace("providesApis: []", "providesApis: [billing-http]")
                    .replace("api:accounts-http", "api:ghost-http"))
         messages = [i.message for i in sc.validate_catalog(self.root) if i.code == "unresolved-ref"]
         self.assertTrue(any("ghost-http" in m for m in messages), messages)
         self.assertTrue(any("billing-http" in m for m in messages), messages)
 
     def test_unresolved_system_and_domain_are_reported(self) -> None:
-        self.write("services/billing/catalog-info.yaml", BILLING.replace("system: shop", "system: nowhere"))
+        self.write("services/billing/catalog-info.yaml", BETA_SVC_YAML.replace("system: shop", "system: nowhere"))
         self.write("catalog-info.yaml", ROOT_CATALOG.replace("domain: commerce", "domain: lost"))
         messages = [i.message for i in sc.validate_catalog(self.root) if i.code == "unresolved-ref"]
         self.assertEqual(len(messages), 2, messages)
 
     def test_api_with_two_providers_is_reported(self) -> None:
         self.write("services/billing/catalog-info.yaml",
-                   BILLING.replace("providesApis: []", "providesApis: [accounts-http]"))
+                   BETA_SVC_YAML.replace("providesApis: []", "providesApis: [accounts-http]"))
         self.assertIn("api-multiple-providers", self.codes())
 
 
@@ -198,12 +198,12 @@ class ReadmeAndEnvIssueTests(CatalogFixture):
         self.assertIn("Failure modes", issues[0].message)
 
     def test_consumer_without_base_url_env_is_reported(self) -> None:
-        self.write("services/billing/catalog-info.yaml", BILLING.replace(
+        self.write("services/billing/catalog-info.yaml", BETA_SVC_YAML.replace(
             "  annotations: {agent-os.dev/base-url-env: ACCOUNTS_BASE_URL}\n", ""))
         self.assertIn("base-url-env-missing", self.codes())
 
     def test_invalid_base_url_env_name_is_reported(self) -> None:
-        self.write("services/billing/catalog-info.yaml", BILLING.replace("ACCOUNTS_BASE_URL", "accounts-url"))
+        self.write("services/billing/catalog-info.yaml", BETA_SVC_YAML.replace("ACCOUNTS_BASE_URL", "accounts-url"))
         self.assertIn("invalid-field", self.codes())
 
     def test_issue_string_format_is_stable(self) -> None:

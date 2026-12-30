@@ -58,17 +58,17 @@ class HoldoutTests(unittest.TestCase):
 
     def test_run_holdout_fail_blocks_leakage_and_emits_holdout_fail_span(self) -> None:
         wt = self._wt("def total(x): return x\n")
-        secret = "SECRET_ORACLE_SENTINEL_98765"
-        src = f"import unittest\nfrom calc import total\n# {secret}\nclass H(unittest.TestCase):\n    def test_caps_discount(self):\n        '''Discounts stay non-negative.'''\n        sentinel_var = '{secret}'\n        self.assertGreaterEqual(total(-5), 0, 'negative totals forbidden')\n"
+        oracle_marker = "SECRET_ORACLE_SENTINEL_98765"
+        src = f"import unittest\nfrom calc import total\n# {oracle_marker}\nclass H(unittest.TestCase):\n    def test_caps_discount(self):\n        '''Discounts stay non-negative.'''\n        sentinel_var = '{oracle_marker}'\n        self.assertGreaterEqual(total(-5), 0, 'negative totals forbidden')\n"
         hdir = holdout.register_holdout_tests("billing", "BILL-2", {"test_secret_holdout_xyz.py": src}, worktree_root=wt)
         res = holdout.run_holdout_tests(wt, hdir, card_id="BILL-2", service="billing")
         self.assertEqual((res.passed, res.status, res.failures), (False, "failed", 1))
         self.assertTrue("test_caps_discount" in res.failure_digest and "negative totals forbidden" in res.failure_digest)
-        for forbidden in (secret, str(hdir), hdir.name, "test_secret_holdout_xyz", "Traceback", "sentinel_var"):
+        for forbidden in (oracle_marker, str(hdir), hdir.name, "test_secret_holdout_xyz", "Traceback", "sentinel_var"):
             self.assertNotIn(forbidden, res.failure_digest)
         sp = telemetry.read_spans()[-1]
         self.assertEqual((sp["status"], sp["attributes"]["agent_os.failure_category"], telemetry.validate_span(sp)), ("error", "holdout_fail", []))
-        self.assertTrue(secret not in sp["status_message"] and "test_secret_holdout_xyz" not in sp["status_message"])
+        self.assertTrue(oracle_marker not in sp["status_message"] and "test_secret_holdout_xyz" not in sp["status_message"])
 
     def test_timeout_zero_skipped_and_promote_guards(self) -> None:
         wt = self._wt("def total(x): return x\n")

@@ -38,7 +38,7 @@ DANGEROUS_GIT_ENV_VARS = frozenset({
 })
 GH_PROTECTED_API_SEGMENTS = ("/rulesets", "/protection", "/branch-protection", "/code-scanning/alerts", "rulesets")
 
-SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+_LEAK_DETECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b")),
     ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
@@ -47,14 +47,20 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("Private Key Material", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
 )
+SECRET_PATTERNS = _LEAK_DETECTION_RULES
+
+
+def match_leak_rule(text: str) -> str | None:
+    """Return the matched static rule category name if `text` matches a live leak pattern."""
+    for rule_name, pattern in _LEAK_DETECTION_RULES:
+        if pattern.search(text):
+            return rule_name
+    return None
 
 
 def find_live_secret(text: str) -> str | None:
     """Return the matched provider label if `text` contains a live secret pattern."""
-    for label, pattern in SECRET_PATTERNS:
-        if pattern.search(text):
-            return label
-    return None
+    return match_leak_rule(text)
 
 
 def _check_push_option(tok: str) -> str | None:

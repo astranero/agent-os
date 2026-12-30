@@ -25,7 +25,7 @@ ROOT_CAT = (
     "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata: {name: services}\n"
     "spec: {type: file, targets: [./services/*/catalog-info.yaml]}\n"
 )
-ACCOUNTS_CAT = (
+SVC_ALPHA_CAT = (
     "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata: {name: accounts, description: Owns accounts.}\n"
     "spec: {type: service, lifecycle: production, owner: team-a, system: shop, providesApis: [accounts-http, accounts-grpc], consumesApis: []}\n---\n"
     "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata: {name: accounts-http}\n"
@@ -33,22 +33,22 @@ ACCOUNTS_CAT = (
     "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata: {name: accounts-grpc}\n"
     "spec: {type: grpc, lifecycle: production, owner: team-a, system: shop, definition: {$text: ./contracts/accounts.proto}}\n"
 )
-BILLING_CAT = (
+SVC_BETA_CAT = (
     "apiVersion: backstage.io/v1alpha1\nkind: Component\n"
     "metadata: {name: billing, description: Issues invoices., annotations: {agent-os.dev/base-url-env: ACCOUNTS_BASE_URL}}\n"
     "spec: {type: service, lifecycle: production, owner: team-b, system: shop, providesApis: [billing-events], consumesApis: [accounts-http]}\n---\n"
     "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata: {name: billing-events}\n"
     "spec: {type: asyncapi, lifecycle: production, owner: team-b, system: shop, definition: {$text: ./contracts/asyncapi.yaml}}\n"
 )
-ACCOUNTS_OPENAPI = (
+SVC_ALPHA_OPENAPI = (
     "openapi: 3.1.0\ninfo: {title: Accounts API, version: 1.0.0}\npaths:\n  /accounts/{id}:\n    get:\n"
     "      operationId: getAccount\n      summary: Fetch one customer account by ID.\n"
     "      responses:\n        '200':\n          content:\n            application/json:\n              schema: {$ref: '#/components/schemas/Account'}\n"
     "components:\n  schemas:\n    Account:\n      type: object\n      required: [id, email]\n"
     "      properties:\n        id: {type: string}\n        email: {type: string}\n        tier: {type: string}\n"
 )
-ACCOUNTS_PROTO = 'syntax = "proto3";\nservice AccountLookup {\n  rpc GetAccount (AccountRequest) returns (AccountReply);\n}\nmessage AccountRequest {\n  string id = 1;\n}\n'
-BILLING_ASYNCAPI = (
+SVC_ALPHA_PROTO = 'syntax = "proto3";\nservice AccountLookup {\n  rpc GetAccount (AccountRequest) returns (AccountReply);\n}\nmessage AccountRequest {\n  string id = 1;\n}\n'
+SVC_BETA_ASYNCAPI = (
     "asyncapi: 3.0.0\ninfo: {title: Billing Events, version: 1.0.0}\nchannels:\n  invoicePaid:\n"
     "    address: billing.invoice.paid\n    messages:\n      paid: {$ref: '#/components/messages/InvoicePaid'}\n"
     "operations:\n  publishInvoicePaid:\n    action: send\n    channel: {$ref: '#/channels/invoicePaid'}\n"
@@ -72,12 +72,12 @@ class CatalogContractExtractTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
         self._write("catalog-info.yaml", ROOT_CAT)
-        self._write("services/accounts/catalog-info.yaml", ACCOUNTS_CAT)
-        self._write("services/accounts/contracts/openapi.yaml", ACCOUNTS_OPENAPI)
-        self._write("services/accounts/contracts/accounts.proto", ACCOUNTS_PROTO)
+        self._write("services/accounts/catalog-info.yaml", SVC_ALPHA_CAT)
+        self._write("services/accounts/contracts/openapi.yaml", SVC_ALPHA_OPENAPI)
+        self._write("services/accounts/contracts/accounts.proto", SVC_ALPHA_PROTO)
         self._write("services/accounts/README.md", make_readme("Manage accounts.", "Postgres accounts.", "pytest services/accounts/tests"))
-        self._write("services/billing/catalog-info.yaml", BILLING_CAT)
-        self._write("services/billing/contracts/asyncapi.yaml", BILLING_ASYNCAPI)
+        self._write("services/billing/catalog-info.yaml", SVC_BETA_CAT)
+        self._write("services/billing/contracts/asyncapi.yaml", SVC_BETA_ASYNCAPI)
         self._write("services/billing/README.md", make_readme("Manage billing.", "Postgres invoices.", "pytest services/billing/tests"))
 
     def _write(self, rel: str, content: str) -> Path:
@@ -167,12 +167,12 @@ class CatalogQueryContextPackTests(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
         for rel, body in (
             ("catalog-info.yaml", ROOT_CAT),
-            ("services/accounts/catalog-info.yaml", ACCOUNTS_CAT),
-            ("services/accounts/contracts/openapi.yaml", ACCOUNTS_OPENAPI),
-            ("services/accounts/contracts/accounts.proto", ACCOUNTS_PROTO),
+            ("services/accounts/catalog-info.yaml", SVC_ALPHA_CAT),
+            ("services/accounts/contracts/openapi.yaml", SVC_ALPHA_OPENAPI),
+            ("services/accounts/contracts/accounts.proto", SVC_ALPHA_PROTO),
             ("services/accounts/README.md", make_readme("Manage accounts.", "Postgres accounts.", "pytest services/accounts/tests")),
-            ("services/billing/catalog-info.yaml", BILLING_CAT),
-            ("services/billing/contracts/asyncapi.yaml", BILLING_ASYNCAPI),
+            ("services/billing/catalog-info.yaml", SVC_BETA_CAT),
+            ("services/billing/contracts/asyncapi.yaml", SVC_BETA_ASYNCAPI),
             ("services/billing/README.md", make_readme("Manage billing.", "Postgres invoices.", "pytest services/billing/tests")),
             ("services/billing/clients/accounts_client.py", "# client\n"),
             ("services/billing/uv.lock", "# lockfile must not appear\n"),
@@ -237,7 +237,7 @@ class CatalogQueryContextPackTests(unittest.TestCase):
         self.assertEqual(len(missing.gaps), 1)
         self.assertTrue("ghost-svc" in missing.gaps[0] and "service-contracts" in missing.gaps[0])
         self.assertIn("service-contracts", missing.markdown)
-        (self.root / "services/accounts/contracts/openapi.yaml").write_text(ACCOUNTS_OPENAPI, encoding="utf-8")
+        (self.root / "services/accounts/contracts/openapi.yaml").write_text(SVC_ALPHA_OPENAPI, encoding="utf-8")
 
         unmatched = cq.query_catalog(self.root, "zzz_unmatched_feature_xyz", budget=3000, prefer_bpe=False)
         self.assertEqual(unmatched.services_in_scope, ())
@@ -245,7 +245,7 @@ class CatalogQueryContextPackTests(unittest.TestCase):
 
         # Unresolved consumed API must surface as an explicit Gap
         (self.root / "services/billing/catalog-info.yaml").write_text(
-            BILLING_CAT.replace("[accounts-http]", "[accounts-http, payments-missing]"), encoding="utf-8"
+            SVC_BETA_CAT.replace("[accounts-http]", "[accounts-http, payments-missing]"), encoding="utf-8"
         )
         unresolved = cq.query_catalog(self.root, "payments", service="billing", budget=3000, prefer_bpe=False)
         self.assertTrue(any("payments-missing" in g and "service-contracts" in g for g in unresolved.gaps))
@@ -269,12 +269,12 @@ class CatalogCliAndVerifyHarnessTests(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         for rel, body in (
             ("catalog-info.yaml", ROOT_CAT),
-            ("services/accounts/catalog-info.yaml", ACCOUNTS_CAT),
-            ("services/accounts/contracts/openapi.yaml", ACCOUNTS_OPENAPI),
-            ("services/accounts/contracts/accounts.proto", ACCOUNTS_PROTO),
+            ("services/accounts/catalog-info.yaml", SVC_ALPHA_CAT),
+            ("services/accounts/contracts/openapi.yaml", SVC_ALPHA_OPENAPI),
+            ("services/accounts/contracts/accounts.proto", SVC_ALPHA_PROTO),
             ("services/accounts/README.md", make_readme("Manage accounts.", "Postgres accounts.", "pytest services/accounts/tests")),
-            ("services/billing/catalog-info.yaml", BILLING_CAT),
-            ("services/billing/contracts/asyncapi.yaml", BILLING_ASYNCAPI),
+            ("services/billing/catalog-info.yaml", SVC_BETA_CAT),
+            ("services/billing/contracts/asyncapi.yaml", SVC_BETA_ASYNCAPI),
             ("services/billing/README.md", make_readme("Manage billing.", "Postgres invoices.", "pytest services/billing/tests")),
         ):
             p = self.root / rel
