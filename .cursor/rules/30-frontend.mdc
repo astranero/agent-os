@@ -1,0 +1,18 @@
+---
+description: "Frontend component contracts, required UI states, Storybook previews, and WCAG 2.2 AA accessibility."
+globs: ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.html", "**/*.vue", "**/*.svelte"]
+alwaysApply: false
+---
+
+<!-- Generated from .ai/principles/frontend.md by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->
+
+# Frontend Standards
+
+- Search the existing component library and design tokens before creating a component. The pull request states what was searched and why nothing fit.
+- Create a new shared component only when a reusable behavior or visual pattern exists. One-off layout stays in the feature.
+- Use design tokens for color, spacing, typography, radius, and motion. Hard-coded values are review findings.
+- Each required state has a Storybook story. Stories are the review artifact, the visual-regression baseline, and the input for interaction and accessibility tests.
+- Every frontend pull request includes a preview URL and screenshots or recordings of the changed states.
+- A human accepts or rejects the preview before the card is Done.
+- Target WCAG 2.2 AA. Automated accessibility checks run on every story and block on serious or critical violations.
+- All functionality is reachable by keyboard with a visible focus indicator.

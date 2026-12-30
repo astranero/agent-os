@@ -1,0 +1,102 @@
+name: "Agent OS Verification Receipt & Merge-Queue Gate"
+description: "Verify Agent OS governance, run paved-road tests, emit or verify offline DSSE/in-toto/SLSA v1.2 Verification Receipts, and optionally run ACH JiTTest mutation checks."
+author: "astranero"
+branding:
+  icon: "check-circle"
+  color: "green"
+
+inputs:
+  root:
+    description: "Repository root directory"
+    required: false
+    default: "."
+  agent_os_ref:
+    description: "Pinned agent-os git ref (tag or commit SHA) to install"
+    required: false
+    default: "v0.5.0"
+  jittest:
+    description: "Run ACH diff-scoped JiTTest mutation gate"
+    required: false
+    default: "false"
+  emit_receipt:
+    description: "Emit a DSSE / in-toto v1 / SLSA v1.2 Verification Receipt via `agent-os attest`"
+    required: false
+    default: "false"
+  signing_key_path:
+    description: "Optional ECDSA P-256 private key PEM path for `agent-os attest --key` (else set AGENT_OS_RECEIPT_KEY)"
+    required: false
+    default: ""
+  receipt_path:
+    description: "Optional existing DSSE receipt JSON to verify offline"
+    required: false
+    default: ""
+  public_key_path:
+    description: "Optional ECDSA P-256 public key PEM path for offline receipt verification"
+    required: false
+    default: ""
+  python_version:
+    description: "Python version"
+    required: false
+    default: "3.12"
+
+outputs:
+  receipt_out:
+    description: "Path to emitted DSSE receipt JSON when emit_receipt is true"
+    value: ${{ steps.gate.outputs.receipt_out }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python_version }}
+
+    - name: Install agent-os
+      shell: bash
+      env:
+        AO_REF: ${{ inputs.agent_os_ref }}
+      run: |
+        python3 -m pip install --no-cache-dir "git+https://github.com/astranero/agent-os.git@${AO_REF}"
+
+    - name: Run Agent OS Verification Gate
+      id: gate
+      shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: "1"
+        AO_ROOT: ${{ inputs.root }}
+        AO_JITTEST: ${{ inputs.jittest }}
+        AO_EMIT_RECEIPT: ${{ inputs.emit_receipt }}
+        AO_SIGNING_KEY: ${{ inputs.signing_key_path }}
+        AO_RECEIPT: ${{ inputs.receipt_path }}
+        AO_PUBKEY: ${{ inputs.public_key_path }}
+      run: |
+        if [ "$AO_EMIT_RECEIPT" = "true" ]; then
+          if [ -z "$AO_SIGNING_KEY" ] && [ -z "${AGENT_OS_RECEIPT_KEY:-}" ]; then
+            echo "ERROR: emit_receipt=true requires signing_key_path or AGENT_OS_RECEIPT_KEY env var" >&2
+            exit 2
+          fi
+          OUT="${RUNNER_TEMP}/verification-receipt.dsse.json"
+          ATTEST_ARGS=("attest" "--root" "$AO_ROOT" "--output" "$OUT")
+          if [ -n "$AO_SIGNING_KEY" ]; then
+            ATTEST_ARGS+=("--key" "$AO_SIGNING_KEY")
+          fi
+          if [ "$AO_JITTEST" = "true" ]; then
+            ATTEST_ARGS+=("--jittest")
+          fi
+          agent-os "${ATTEST_ARGS[@]}"
+          echo "receipt_out=${OUT}" >> "$GITHUB_OUTPUT"
+        else
+          VERIFY_ARGS=("verify" "--root" "$AO_ROOT" "--receipt" "${RUNNER_TEMP}/verification-receipt.md")
+          if [ "$AO_JITTEST" = "true" ]; then
+            VERIFY_ARGS+=("--jittest")
+          fi
+          agent-os "${VERIFY_ARGS[@]}"
+        fi
+        if [ -n "$AO_RECEIPT" ]; then
+          if [ -n "$AO_PUBKEY" ]; then
+            agent-os verify-receipt "$AO_RECEIPT" --public-key "$AO_PUBKEY"
+          else
+            agent-os verify-receipt "$AO_RECEIPT"
+          fi
+        fi

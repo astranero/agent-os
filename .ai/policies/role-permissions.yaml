@@ -261,3 +261,74 @@ roles:
       - downgrade_critical_finding
       - commit_to_paid_service
     escalates_to: [human, project-manager]
+
+  service-coder:
+    profile: roles/backend-developer.md
+    can:
+      - read_repository
+      - read_issues
+      - claim_ready_card
+      - create_branch
+      - push_feature_branch
+      - implement_feature_code
+      - run_tests
+      - run_contract_validator
+      - run_migration_checks
+      - run_static_analysis
+      - run_dependency_scan
+      - run_coverage
+      - open_draft_pull_request
+      - update_own_pull_request
+    cannot:
+      - change_acceptance_criteria
+      - change_architecture
+      - add_runtime_dependency
+      - merge_pull_request
+      - approve_own_pull_request
+      - modify_branch_protection
+      - disable_security_workflows
+      - suppress_security_finding
+      - downgrade_critical_finding
+      - commit_to_paid_service
+    escalates_to: [architect, security-reviewer, project-manager]
+
+  service-verifier:
+    profile: roles/reviewer.md
+    can:
+      - read_repository
+      - read_issues
+      - comment_on_pull_request
+      - request_changes
+      - approve_pull_request
+    cannot:
+      - implement_feature_code
+      - change_acceptance_criteria
+      - change_architecture
+      - push_feature_branch
+      - merge_pull_request
+      - approve_own_pull_request
+      - modify_branch_protection
+      - disable_security_workflows
+      - suppress_security_finding
+      - downgrade_critical_finding
+      - commit_to_paid_service
+    escalates_to: [architect, security-reviewer, project-manager]
+
+  contract-retriever:
+    profile: roles/reviewer.md
+    can:
+      - read_repository
+      - read_issues
+    cannot:
+      - implement_feature_code
+      - change_acceptance_criteria
+      - change_architecture
+      - push_feature_branch
+      - merge_pull_request
+      - approve_own_pull_request
+      - modify_branch_protection
+      - disable_security_workflows
+      - suppress_security_finding
+      - downgrade_critical_finding
+      - commit_to_paid_service
+    escalates_to: [architect, project-manager, human]

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-os"
+version = "0.5.0"
+description = "Controlled AI engineering operating system with canonical .ai/ governance, multi-provider compilation, and deterministic verification."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML==6.0.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "jsonschema==4.26.0",
+]
+tokenizer = [
+    "tiktoken>=0.8.0",
+]
+telemetry = [
+    "duckdb>=1.2.0",
+]
+
+[project.scripts]
+agent-os = "agent_os.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_os = ["data/**/*"]

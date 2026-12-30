@@ -1,1 +1,29 @@
+# Python & bytecode (keep Google Drive free of sync bloat)
 __pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments & Node/Rust dependencies
+.venv/
+venv/
+node_modules/
+target/
+
+# Local runtime state & OS/vault-only files
+.agent-os/
+.repo-guard/
+.env
+.env.*
+*.pem
+*.key
+.coverage
+coverage.xml
+htmlcov/
+.DS_Store
+HANDOFF.md

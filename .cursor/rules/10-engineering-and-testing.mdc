@@ -1,0 +1,21 @@
+---
+description: "Small-batch vertical slices, code complexity bounds, RED-GREEN-REFACTOR TDD, and test integrity."
+globs: ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.js", "**/*.go", "**/*.rs"]
+alwaysApply: false
+---
+
+<!-- Generated from .ai/principles/engineering.md + testing.md by tools/compile_providers.py. Do not edit by hand; edit .ai/ and re-run compile_providers.py. -->
+
+# Engineering & Testing Standards
+
+- Target vertical slices of **300 net changed lines or fewer** and **5 touched source files or fewer** per commit or pull request.
+- Hard PR ceiling: **400 changed lines or fewer**, excluding lockfiles (`uv.lock`, `package-lock.json`, `Cargo.lock`) and generated provider or template files (`.github/ISSUE_TEMPLATE/*`, `.github/agents/*`, `.agents/skills/*`, `.cursor/rules/*`). Larger legitimate changes require an explicit `size/waived` label paired with a recorded rationale.
+- Separate structural prep refactors (moves, renames, helper extractions with zero behavior change) from behavioral commits (features or bugfixes). Never hide logic edits inside mechanical diffs.
+- A pull request changes only what its card names. Unrelated refactoring, formatting sweeps, and dependency bumps are separate cards.
+- If work reveals the card is wrong or too large, stop, record what was learned on the card, and escalate. Do not silently widen the change.
+- Identifiers, comments, and maintainer-facing text are in clear, plain English unless a domain convention requires otherwise.
+- Behavior-level criteria are written as Given/When/Then scenarios.
+- Each scenario has at least one Given, exactly one When, and at least one Then. Each Then describes an observable result, not an internal call.
+- Every story has at least one failure or rejection scenario tagged `@failure`.
+- A card cannot move to Review while any criterion lacks a passing test.
+- Every test must assert **real observable outcomes** (return values, persisted state, exit codes, rendered output, raised errors).
