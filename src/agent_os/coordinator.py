@@ -42,6 +42,7 @@ class ClaimOptions:
 
     use_worktree: bool = False
     branch: str | None = None
+    base_ref: str = "HEAD"
     worktree_base: Path | None = None
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     claim_id: str | None = None
@@ -256,7 +257,9 @@ def _claim_card_impl(
         created_branch: str | None = None
         if opts.use_worktree:
             existed = _run_git(["rev-parse", "--verify", f"refs/heads/{branch_name}"], repo_root).returncode == 0
-            worktree_path = str(create_worktree(repo_root, branch_name, worktree_base=opts.worktree_base))
+            worktree_path = str(
+                create_worktree(repo_root, branch_name, base_ref=opts.base_ref, worktree_base=opts.worktree_base)
+            )
             created_branch = None if existed else branch_name
 
         now = run_ledger.utc_now()

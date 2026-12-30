@@ -417,7 +417,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-os bench", description="Benchmark fixture, runner, and calibration.")
     sub = parser.add_subparsers(dest="subcommand", required=True)
     p_run = sub.add_parser("run", help="Run Arm A vs Arm B on the benchmark fixture.")
-    p_run.add_argument("--fixture", required=True)
+    p_run.add_argument("--fixture", default=None, help="Fixture dir (default: local state dir, auto-generated)")
     p_run.add_argument("--generate", action="store_true")
     p_run.add_argument("--output")
     p_run.add_argument("--max-workers", type=int, default=4)
@@ -440,10 +440,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_run(args: argparse.Namespace, runner_a: CardRunner | None, runner_b: CardRunner | None) -> int:
-    if args.generate:
-        generate_benchmark_fixture(args.fixture)
+    fixture = Path(args.fixture) if args.fixture else (run_ledger.state_dir() / "bench-fixture")
+    if args.generate or (args.fixture is None and not (fixture / "manifest.json").is_file()):
+        generate_benchmark_fixture(fixture)
     res = run_benchmark(
-        args.fixture, runner_a or run_hidden_test, runner_b or run_hidden_test,
+        fixture, runner_a or run_hidden_test, runner_b or run_hidden_test,
         max_workers=args.max_workers,
     )
     if args.output:

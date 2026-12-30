@@ -461,7 +461,7 @@ def render_receipt_markdown(report: dict[str, Any]) -> str:
 
 def build_verify_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for the verification harness."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--root", type=Path, default=None)
     parser.add_argument("--diff", dest="diff_base", default=None, help="git base ref to audit")
     parser.add_argument("--repo-guard-diff", dest="repo_guard_diff", default=None, help="git ref/range for repo-guard --diff")

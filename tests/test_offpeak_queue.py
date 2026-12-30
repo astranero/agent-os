@@ -184,6 +184,32 @@ class OffpeakQueueTests(unittest.TestCase):
         self.assertEqual(out_run.returncode, 0, out_run.stdout + out_run.stderr)
         self.assertEqual(len(json.loads(out_run.stdout)["executed"]), 1)
 
+    def test_default_bench_job_runs_out_of_the_box_via_queue(self) -> None:
+        from agent_os import cli
+
+        job = oq.enqueue_job("bench", job_id="bench-default")
+        self.assertEqual(job.command, ("agent-os", "bench", "run"))
+
+        def in_process_runner(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(cmd[:2], ["agent-os", "bench"])
+            rc = cli.main(cmd[1:])
+            return subprocess.CompletedProcess(cmd, rc, "", "")
+
+        rep = oq.run_due_jobs(force=True, options=oq.QueueRunOptions(runner=in_process_runner))
+        self.assertEqual(len(rep.executed), 1)
+        self.assertEqual(rep.executed[0].status, "completed")
+        self.assertEqual(rep.executed[0].returncode, 0)
+        self.assertTrue((self.state_dir / "bench-fixture" / "manifest.json").is_file())
+
+    def test_queue_parser_handles_flags_before_and_after_job_type_with_double_dash(self) -> None:
+        parser = oq.build_queue_parser()
+        ns1 = parser.parse_args(["add", "custom", "--id", "j1", "--json", "--", "python", "-c", "print(1)"])
+        self.assertEqual((ns1.job_type, ns1.job_id, ns1.as_json, ns1.command), ("custom", "j1", True, ["python", "-c", "print(1)"]))
+        ns2 = parser.parse_args(["add", "--id", "j2", "--json", "custom", "--", "python", "-c", "print(2)"])
+        self.assertEqual((ns2.job_type, ns2.job_id, ns2.as_json, ns2.command), ("custom", "j2", True, ["python", "-c", "print(2)"]))
+        ns3 = parser.parse_args(["add", "bench", "--family", "claude", "--json"])
+        self.assertEqual((ns3.job_type, ns3.family, ns3.as_json, ns3.command), ("bench", "claude", True, []))
+
     def test_empty_queue_quota_decision_max_jobs_and_timeout_handling(self) -> None:
         empty = oq.run_due_jobs()
         self.assertEqual((empty.eligible, empty.reason, empty.executed), (True, "queue_empty", ()))

@@ -298,6 +298,23 @@ class BenchTests(unittest.TestCase):
         with self.assertRaises(bench.BenchError):
             bench.run_benchmark(cyc_fx.root, make_runner("A"), make_runner("B"), max_workers=2)
 
+    def test_bench_run_defaults_fixture_in_state_dir_and_auto_generates(self) -> None:
+        from agent_os import bench
+
+        state_dir = self.root / "state"
+        with mock.patch.dict(os.environ, {"AGENT_OS_STATE_DIR": str(state_dir)}):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = bench.main(
+                    ["run", "--max-workers", "2", "--json"],
+                    runner_a=lambda card, ws, hidden: {"passed": True, "strikes": 0, "tokens": 100, "quota_pct": 0.1, "wall_s": 0.01},
+                    runner_b=lambda card, ws, hidden: {"passed": True, "strikes": 0, "tokens": 100, "quota_pct": 0.1, "wall_s": 0.01},
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(len(payload["outcomes"]), 40)
+            self.assertTrue((state_dir / "bench-fixture" / "manifest.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,6 +79,63 @@ class TestJiTTestGate(unittest.TestCase):
         self.assertIn("operator_overload_cheat", kinds)
         self.assertIn("extensional_hardcoding", kinds)
 
+    def test_discover_changed_py_files_and_cli_without_explicit_files(self) -> None:
+        import io
+        import subprocess
+        from contextlib import redirect_stdout
+
+        from agent_os import jittest_gate
+
+        self.assertTrue(jittest_gate._is_candidate_py("src/app.py"))
+        for excluded in (
+            "tests/test_app.py",
+            "tests/helper.py",
+            "src/test_app.py",
+            "src/app_test.py",
+            "conftest.py",
+            "src/conftest.py",
+            ".venv/lib/mod.py",
+            "build/generated.py",
+            "README.md",
+        ):
+            self.assertFalse(jittest_gate._is_candidate_py(excluded), f"expected excluded: {excluded}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "calc.py").write_text(
+                "def is_positive(n: int) -> bool:\n    return n > 0\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_calc.py").write_text(
+                "import unittest, calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_pos(self):\n"
+                "        self.assertTrue(calc.is_positive(1))\n"
+                "        self.assertFalse(calc.is_positive(0))\n"
+                "        self.assertFalse(calc.is_positive(-1))\n",
+                encoding="utf-8",
+            )
+            for cmd in (
+                ["git", "init", "-q"],
+                ["git", "config", "user.email", "test@example.com"],
+                ["git", "config", "user.name", "Test"],
+                ["git", "add", "."],
+                ["git", "commit", "-q", "-m", "init"],
+            ):
+                subprocess.run(cmd, cwd=str(root), check=True)
+            discovered = jittest_gate._discover_changed_py_files(root)
+            self.assertEqual(discovered, ["calc.py"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = jittest_gate.main(["--root", str(root), "--json"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["passed"])
+            self.assertEqual(payload["jittest"]["files_analyzed"], ["calc.py"])
+            self.assertGreater(payload["jittest"]["mutants_killed"], 0)
+
 
 class TestTrajectoryAudit(unittest.TestCase):
     """Verify full-trajectory cheat auditing across JSONL agent execution logs."""

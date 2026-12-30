@@ -248,7 +248,9 @@ def _claim_or_resume(
         return run, _ensure_worktree(repo_root, run, base_branch, cfg)
     if not card.card_path:
         raise coordinator.CoordinatorError(f"card '{card.card_id}' has no card_path on disk")
-    opts = coordinator.ClaimOptions(use_worktree=True, worktree_base=cfg.worktree_base, max_attempts=cfg.max_attempts)
+    opts = coordinator.ClaimOptions(
+        use_worktree=True, base_ref=base_branch, worktree_base=cfg.worktree_base, max_attempts=cfg.max_attempts,
+    )
     run = coordinator.claim_card(repo_root, card.card_path, cfg.role, opts)
     return run, Path(str(run["worktree_path"]))
 

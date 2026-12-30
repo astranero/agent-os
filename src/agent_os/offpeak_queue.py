@@ -517,9 +517,23 @@ def run_due_jobs(
     return _build_run_report(executed, deferred, reasons, force=force, now_dt=now_dt)
 
 
+class _QueueArgumentParser(argparse.ArgumentParser):
+    """Handle `add ... -- <cmd>` reliably across Python 3.11+ (CPython 3.11 nargs='*' bug)."""
+
+    def parse_known_args(self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None) -> tuple[argparse.Namespace, list[str]]:
+        raw = list(sys.argv[1:] if args is None else args)
+        if raw and raw[0] == "add" and "--" in raw:
+            idx = raw.index("--")
+            ns, extras = super().parse_known_args(raw[:idx], namespace)
+            prior = list(getattr(ns, "command", []) or [])
+            ns.command = [*prior, "--", *raw[idx + 1 :]] if prior else raw[idx + 1 :]
+            return ns, extras
+        return super().parse_known_args(raw, namespace)
+
+
 def build_queue_parser() -> argparse.ArgumentParser:
     """Build the CLI parser for `agent-os queue add|list|run`."""
-    parser = argparse.ArgumentParser(prog="agent-os queue", description=__doc__.splitlines()[0])
+    parser = _QueueArgumentParser(prog="agent-os queue", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="subcommand", required=True)
     p_add = sub.add_parser("add", help="enqueue an off-peak job")
     p_add.add_argument("job_type", choices=sorted(VALID_JOB_TYPES))
@@ -529,11 +543,9 @@ def build_queue_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--id", dest="job_id", default=None)
     p_add.add_argument("--json", action="store_true", dest="as_json")
     p_add.add_argument("command", nargs="*", help="list-form command arguments (use `--` before flags)")
-
     p_list = sub.add_parser("list", help="list queued jobs")
     p_list.add_argument("--status", choices=sorted(VALID_STATUSES), default=None)
     p_list.add_argument("--json", action="store_true", dest="as_json")
-
     p_run = sub.add_parser("run", help="run due off-peak jobs when spare quota is near reset")
     p_run.add_argument("--spare-threshold", type=float, default=DEFAULT_SPARE_THRESHOLD_PCT)
     p_run.add_argument("--near-reset-minutes", type=float, default=DEFAULT_NEAR_RESET_MINUTES)
@@ -545,11 +557,9 @@ def build_queue_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_add(opts: argparse.Namespace) -> int:
-    cmd = opts.command if opts.command else None
-    job = enqueue_job(
-        opts.job_type, cmd, family=opts.family, priority=opts.priority,
-        job_id=opts.job_id, options=EnqueueOptions(cwd=opts.cwd),
-    )
+    raw_cmd = list(opts.command or ())
+    cmd = (raw_cmd[1:] if raw_cmd and raw_cmd[0] == "--" else raw_cmd) or None
+    job = enqueue_job(opts.job_type, cmd, family=opts.family, priority=opts.priority, job_id=opts.job_id, options=EnqueueOptions(cwd=opts.cwd))
     print(json.dumps(job.to_dict(), indent=2) if opts.as_json else f"OK: queued {job.job_id} ({job.job_type})")
     return 0
 
@@ -568,15 +578,10 @@ def _cmd_list(opts: argparse.Namespace) -> int:
 
 def _cmd_run(opts: argparse.Namespace) -> int:
     report = run_due_jobs(
-        spare_threshold_pct=opts.spare_threshold,
-        near_reset_minutes=opts.near_reset_minutes,
-        force=opts.force,
-        options=QueueRunOptions(max_jobs=opts.max_jobs, timeout_s=opts.timeout),
+        spare_threshold_pct=opts.spare_threshold, near_reset_minutes=opts.near_reset_minutes,
+        force=opts.force, options=QueueRunOptions(max_jobs=opts.max_jobs, timeout_s=opts.timeout),
     )
-    if opts.as_json:
-        print(json.dumps(report.to_dict(), indent=2))
-    else:
-        print(f"OK: queue run ({report.reason}) executed={len(report.executed)} deferred={len(report.deferred)}")
+    print(json.dumps(report.to_dict(), indent=2) if opts.as_json else f"OK: queue run ({report.reason}) executed={len(report.executed)} deferred={len(report.deferred)}")
     return 1 if any(j.status == "failed" for j in report.executed) else 0
 
 

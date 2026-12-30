@@ -483,6 +483,37 @@ class ServiceBuildTests(unittest.TestCase):
         with mock.patch.object(context_fit, "_get_bpe_encoder", return_value=None), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(service_build.main(["plan", "--root", str(self.repo), "--cards-dir", str(self.cards_dir)]), 1)
 
+    def test_claim_or_resume_honors_explicit_base_branch_over_current_head(self) -> None:
+        (self.cards_dir / "BILL-BASE.md").write_text(
+            _make_ready_card("BILL-BASE", "billing", ["services/billing/app.py"]), encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add BILL-BASE"], cwd=str(self.repo), check=True)
+        main_sha = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=str(self.repo), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=str(self.repo), check=True)
+        (self.repo / "feature_only.txt").write_text("feature commit\n", encoding="utf-8")
+        subprocess.run(["git", "add", "feature_only.txt"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "feature divergence"], cwd=str(self.repo), check=True)
+        feature_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(self.repo), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertNotEqual(main_sha, feature_sha)
+
+        spec = service_build.load_cards(self.repo, self.cards_dir)[0]
+        cfg = service_build.BuildConfig(
+            cards_dir=self.cards_dir, base_branch="main", state_root=self.tmp / "state",
+            worktree_base=self.tmp / "wts", quota_checker=self._healthy_quota,
+        )
+        _run, wt = service_build._claim_or_resume(self.repo, spec, "main", cfg)
+        wt_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(wt), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(wt_sha, main_sha)
+        self.assertFalse((wt / "feature_only.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,6 +165,18 @@ def _git_changed_lines(root: Path, rel_file: str, diff_range: str | None = None)
     return lines or None
 
 
+def _is_candidate_py(rel: str) -> bool:
+    """Return True for non-test, non-ignored production Python file paths."""
+    norm = rel.replace("\\", "/").strip()
+    if not norm or not norm.endswith(".py"):
+        return False
+    parts = Path(norm).parts
+    if any(part in _SHADOW_IGNORE_NAMES or part.lower() in ("tests", "test", "__tests__") for part in parts[:-1]):
+        return False
+    name = parts[-1].lower()
+    return not (name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py")
+
+
 def _git_diff_py_files(root: Path, diff_range: str) -> list[str]:
     try:
         proc = subprocess.run(

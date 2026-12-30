@@ -114,6 +114,17 @@ class VerifyHarnessTests(unittest.TestCase):
         serialized = json.dumps(report)
         self.assertIn("unverified_surface", serialized)
 
+    def test_verify_parser_disallows_abbreviated_flags(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        parser = harness.build_verify_parser()
+        self.assertFalse(parser.allow_abbrev)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--no-repo"])
+        self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
