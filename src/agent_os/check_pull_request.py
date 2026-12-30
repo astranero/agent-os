@@ -69,7 +69,7 @@ EXCLUDED_BATCH_SIZE_PREFIXES = (
 
 def linked_issue_numbers(pull_request_body: str) -> list[int]:
     """Return unique GitHub issue numbers linked with closing keywords."""
-    visible_text = validate_card.COMMENT_PATTERN.sub("", pull_request_body)
+    visible_text = validate_card.strip_html_comments(pull_request_body)
     numbers: list[int] = []
     for match in CLOSING_REFERENCE_PATTERN.finditer(visible_text):
         number = int(match.group(1))
@@ -105,7 +105,7 @@ def count_batch_changed_lines(file_changes: Sequence[dict[str, Any]]) -> int:
 
 def extract_waiver_rationale(pull_request_body: str) -> str | None:
     """Extract an explicit `Size waiver: <reason>` rationale from a PR body."""
-    visible_text = validate_card.COMMENT_PATTERN.sub("", pull_request_body)
+    visible_text = validate_card.strip_html_comments(pull_request_body)
     match = SIZE_WAIVER_REASON_PATTERN.search(visible_text)
     if not match:
         return None
@@ -242,7 +242,7 @@ def check_description(pull_request_body: str, draft: bool) -> list[str]:
             continue
         if draft:
             continue
-        visible_text = validate_card.COMMENT_PATTERN.sub("", sections[name]).strip()
+        visible_text = validate_card.strip_html_comments(sections[name]).strip()
         if not visible_text:
             errors.append(f"pull request: section '{name}' is empty")
             continue

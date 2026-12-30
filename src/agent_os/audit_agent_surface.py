@@ -67,7 +67,7 @@ LINE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
         "prompt-injection",
         "detected fake system prompt delimiter tag",
-        re.compile(r"<\s*/?\s*(?:SYSTEM|SYSTEM_PROMPT|INSTRUCTIONS_OVERRIDE)\s*>", re.IGNORECASE),
+        re.compile(r"<\s*(?:/\s*)?(?:SYSTEM|SYSTEM_PROMPT|INSTRUCTIONS_OVERRIDE)\s*>", re.IGNORECASE),
     ),
 )
 

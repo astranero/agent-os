@@ -46,15 +46,15 @@ def _parse_char_class(pattern: str, start: int) -> tuple[tuple[str, Any], int]:
     body_start = j
     if j < n and pattern[j] == "]":
         j += 1
-    while j < n and pattern[j] != "]":
+    while j < n and pattern[j] not in ("]", "/"):
         j += 1
-    if j >= n:
+    if j >= n or pattern[j] != "]":
         return ("lit", "["), start + 1
     return _build_char_class(pattern[body_start:j], neg), j + 1
 
 
 @lru_cache(maxsize=256)
-def _compile_segment(seg: str) -> tuple[tuple[str, Any] | None, ...]:
+def _compile_segment(seg: str, char_classes: bool = True) -> tuple[tuple[str, Any] | None, ...]:
     tokens: list[tuple[str, Any] | None] = []
     i, n = 0, len(seg)
     while i < n:
@@ -66,7 +66,7 @@ def _compile_segment(seg: str) -> tuple[tuple[str, Any] | None, ...]:
         elif ch == "?":
             tokens.append(("any", None))
             i += 1
-        elif ch == "[":
+        elif ch == "[" and char_classes:
             tok, i = _parse_char_class(seg, i)
             tokens.append(tok)
         else:
@@ -78,9 +78,11 @@ def _compile_segment(seg: str) -> tuple[tuple[str, Any] | None, ...]:
 def _char_matches(tok: tuple[str, Any], ch: str) -> bool:
     kind, data = tok
     if kind == "any":
-        return True
+        return ch != "/"
     if kind == "lit":
         return ch == data
+    if ch == "/":
+        return False
     neg, singles, ranges = data
     hit = ch in singles or any(lo <= ch <= hi for lo, hi in ranges)
     return not hit if neg else hit
@@ -112,10 +114,11 @@ def _wildcard_match(
     return pi == p_len
 
 
-def _seg_matches(p_seg: str, c_seg: str) -> bool:
-    if not _is_glob(p_seg):
+def _seg_matches(p_seg: str, c_seg: str, *, char_classes: bool = True) -> bool:
+    has_glob = _is_glob(p_seg) if char_classes else ("*" in p_seg or "?" in p_seg)
+    if not has_glob:
         return p_seg == c_seg
-    return _wildcard_match(_compile_segment(p_seg), c_seg, lambda tok: tok is None, _char_matches)
+    return _wildcard_match(_compile_segment(p_seg, char_classes), c_seg, lambda tok: tok is None, _char_matches)
 
 
 def _collapse_double_stars(segs: Sequence[str]) -> tuple[str, ...]:
@@ -126,13 +129,89 @@ def _collapse_double_stars(segs: Sequence[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def glob_matches(path: str, pattern: str) -> bool:
+def _next_full_glob_token(
+    pattern: str, i: int, char_classes: bool,
+) -> tuple[tuple[tuple[str, Any], ...], int]:
+    if pattern[i : i + 3] == "**/":
+        return (("skip2", None), ("dstar", None), ("lit", "/")), i + 3
+    if pattern[i : i + 2] == "**":
+        return (("dstar", None),), i + 2
+    ch = pattern[i]
+    if ch == "*":
+        return (("star", None),), i + 1
+    if ch == "?":
+        return (("any", None),), i + 1
+    if ch == "[" and char_classes:
+        tok, nxt = _parse_char_class(pattern, i)
+        return (tok,), nxt
+    return (("lit", ch),), i + 1
+
+
+@lru_cache(maxsize=256)
+def _compile_full_glob(pattern: str, char_classes: bool = True) -> tuple[tuple[str, Any], ...]:
+    tokens: list[tuple[str, Any]] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        emitted, i = _next_full_glob_token(pattern, i, char_classes)
+        if len(emitted) == 1 and tokens:
+            kind, prev = emitted[0][0], tokens[-1][0]
+            if (kind == "dstar" and prev == "dstar") or (kind == "star" and prev in ("star", "dstar")):
+                continue
+        tokens.extend(emitted)
+    return tuple(tokens)
+
+
+def _nfa_epsilon_closure(tokens: Sequence[tuple[str, Any]], seeds: set[int]) -> set[int]:
+    closed, stack = set(seeds), list(seeds)
+    n = len(tokens)
+    while stack:
+        idx = stack.pop()
+        if idx >= n:
+            continue
+        kind = tokens[idx][0]
+        targets = (idx + 1, idx + 3) if kind == "skip2" else ((idx + 1,) if kind in ("star", "dstar") else ())
+        for nxt in targets:
+            if nxt not in closed:
+                closed.add(nxt)
+                stack.append(nxt)
+    return closed
+
+
+def _nfa_glob_matches(path: str, pattern: str, *, char_classes: bool = True) -> bool:
+    """Linear/polynomial Thompson NFA matcher for patterns with embedded `**`."""
+    tokens = _compile_full_glob(pattern, char_classes)
+    n = len(tokens)
+    states = _nfa_epsilon_closure(tokens, {0})
+    for ch in path:
+        nxt: set[int] = set()
+        for idx in states:
+            if idx >= n:
+                continue
+            kind = tokens[idx][0]
+            if kind == "dstar" or (kind == "star" and ch != "/"):
+                nxt.add(idx)
+            elif kind in ("any", "lit", "cls") and _char_matches(tokens[idx], ch):
+                nxt.add(idx + 1)
+        if not nxt:
+            return False
+        states = _nfa_epsilon_closure(tokens, nxt)
+    return n in states
+
+
+def glob_matches(path: str, pattern: str, *, char_classes: bool = True) -> bool:
     """Match POSIX `path` against `pattern` without regex backtracking (`*` per-segment, `**` recursive)."""
     c_segs = [s for s in path.split("/") if s]
     p_segs = _collapse_double_stars(pattern.split("/"))
     if not c_segs or not p_segs:
         return False
-    return _wildcard_match(p_segs, c_segs, lambda seg: seg == "**", _seg_matches)
+    if any("**" in seg and seg != "**" for seg in p_segs):
+        return _nfa_glob_matches("/".join(c_segs), "/".join(p_segs), char_classes=char_classes)
+    return _wildcard_match(
+        p_segs,
+        c_segs,
+        lambda seg: seg == "**",
+        lambda p, c: _seg_matches(p, c, char_classes=char_classes),
+    )
 
 
 def _step_descend_states(p_segs: Sequence[str], states: set[int], c_seg: str) -> set[int]:
@@ -141,12 +220,16 @@ def _step_descend_states(p_segs: Sequence[str], states: set[int], c_seg: str) ->
         pi = queue.pop()
         if pi >= len(p_segs):
             continue
-        if p_segs[pi] == "**":
+        seg = p_segs[pi]
+        if seg == "**":
             nxt.add(pi)
             if (pi + 1) not in seen:
                 seen.add(pi + 1)
                 queue.append(pi + 1)
-        elif _seg_matches(p_segs[pi], c_seg):
+        elif "**" in seg:
+            if _seg_matches(seg.split("**", 1)[0] + "*", c_seg):
+                nxt.add(-1)
+        elif _seg_matches(seg, c_seg):
             nxt.add(pi + 1)
     return nxt
 
@@ -157,6 +240,8 @@ def _pattern_can_descend(p_segs: Sequence[str], c_segs: Sequence[str]) -> bool:
         states = _step_descend_states(p_segs, states, c_seg)
         if not states:
             return False
+        if -1 in states:
+            return True
     return any(pi < len(p_segs) for pi in states)
 
 
@@ -178,9 +263,7 @@ def _literal_ext(path: str) -> str | None:
 def _concrete_vs_glob(concrete: str, pattern: str) -> bool:
     if glob_matches(concrete, pattern) or pattern.startswith(concrete + "/"):
         return True
-    if _literal_ext(concrete) is not None:
-        return False
-    return _pattern_can_descend(pattern.split("/"), concrete.split("/"))
+    return _pattern_can_descend(_collapse_double_stars(pattern.split("/")), concrete.split("/"))
 
 
 def _segments_overlap(sa: str, sb: str) -> bool:

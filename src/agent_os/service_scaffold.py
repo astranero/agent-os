@@ -163,7 +163,7 @@ def _norm_target(raw: str) -> str:
 
 def _segment_glob_matches(rel_posix: str, pattern_posix: str) -> bool:
     """Match a POSIX path against a glob where `*` stays within one segment and `**` crosses segments."""
-    return path_leases.glob_matches(rel_posix, pattern_posix)
+    return path_leases.glob_matches(rel_posix, pattern_posix, char_classes=False)
 
 
 def _target_covered(docs: list[dict[str, Any]], rel_target: str) -> bool:

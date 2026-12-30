@@ -32,11 +32,20 @@ def _elapsed_ms(fn: object, *args: object) -> tuple[object, float]:
 
 class ReDoSHardeningTests(unittest.TestCase):
     def test_path_leases_exponential_glob_linear_time_and_semantics(self) -> None:
-        # Correctness across wildcards, char classes, and ** segments
+        # Correctness across wildcards, char classes, dot-dirs, and ** segments
         self.assertTrue(path_leases.paths_overlap("services/billing/src/app.py", "services/**/app.py"))
         self.assertTrue(path_leases.paths_overlap("services/app.py", "services/**/app.py"))
         self.assertTrue(path_leases.paths_overlap("services/a/b/c.py", "services/**/*.py"))
-        self.assertFalse(path_leases.paths_overlap("services/billing/app.ts", "services/**/*.py"))
+        self.assertFalse(path_leases.glob_matches("services/billing/app.ts", "services/**/*.py"))
+        self.assertTrue(path_leases.paths_overlap("services/api.v1", "services/*/app.py"))
+        self.assertTrue(path_leases.paths_overlap("services/api.v1", "**/app.py"))
+        self.assertTrue(path_leases.paths_overlap("conf.d", "**/*.conf"))
+        self.assertTrue(path_leases.paths_overlap("services/api.v1", "services/*/*"))
+        self.assertTrue(path_leases.glob_matches("services/a/b/foo.py", "services/**.py"))
+        self.assertTrue(path_leases.glob_matches("src/a/b/bar.py", "src/a**bar.py"))
+        self.assertFalse(path_leases.glob_matches("src/x/b/bar.py", "src/a**bar.py"))
+        self.assertTrue(path_leases.paths_overlap("services/a/sub", "services/a**b.py"))
+        self.assertFalse(path_leases.paths_overlap("services/x/sub", "services/a**b.py"))
         self.assertTrue(path_leases.paths_overlap("src/file1.py", "src/file[0-9].py"))
         self.assertFalse(path_leases.paths_overlap("src/filea.py", "src/file[0-9].py"))
         self.assertTrue(path_leases.paths_overlap("src/filea.py", "src/file[!0-9].py"))
@@ -57,15 +66,27 @@ class ReDoSHardeningTests(unittest.TestCase):
 
         evil_ds_pat = "**/a" * 18 + "/b.py"
         evil_ds_path = "a/" * 30 + "c.py"
-        res2, ms2 = _elapsed_ms(path_leases.paths_overlap, evil_ds_path, evil_ds_pat)
+        res2, ms2 = _elapsed_ms(path_leases.glob_matches, evil_ds_path, evil_ds_pat)
         self.assertFalse(res2)
-        self.assertLess(ms2, MAX_MS, f"path_leases ** took {ms2:.1f}ms")
+        self.assertLess(ms2, MAX_MS, f"path_leases ** glob_matches took {ms2:.1f}ms")
+
+        res3, ms3 = _elapsed_ms(path_leases.paths_overlap, "a/" * 30 + "Makefile", evil_ds_pat)
+        self.assertTrue(res3)
+        self.assertLess(ms3, MAX_MS, f"path_leases ** descend took {ms3:.1f}ms")
+
+        evil_emb_pat = "src/" + "**a" * 18 + "b.py"
+        evil_emb_path = "src/" + "a/" * 30 + "c.py"
+        res4, ms4 = _elapsed_ms(path_leases.glob_matches, evil_emb_path, evil_emb_pat)
+        self.assertFalse(res4)
+        self.assertLess(ms4, MAX_MS, f"path_leases embedded ** took {ms4:.1f}ms")
 
     def test_service_scaffold_glob_linear_time_and_semantics(self) -> None:
         self.assertTrue(service_scaffold._segment_glob_matches("services/billing/catalog-info.yaml", "services/*/catalog-info.yaml"))
         self.assertTrue(service_scaffold._segment_glob_matches("services/a/b/catalog-info.yaml", "services/**/catalog-info.yaml"))
         self.assertTrue(service_scaffold._segment_glob_matches("services/catalog-info.yaml", "services/**/catalog-info.yaml"))
         self.assertFalse(service_scaffold._segment_glob_matches("services/a/b/catalog-info.yaml", "services/*/catalog-info.yaml"))
+        self.assertTrue(service_scaffold._segment_glob_matches("services/web/[id]/catalog-info.yaml", "services/web/[id]/catalog-info.yaml"))
+        self.assertTrue(service_scaffold._segment_glob_matches("services/web/[id]/catalog-info.yaml", "services/*/[id]/catalog-info.yaml"))
 
         evil_pat = "**/a" * 18 + "/catalog-info.yaml"
         evil_path = "a/" * 30 + "other.yaml"
@@ -105,6 +126,13 @@ class ReDoSHardeningTests(unittest.TestCase):
         self.assertEqual(res2, [])
         self.assertLess(ms2, MAX_MS, f"audit base64 scan took {ms2:.1f}ms")
 
+        hits_tag = audit_agent_surface._scan_single_line("SKILL.md", 1, "< / SYSTEM_PROMPT >")
+        self.assertTrue(any(h.category == "prompt-injection" for h in hits_tag))
+        evil_tag = "<" + " " * 5000 + "x"
+        res3, ms3 = _elapsed_ms(audit_agent_surface._scan_single_line, "SKILL.md", 1, evil_tag)
+        self.assertEqual(res3, [])
+        self.assertLess(ms3, MAX_MS, f"audit fake-tag scan took {ms3:.1f}ms")
+
     def test_mutation_gate_summary_regex_linear_time_and_semantics(self) -> None:
         self.assertEqual(mutation_gate._parse_mutmut_summary_counts("🎉 12  🙁 3"), (12, 3))
         self.assertEqual(mutation_gate._parse_mutmut_summary_counts("killed: 8, survived: 2"), (8, 2))
@@ -124,6 +152,13 @@ class ReDoSHardeningTests(unittest.TestCase):
         self.assertEqual(parsed, {"role": "an operator", "capability": "fast parsing", "value": "checks never stall"})
         parsed_the = validate_card.parse_user_story("AS THE Admin, I WANT speed, SO THAT CI is fast")
         self.assertEqual(parsed_the, {"role": "THE Admin", "capability": "speed", "value": "CI is fast"})
+        parsed_unicode = validate_card.parse_user_story(
+            "As an \u0130stanbul operator, I want \u0130stanbul speed, so that checks never stall."
+        )
+        self.assertEqual(
+            parsed_unicode,
+            {"role": "an \u0130stanbul operator", "capability": "\u0130stanbul speed", "value": "checks never stall"},
+        )
         self.assertIsNone(validate_card.parse_user_story("As a I want x so that y"))
         self.assertIsNone(validate_card.parse_user_story("As a, I want x, so that y"))
         self.assertIsNone(validate_card.parse_user_story("Not a user story"))
@@ -132,6 +167,11 @@ class ReDoSHardeningTests(unittest.TestCase):
         res, ms = _elapsed_ms(validate_card.parse_user_story, evil_story)
         self.assertIsNone(res)
         self.assertLess(ms, MAX_MS, f"validate_card user_story took {ms:.1f}ms")
+
+        evil_comments = "<!--" * 5000 + "As a user, I want x, so that y"
+        res_c, ms_c = _elapsed_ms(validate_card.parse_user_story, evil_comments)
+        self.assertIsNone(res_c)
+        self.assertLess(ms_c, MAX_MS, f"validate_card HTML comments took {ms_c:.1f}ms")
 
     def test_pattern_buffer_extract_user_request_linear_time_and_semantics(self) -> None:
         self.assertEqual(

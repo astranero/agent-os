@@ -65,6 +65,10 @@ FENCE_PATTERN = re.compile(r"^\s*```")
 GHERKIN_BLOCK_PATTERN = re.compile(r"```gherkin[^\n]*\n(.*?)```", re.DOTALL)
 CODE_PATTERN = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
 COMMENT_PATTERN = re.compile(r"<!--.*?-->", re.DOTALL)
+_AS_PREFIX_RE = re.compile(r"^as ", re.IGNORECASE)
+_ROLE_PREFIX_RE = re.compile(r"^(?:a|an|the) ", re.IGNORECASE)
+_I_WANT_SPLIT_RE = re.compile(r" i want ", re.IGNORECASE)
+_SO_THAT_SPLIT_RE = re.compile(r" so that ", re.IGNORECASE)
 # Template placeholders may wrap across lines, so `<...>` may contain newlines.
 PLACEHOLDER_PATTERN = re.compile(r"\bTBD\b|\bTODO\b|<[^<>]+>")
 SEPARATOR_CELL_PATTERN = re.compile(r"^:?-+:?$")
@@ -174,26 +178,42 @@ def split_sections(card_text: str) -> tuple[str | None, dict[str, str]]:
     return title, sections
 
 
+def strip_html_comments(text: str) -> str:
+    """Remove `<!--...-->` HTML comments in strictly linear time using `str.find()`."""
+    if "<!--" not in text or "-->" not in text:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    while True:
+        start = text.find("<!--", cursor)
+        if start == -1:
+            parts.append(text[cursor:])
+            break
+        end = text.find("-->", start + 4)
+        if end == -1:
+            parts.append(text[cursor:])
+            break
+        parts.append(text[cursor:start])
+        cursor = end + 3
+    return "".join(parts)
+
+
 def parse_user_story(text: str) -> dict[str, str] | None:
     """Parse an 'As a ..., I want ..., so that ...' user story in linear time."""
-    normalized = " ".join(COMMENT_PATTERN.sub("", text).split())
-    low = normalized.lower()
-    if not low.startswith("as "):
+    normalized = " ".join(strip_html_comments(text).split())
+    if not _AS_PREFIX_RE.match(normalized):
         return None
-    rest, rest_low = normalized[3:], low[3:]
-    iw_idx = rest_low.find(" i want ")
-    if iw_idx == -1:
+    iw_parts = _I_WANT_SPLIT_RE.split(normalized[3:], maxsplit=1)
+    if len(iw_parts) != 2:
         return None
-    role = rest[:iw_idx].removesuffix(",").strip()
-    if not role.lower().startswith(("a ", "an ", "the ")):
+    role = iw_parts[0].removesuffix(",").strip()
+    if not _ROLE_PREFIX_RE.match(role):
         return None
-    after_iw = rest[iw_idx + 8 :]
-    after_iw_low = rest_low[iw_idx + 8 :]
-    st_idx = after_iw_low.find(" so that ")
-    if st_idx == -1:
+    st_parts = _SO_THAT_SPLIT_RE.split(iw_parts[1], maxsplit=1)
+    if len(st_parts) != 2:
         return None
-    capability = after_iw[:st_idx].removesuffix(",").strip()
-    value = after_iw[st_idx + 9 :].removesuffix(".").strip()
+    capability = st_parts[0].removesuffix(",").strip()
+    value = st_parts[1].removesuffix(".").strip()
     if not capability or not value:
         return None
     return {"role": role, "capability": capability, "value": value}
@@ -209,7 +229,7 @@ def parse_reuse(text: str) -> dict[str, str | None]:
         "alternatives_checked": None,
         "approved_by": None,
     }
-    matches = list(REUSE_FIELD_PATTERN.finditer(COMMENT_PATTERN.sub("", text)))
+    matches = list(REUSE_FIELD_PATTERN.finditer(strip_html_comments(text)))
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else None
         continuation = match.string[match.end():end]
@@ -383,7 +403,7 @@ def validate_sections(sections: dict[str, str]) -> list[str]:
         if name not in sections:
             errors.append(f"missing section '{name}'")
             continue
-        visible_text = COMMENT_PATTERN.sub("", sections[name]).strip()
+        visible_text = strip_html_comments(sections[name]).strip()
         if not visible_text:
             errors.append(f"section '{name}' is empty")
             continue
