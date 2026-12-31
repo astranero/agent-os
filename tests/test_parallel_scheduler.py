@@ -204,29 +204,36 @@ class ParallelSchedulerTests(unittest.TestCase):
         self.assertEqual(plan.critical_path.card_ids, ("A", "B", "C"))
         self.assertEqual(plan.critical_path.total_weight_ms, 80.0)
 
-        # Quota drops across ticks: 60% (4 slots) -> 40% (2 slots) -> 20% (1 slot) -> 10% (0 / pause)
-        quota_ticks = iter([
-            (60.0, 60.0),
-            (40.0, 40.0),
-            (20.0, 20.0),
-            (10.0, 10.0),
-        ])
+        # Quota drops deterministically across ticks: 60% (4) -> 40% (2) -> 20% (1) -> 10% (0 / pause).
+        # Release D on tick 2 and E/F on tick 3 so FIRST_COMPLETED never batches A,D,E,F into one tick.
+        quota_ticks = iter([(60.0, 60.0), (40.0, 40.0), (20.0, 20.0), (10.0, 10.0)])
         last_tick = [(10.0, 10.0)]
+        release_d, release_ef = threading.Event(), threading.Event()
+        tick_calls = [0]
 
         def quota_probe() -> tuple[float | None, float | None]:
+            tick_calls[0] += 1
             try:
                 last_tick[0] = next(quota_ticks)
             except StopIteration:
                 pass
+            if tick_calls[0] >= 2:
+                release_d.set()
+            if tick_calls[0] >= 3:
+                release_ef.set()
             return last_tick[0]
 
-        def quick_worker(card: ps.CardSpec) -> str:
-            time.sleep(0.02)
+        def gated_worker(card: ps.CardSpec) -> str:
+            if card.card_id == "D":
+                self.assertTrue(release_d.wait(timeout=5.0), "timed out waiting for tick 2 quota drop")
+            elif card.card_id in ("E", "F"):
+                self.assertTrue(release_ef.wait(timeout=5.0), "timed out waiting for tick 3 quota drop")
             return card.card_id
 
-        res = ps.run_schedule(cards, quick_worker, max_parallel=4, quota_fn=quota_probe)
+        res = ps.run_schedule(cards, gated_worker, max_parallel=4, quota_fn=quota_probe)
         self.assertEqual(res.status, "quota_pause")
-        self.assertTrue(res.paused, "expected remaining cards to be paused on quota drop")
+        self.assertEqual(res.paused, ("B", "C"))
+        self.assertEqual(res.concurrency_history, (4, 2, 1, 0))
         self.assertIn(4, res.concurrency_history)
         self.assertLessEqual(res.concurrency_history[-1], 1)
 
