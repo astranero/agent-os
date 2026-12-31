@@ -192,7 +192,7 @@ def _execute_overlay(worktree: Path, holdout_root: Path, timeout_s: int, *, unsa
             else:
                 proc = airlock_sandbox.run_in_sandbox(
                     cmd, workspace=ws, tmp_dir=tmp_dir, env=clean_env, pre_sanitized=True,
-                    no_network=True, extra_deny_reads=deny_reads,
+                    no_network=True, allow_loopback=True, extra_deny_reads=deny_reads,
                     extra_allow_reads=(Path(__file__).resolve(),), allow_unsafe_fallback=False,
                     timeout=max(1, int(timeout_s)),
                 )

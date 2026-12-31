@@ -386,6 +386,9 @@ def scaffold_service(root_dir: Path | str, spec: ServiceSpec) -> ScaffoldResult:
             "PROGRESS.md": f"# {spec.name} — Progress\n\n- Initialized contract-first service scaffold.\n",
             test_rel: test_body,
         }
+        if spec.lang == "py":
+            files["tests/__init__.py"] = ""
+            files["tests/contract/__init__.py"] = ""
         if topology == "microservices":
             files["Dockerfile"] = _render_dockerfile(spec.name, spec.lang)
         written = [DEFAULT_CATALOG_FILE, *_write_files(root, svc_dir, files)]

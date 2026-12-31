@@ -295,7 +295,7 @@ def _run_mut_cmd(
     allow_reads = (bin_path,) if bin_path is not None else ()
     with service_build_sandbox.sandboxed_command(
         cmd, workspace=cwd, env=env, label="Mutation gate",
-        no_network=True, unsafe_no_sandbox=unsafe_no_sandbox,
+        no_network=True, allow_loopback=True, unsafe_no_sandbox=unsafe_no_sandbox,
         extra_deny_reads=deny, extra_allow_reads=allow_reads,
     ) as (eff_cmd, clean_env, surf):
         rc, out, timed_out = service_build_sandbox.run_cancellable_argv(eff_cmd, cwd, clean_env, timeout_s, cancel_token)

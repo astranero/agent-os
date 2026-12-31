@@ -282,7 +282,7 @@ def _run_shadow_tests(
     deny = service_build_sandbox.build_default_deny_reads(shadow_root, service)
     with service_build_sandbox.sandboxed_command(
         cmd, workspace=shadow_root, env=env, label="gate.jittest",
-        no_network=True, unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
+        no_network=True, allow_loopback=True, unsafe_no_sandbox=unsafe_no_sandbox, extra_deny_reads=deny,
     ) as (eff_cmd, clean_env, surf):
         if surf and unverified_out is not None and surf not in unverified_out:
             unverified_out.append(surf)
